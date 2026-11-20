@@ -93,6 +93,8 @@ pub enum Command {
     Gui,
     /// List the variants and their last runs
     Variants,
+    /// Serve the flow to AI clients over MCP (stdio)
+    Mcp,
 }
 
 #[derive(Debug, Args)]

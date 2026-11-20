@@ -1106,6 +1106,7 @@ dependencies = [
  "fm-lang",
  "fm-sandbox",
  "ratatui",
+ "serde_json",
  "signal-hook",
  "tempfile",
 ]

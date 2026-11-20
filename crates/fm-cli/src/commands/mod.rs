@@ -5,6 +5,7 @@ mod complete;
 mod gui;
 mod lint;
 mod log;
+mod mcp;
 mod run;
 mod stats;
 mod status;
@@ -79,6 +80,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
         Command::Gui => gui::run(&ctx),
         Command::Variants => variants::run(&ctx),
+        Command::Mcp => mcp::run(&ctx),
         Command::Lint { strict } => lint::lint(&ctx, *strict),
         Command::Fmt { check } => lint::fmt(&ctx, *check),
     }
