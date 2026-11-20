@@ -351,3 +351,32 @@ fn history_is_text() {
     assert!(fm_engine::history::read_summary(&runs[0].1).unwrap().ok);
     let _ = Path::new("");
 }
+
+#[test]
+fn managed_targets_can_nest() {
+    let flow = "\
+ManagedTarget outer
+    Run
+        printf 'inner\\tAs\\tsub\\n' >> \"$FM_ENABLE_FILE\"
+    ManagedTemplate inner
+        Run
+            printf 'leaf\\tAs\\tl1\\n' >> \"$FM_ENABLE_FILE\"
+        Template leaf
+            Output
+                o = nested.txt
+            Run
+                echo deep > ${o}
+Target after
+    Input
+        x = ${outer}
+    Run
+        cat nested.txt > after.txt
+";
+    let env = setup(flow);
+    let (ok, r) = run(&env, &["after"]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "outer.sub.l1"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "outer.sub"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "outer"), JobStatus::Ok);
+    assert_eq!(read(&env, "after.txt"), "deep\n");
+}
