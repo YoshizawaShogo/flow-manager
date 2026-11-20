@@ -519,6 +519,7 @@ dependencies = [
  "fm-engine",
  "fm-graph",
  "fm-lang",
+ "fm-sandbox",
  "ratatui",
  "signal-hook",
  "tempfile",
@@ -532,6 +533,7 @@ dependencies = [
  "blake3",
  "fm-graph",
  "fm-lang",
+ "fm-sandbox",
  "nix 0.31.4",
  "serde",
  "serde_json",
@@ -549,6 +551,17 @@ dependencies = [
  "blake3",
  "fm-graph",
  "glob",
+ "tempfile",
+]
+
+[[package]]
+name = "fm-sandbox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nix 0.31.4",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

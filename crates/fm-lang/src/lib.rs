@@ -5,6 +5,7 @@
 //! - [`eval::instantiate`]: 実行時に ManagedTarget の候補を実体化する
 
 pub mod diag;
+pub mod edit;
 pub mod eval;
 pub mod parse;
 pub mod print;

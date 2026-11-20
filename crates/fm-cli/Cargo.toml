@@ -16,6 +16,7 @@ clap.workspace = true
 fm-engine.workspace = true
 fm-graph.workspace = true
 fm-lang.workspace = true
+fm-sandbox.workspace = true
 ratatui.workspace = true
 signal-hook.workspace = true
 

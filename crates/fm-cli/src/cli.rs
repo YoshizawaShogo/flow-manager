@@ -64,8 +64,15 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Suggest undeclared inputs and outputs found in the last run
-    Complete,
+    /// Add inputs and outputs that jobs used but the Flowfile does not declare
+    Complete {
+        /// Edit the Flowfile without asking
+        #[arg(short, long)]
+        yes: bool,
+        /// Only show the suggestions
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Check the Flowfile for problems
     Lint,
     /// Format the Flowfile
@@ -102,6 +109,14 @@ pub struct RunArgs {
     /// Print plain lines instead of the interactive display
     #[arg(long)]
     pub plain: bool,
+
+    /// Run jobs without the sandbox (and without tracing)
+    #[arg(long)]
+    pub no_sandbox: bool,
+
+    /// Do not trace file accesses of jobs
+    #[arg(long)]
+    pub no_trace: bool,
 }
 
 #[cfg(test)]

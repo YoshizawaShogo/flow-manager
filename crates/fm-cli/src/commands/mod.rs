@@ -1,6 +1,7 @@
 //! サブコマンドの実装。
 
 mod build;
+mod complete;
 mod log;
 mod run;
 mod stats;
@@ -38,6 +39,21 @@ impl Ctx<'_> {
         if let Some(j) = args.jobs {
             opts.jobs = j.max(1);
         }
+        if !args.no_sandbox {
+            let ws = self.workspace()?;
+            match fm_engine::sandbox::probe(&ws) {
+                Ok(()) => {
+                    let settings = fm_engine::sandbox::Settings {
+                        trace: !args.no_trace,
+                        overlay: None,
+                    };
+                    fm_engine::sandbox::configure(&ws, &mut opts, &settings)?;
+                }
+                Err(e) => crate::warning!(
+                    "sandbox is unavailable ({e}); running jobs without isolation or tracing"
+                ),
+            }
+        }
         Ok(opts)
     }
 }
@@ -50,6 +66,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Status { targets } => status::run(&ctx, targets),
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
+        Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
         other => {
             let name = format!("{other:?}").to_lowercase();
             let name = name

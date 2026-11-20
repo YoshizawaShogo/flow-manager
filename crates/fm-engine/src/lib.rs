@@ -12,6 +12,7 @@ pub mod exec;
 pub mod hash;
 pub mod history;
 pub mod run;
+pub mod sandbox;
 pub mod state;
 pub mod tree;
 pub mod workspace;

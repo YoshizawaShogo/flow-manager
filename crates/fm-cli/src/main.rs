@@ -13,6 +13,13 @@ use clap::Parser as _;
 use crate::cli::Cli;
 
 fn main() -> ExitCode {
+    // サンドボックスの補助プロセス。名前空間はシングルスレッドのうちに作るので、何より先に処理する。
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("__sandbox") => std::process::exit(fm_sandbox::helper_main(&args[2..])),
+        Some("__tracee") => std::process::exit(fm_sandbox::tracee_main(&args[2..])),
+        _ => {}
+    }
     // ManagedTarget の Run の中では、fm が `Enable` という名前で置かれている。
     if enable::invoked_as_enable() {
         return enable::main();

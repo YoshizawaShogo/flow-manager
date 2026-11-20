@@ -16,6 +16,7 @@ authors = ["Shogo Yoshizawa"]
 fm-graph = { path = "crates/fm-graph", version = "0.1.0" }
 fm-lang = { path = "crates/fm-lang", version = "0.1.0" }
 fm-engine = { path = "crates/fm-engine", version = "0.1.0" }
+fm-sandbox = { path = "crates/fm-sandbox", version = "0.1.0" }
 
 # アプリケーション層のエラー型の定番(dtolnay 氏が管理)。
 anyhow = "1"
