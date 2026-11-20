@@ -70,7 +70,7 @@ impl GuiApp {
         if let Some(v) = &self.model.ws.variant {
             c.args(["--variant", v]);
         }
-        c.args(["run", "-y", "--plain"]).args(targets);
+        c.args(["run", "-y"]).args(targets);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

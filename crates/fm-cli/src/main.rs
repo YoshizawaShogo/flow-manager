@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod enable;
 mod output;
+#[allow(dead_code)] // `fm tui` として作り直すまで使われない。
 mod tui;
 
 use std::process::ExitCode;

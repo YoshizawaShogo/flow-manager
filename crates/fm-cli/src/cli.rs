@@ -122,10 +122,6 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub yes: bool,
 
-    /// Print plain lines instead of the interactive display
-    #[arg(long)]
-    pub plain: bool,
-
     /// Run jobs without the sandbox (and without tracing)
     #[arg(long)]
     pub no_sandbox: bool,

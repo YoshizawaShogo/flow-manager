@@ -256,7 +256,10 @@ impl Graph {
     }
 
     /// `names` とその依存をすべて含む集合。`names` が空なら全ターゲット。
-    /// 名前は前方一致の階層指定も受け付ける(`chip.cpu` は `chip.cpu.*` を含む)。
+    ///
+    /// 名前は階層の指定でもある(`chip.cpu` は配下の `chip.cpu.alu` なども含む)。
+    /// グロブも使える: `*` は区切り 1 つ分の中の任意の文字列、`**` は 0 段以上の階層。
+    /// 例: `chip.*.synth`、`chip.**.synth`、`chip.cpu.syn*`。
     pub fn closure(&self, names: &[String]) -> Result<BTreeSet<String>, String> {
         let deps = self.effective_deps();
         let mut stack: Vec<String> = Vec::new();
@@ -264,10 +267,10 @@ impl Graph {
             stack.extend(deps.keys().cloned());
         }
         for n in names {
-            let prefix = format!("{n}.");
+            let pattern: Vec<&str> = n.split('.').collect();
             let matched: Vec<&String> = deps
                 .keys()
-                .filter(|k| *k == n || k.starts_with(&prefix))
+                .filter(|k| matches_target(&pattern, &k.split('.').collect::<Vec<_>>()))
                 .collect();
             if matched.is_empty() {
                 return Err(n.clone());
@@ -498,6 +501,32 @@ impl Graph {
     }
 }
 
+/// ターゲット名(ドットで区切った段)が、パターンかその配下に当たるか。
+fn matches_target(pattern: &[&str], name: &[&str]) -> bool {
+    match pattern.split_first() {
+        // パターンを使い切ったら、残りの段は配下なので一致。
+        None => true,
+        Some((&"**", rest)) => (0..=name.len()).any(|k| matches_target(rest, &name[k..])),
+        Some((seg, rest)) => match name.split_first() {
+            Some((n, name_rest)) => glob_segment(seg, n) && matches_target(rest, name_rest),
+            None => false,
+        },
+    }
+}
+
+/// 1 段の中の `*`(任意の文字列)だけを扱う照合。
+fn glob_segment(pattern: &str, s: &str) -> bool {
+    let Some((head, tail)) = pattern.split_once('*') else {
+        return pattern == s;
+    };
+    let Some(rest) = s.strip_prefix(head) else {
+        return false;
+    };
+    (0..=rest.len())
+        .filter(|&i| rest.is_char_boundary(i))
+        .any(|i| glob_segment(tail, &rest[i..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +606,25 @@ mod tests {
         assert!(c.contains("chip.alu") && c.contains("chip.top.part"));
         assert!(!c.contains("chip.check"));
         assert!(g.closure(&["nope".into()]).is_err());
+    }
+
+    #[test]
+    fn target_globs() {
+        let m = |p: &str, n: &str| {
+            matches_target(
+                &p.split('.').collect::<Vec<_>>(),
+                &n.split('.').collect::<Vec<_>>(),
+            )
+        };
+        assert!(m("chip.cpu", "chip.cpu.alu"));
+        assert!(m("chip.*.synth", "chip.cpu.synth"));
+        assert!(!m("chip.*.synth", "chip.cpu.alu.synth"));
+        assert!(m("chip.**.synth", "chip.cpu.alu.synth"));
+        assert!(m("chip.**.synth", "chip.synth"));
+        assert!(m("chip.cpu.syn*", "chip.cpu.synth"));
+        assert!(!m("chip.cpu.syn*", "chip.cpu.sta"));
+        assert!(m("*", "anything.deep"));
+        assert!(!m("chip.fpu", "chip.cpu.fpu"));
     }
 
     #[test]

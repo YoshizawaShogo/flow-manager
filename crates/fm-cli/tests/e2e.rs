@@ -48,14 +48,14 @@ Namespace demo:
 ",
     )
     .unwrap();
-    let o = fm(d, &["run", "-y", "--plain", "--no-sandbox"]);
+    let o = fm(d, &["run", "-y", "--no-sandbox"]);
     assert!(o.status.success(), "{}", text(&o));
     assert_eq!(
         std::fs::read_to_string(d.join("out/upper.txt")).unwrap(),
         "HELLO\n"
     );
 
-    let o = fm(d, &["run", "-y", "--plain", "--no-sandbox"]);
+    let o = fm(d, &["run", "-y", "--no-sandbox"]);
     assert!(
         text(&o).contains("everything is up to date"),
         "{}",
@@ -71,7 +71,7 @@ Namespace demo:
 
     // 確認なしでは端末がないので実行しない。
     std::fs::write(d.join("in.txt"), "changed\n").unwrap();
-    let o = fm(d, &["run", "--plain", "--no-sandbox"]);
+    let o = fm(d, &["run", "--no-sandbox"]);
     assert!(!o.status.success());
     assert!(text(&o).contains("pass -y/--yes"), "{}", text(&o));
 
@@ -112,15 +112,15 @@ Target escape
         ),
     )
     .unwrap();
-    let o = fm(d, &["run", "-y", "--plain", "synth"]);
+    let o = fm(d, &["run", "-y", "synth"]);
     assert!(o.status.success(), "{}", text(&o));
-    let o = fm(d, &["run", "-y", "--plain", "escape"]);
+    let o = fm(d, &["run", "-y", "escape"]);
     assert!(!o.status.success(), "{}", text(&o));
     assert!(!target.exists());
 
     // 宣言していない defs.vh を変えても再実行される(監視の結果で判定)。
     std::fs::write(d.join("defs.vh"), "`define W 16\n").unwrap();
-    let o = fm(d, &["run", "-y", "--plain", "synth"]);
+    let o = fm(d, &["run", "-y", "synth"]);
     assert!(text(&o).contains("✔ synth"), "{}", text(&o));
 
     let o = fm(d, &["complete", "-y"]);
@@ -168,7 +168,7 @@ Target outside
     let flow = std::fs::read_to_string(d.join("Flowfile")).unwrap();
     let flow = flow.split("Target outside").next().unwrap().to_string();
     std::fs::write(d.join("Flowfile"), flow).unwrap();
-    let o = fm(d, &["run", "-y", "--plain", "--no-sandbox"]);
+    let o = fm(d, &["run", "-y", "--no-sandbox"]);
     assert!(o.status.success(), "{}", text(&o));
     assert_eq!(
         std::fs::read_to_string(d.join("items/a.txt")).unwrap(),
@@ -220,16 +220,16 @@ Variant slow
             .output()
             .unwrap()
     };
-    let o = run(&["run", "-y", "--plain"]);
+    let o = run(&["run", "-y"]);
     assert!(o.status.success(), "{}", text(&o));
-    let o = run(&["--variant", "slow", "run", "-y", "--plain"]);
+    let o = run(&["--variant", "slow", "run", "-y"]);
     assert!(o.status.success(), "{}", text(&o));
     // 既定の実行の結果は変わらず、条件の結果は別の層にある。
     assert_eq!(
         std::fs::read_to_string(d.join("out/rpt.txt")).unwrap(),
         "500\n"
     );
-    let o = run(&["--variant", "slow", "run", "-y", "--plain"]);
+    let o = run(&["--variant", "slow", "run", "-y"]);
     assert!(
         text(&o).contains("everything is up to date"),
         "{}",

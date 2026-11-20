@@ -57,14 +57,8 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
     if let Err(e) = &server {
         warning!("live view is unavailable: {e:#}");
     }
-    let ui = super::ui::start(
-        ctx,
-        &ws,
-        Arc::clone(&bus),
-        prepared.handle.clone(),
-        &plan,
-        args,
-    );
+    let printer = super::ui::Printer::start(bus.subscribe(), plan.will_run.len());
+    let started = std::time::Instant::now();
     let outcome = fm_engine::execute(
         &ws,
         graph,
@@ -84,41 +78,20 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
         });
     }
     drop(bus);
-    ui.finish();
+    let seen = printer.finish();
     drop(server);
     let outcome = outcome?;
-
-    let c = outcome.counts;
-    let mut parts = vec![format!("{} ok", c.ok)];
-    if c.up_to_date > 0 {
-        parts.push(format!("{} up to date", c.up_to_date));
-    }
-    for (n, w) in [
-        (c.failed, "failed"),
-        (c.skipped, "skipped"),
-        (c.cancelled, "cancelled"),
-    ] {
-        if n > 0 {
-            parts.push(format!("{n} {w}"));
-        }
-    }
-    let rel = |p: &std::path::Path| super::build::relative(&ws, p);
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let log_of = |name: &str| {
+        let log = outcome.log_dir.join(format!("{name}.log"));
+        log.exists().then(|| super::build::relative(&ws, &log))
+    };
+    super::ui::print_summary(&run_id, outcome.ok, elapsed, &seen, &log_of);
     if outcome.ok {
-        info!("run {run_id}: {}", parts.join(", "));
         Ok(ExitCode::SUCCESS)
+    } else if interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+        Ok(ExitCode::from(130))
     } else {
-        error!("run {run_id}: {}", parts.join(", "));
-        for f in &outcome.failed {
-            let log = outcome.log_dir.join(format!("{f}.log"));
-            if log.exists() {
-                error!("{f} failed; log: {}", rel(&log));
-            } else {
-                error!("{f} failed");
-            }
-        }
-        if interrupt.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(ExitCode::from(130));
-        }
         Ok(ExitCode::FAILURE)
     }
 }
