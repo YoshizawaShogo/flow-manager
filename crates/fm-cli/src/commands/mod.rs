@@ -2,6 +2,7 @@
 
 mod build;
 mod complete;
+mod gui;
 mod log;
 mod run;
 mod stats;
@@ -67,6 +68,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
+        Command::Gui => gui::run(&ctx),
         other => {
             let name = format!("{other:?}").to_lowercase();
             let name = name

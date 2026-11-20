@@ -1,0 +1,62 @@
+//! fm の GUI(`fm gui` から起動する)。
+//!
+//! TUI は依存順の直列表示になるが、実際のジョブは並列に動く。GUI はその構造を見せる:
+//! 依存グラフ(namespace で囲んだ DAG)と、時間軸のタイムライン(同時実行数の推移つき)。
+//! CLI で始めた実行にも `.fm/run.sock` 経由でつながり、見る・止めることができる。
+
+mod app;
+mod layout;
+mod model;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let mut dir = std::env::current_dir().unwrap_or_default();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-C" | "--directory" => match args.next() {
+                Some(d) => dir = d.into(),
+                None => {
+                    eprintln!("fm-gui: -C needs a directory");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "-h" | "--help" => {
+                println!("usage: fm-gui [-C DIR]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("fm-gui: unknown argument {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let ws = match fm_engine::Workspace::find(&dir, None) {
+        Ok(ws) => ws,
+        Err(e) => {
+            eprintln!("fm-gui: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let title = format!("fm — {}", ws.root.display());
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 820.0])
+            .with_title(title),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "fm",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(cc, ws)))),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("fm-gui: {e}");
+            eprintln!("hint: the GUI needs a display (X11/Wayland); over SSH use `ssh -X` or VNC");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -57,8 +57,16 @@ allow = [
     "Unicode-3.0",
     # foldhash(rust-lang の hashbrown 経由、ratatui が使う)。zlib 由来の寛容なライセンス。
     "Zlib",
+    # clipboard-win / error-code(GUI のクリップボード arboard 経由)。Boost の寛容なライセンス。
+    "BSL-1.0",
+    # libloading(GUI が OpenGL などを実行時に読み込む)。寛容なライセンス。
+    "ISC",
 ]
-exceptions = []
+# フォントのライセンスは、egui に同梱された既定フォントのクレートに限って許可する。
+# OFL も Ubuntu Font License も、ソフトウェアへの同梱と再配布を認めている。
+exceptions = [
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
 
 [licenses.private]
 # publish = false のワークスペース内クレートもライセンス検査の対象にする。
