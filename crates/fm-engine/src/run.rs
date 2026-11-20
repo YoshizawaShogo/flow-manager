@@ -24,8 +24,8 @@ use crate::history::{JobRecord, RunDir, Summary};
 use crate::state::{Decision, StateDb, decide, make_record};
 use crate::workspace::Workspace;
 
-/// 出力が途絶えてから「入力待ちかもしれない」と知らせるまでの時間。
-const INPUT_WAIT_AFTER: Duration = Duration::from_secs(30);
+/// 実行中のジョブが入力待ちかを確かめる間隔。
+const INPUT_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// 停止を指示してから強制終了するまでの時間。
 const KILL_GRACE: Duration = Duration::from_secs(5);
 
@@ -42,6 +42,10 @@ pub struct RunOptions {
     pub always: bool,
     pub wrapper: Option<WrapperFn>,
     pub after_job: Option<AfterJobFn>,
+    /// 出力が変わらないまま、この時間が過ぎたら警告する(入力待ちかどうかは問わない)。
+    pub silence_warning: Duration,
+    /// ジョブのセッションと制御端末を用意する補助プログラム(`fm`)。
+    pub pty_helper: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for RunOptions {
@@ -52,6 +56,7 @@ impl std::fmt::Debug for RunOptions {
             .field("always", &self.always)
             .field("wrapper", &self.wrapper.is_some())
             .field("after_job", &self.after_job.is_some())
+            .field("silence_warning", &self.silence_warning)
             .finish()
     }
 }
@@ -64,6 +69,8 @@ impl Default for RunOptions {
             always: false,
             wrapper: None,
             after_job: None,
+            silence_warning: Duration::from_secs(3600),
+            pty_helper: None,
         }
     }
 }
@@ -192,6 +199,10 @@ pub enum Msg {
     },
     Stop,
     StopJob(String),
+    Input {
+        name: String,
+        data: Vec<u8>,
+    },
 }
 
 /// 実行中の fm run を外から止めるための手綱。
@@ -207,6 +218,14 @@ impl RunHandle {
 
     pub fn stop_job(&self, name: &str) {
         let _ = self.tx.send(Msg::StopJob(name.to_string()));
+    }
+
+    /// 実行中のジョブの標準入力(疑似端末)に送る。
+    pub fn send_input(&self, name: &str, data: &[u8]) {
+        let _ = self.tx.send(Msg::Input {
+            name: name.to_string(),
+            data: data.to_vec(),
+        });
     }
 }
 
@@ -230,11 +249,12 @@ struct Running {
     spawned: Spawned,
     start: Instant,
     start_ms: u64,
-    interactive: bool,
     cancel_at: Option<Instant>,
+    /// 出力(改行のない途中経過も含む)が最後に変わった時刻。
     last_output: Instant,
-    last_line: String,
-    warned_wait: bool,
+    warned_silence: bool,
+    /// 入力待ちと確定している。
+    waiting_input: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +316,7 @@ pub fn execute(
         ready: BTreeSet::new(),
         running: HashMap::new(),
         pool_use: HashMap::new(),
-        exclusive: false,
+        last_input_check: Instant::now(),
         stopping: false,
         stop_on_failure: false,
         counts: Counts::default(),
@@ -344,7 +364,7 @@ struct Runner<'a> {
     ready: BTreeSet<(Reverse<i64>, usize, String)>,
     running: HashMap<String, Running>,
     pool_use: HashMap<String, usize>,
-    exclusive: bool,
+    last_input_check: Instant,
     stopping: bool,
     /// 停止の理由がジョブの失敗か(利用者の停止なら false)。
     stop_on_failure: bool,
@@ -425,7 +445,7 @@ impl Runner<'_> {
 
     fn start_ready(&mut self) {
         loop {
-            if self.exclusive || self.running.len() >= self.opts.jobs.max(1) {
+            if self.running.len() >= self.opts.jobs.max(1) {
                 return;
             }
             let pick = self.ready.iter().find(|(_, _, n)| {
@@ -433,9 +453,6 @@ impl Runner<'_> {
                     return false;
                 }
                 let t = self.target(n);
-                if t.interactive && !self.running.is_empty() {
-                    return false;
-                }
                 match &t.pool {
                     Some(p) => {
                         self.pool_use.get(p).copied().unwrap_or(0)
@@ -534,13 +551,9 @@ impl Runner<'_> {
             root: &self.ws.root,
             env,
             log_path: self.run.log_path(&name),
-            interactive: t.interactive,
             wrapper,
+            pty_helper: self.opts.pty_helper.clone(),
         };
-        if t.interactive {
-            self.bus
-                .emit(Event::InteractiveStarted { name: name.clone() });
-        }
         let start_ms = now_ms();
         self.bus.emit(Event::JobStarted {
             name: name.clone(),
@@ -555,9 +568,6 @@ impl Runner<'_> {
                 if let Some(p) = &t.pool {
                     *self.pool_use.entry(p.clone()).or_default() += 1;
                 }
-                if t.interactive {
-                    self.exclusive = true;
-                }
                 self.nodes.get_mut(&name).expect("node").status = Some(JobStatus::Running);
                 self.running.insert(
                     name,
@@ -565,11 +575,10 @@ impl Runner<'_> {
                         spawned,
                         start: Instant::now(),
                         start_ms,
-                        interactive: t.interactive,
                         cancel_at: None,
                         last_output: Instant::now(),
-                        last_line: String::new(),
-                        warned_wait: false,
+                        warned_silence: false,
+                        waiting_input: false,
                     },
                 );
             }
@@ -604,26 +613,10 @@ impl Runner<'_> {
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Output { name, line } => {
-                if let Some(r) = self.running.get_mut(&name) {
-                    r.last_output = Instant::now();
-                    r.last_line.clone_from(&line);
-                    if r.warned_wait {
-                        r.warned_wait = false;
-                        self.bus.emit(Event::InputWait {
-                            name: name.clone(),
-                            waiting: false,
-                            detail: String::new(),
-                        });
-                    }
-                }
+                self.saw_output(&name);
                 self.bus.emit(Event::JobOutput { name, line });
             }
-            Msg::Partial { name, text } => {
-                if let Some(r) = self.running.get_mut(&name) {
-                    r.last_output = Instant::now();
-                    r.last_line = text;
-                }
-            }
+            Msg::Partial { name, .. } => self.saw_output(&name),
             Msg::Exited {
                 name,
                 code,
@@ -642,6 +635,15 @@ impl Runner<'_> {
                     r.cancel_at = Some(Instant::now());
                 }
             }
+            Msg::Input { name, data } => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    if let Err(e) = exec::send_input(&mut r.spawned, &data) {
+                        self.message("warning", &format!("cannot send input to {name}: {e}"));
+                    }
+                } else {
+                    self.message("warning", &format!("{name} is not running"));
+                }
+            }
         }
     }
 
@@ -654,38 +656,49 @@ impl Runner<'_> {
         }
     }
 
+    /// 出力が変わった: 沈黙の計測をやり直す。
+    fn saw_output(&mut self, name: &str) {
+        if let Some(r) = self.running.get_mut(name) {
+            r.last_output = Instant::now();
+            r.warned_silence = false;
+        }
+    }
+
     fn watch_running(&mut self) {
         let now = Instant::now();
-        let mut waits = Vec::new();
+        let check_input = now.duration_since(self.last_input_check) >= INPUT_CHECK_EVERY;
+        if check_input {
+            self.last_input_check = now;
+        }
+        let mut events = Vec::new();
         for (name, r) in &mut self.running {
             if let Some(at) = r.cancel_at
                 && now.duration_since(at) > KILL_GRACE
             {
                 exec::kill(&r.spawned, true);
             }
-            if !r.interactive
-                && !r.warned_wait
-                && now.duration_since(r.last_output) > INPUT_WAIT_AFTER
-                && exec::looks_like_prompt(&r.last_line)
-            {
-                r.warned_wait = true;
-                waits.push((name.clone(), r.last_line.clone()));
+            let silent = now.duration_since(r.last_output);
+            if !r.warned_silence && silent >= self.opts.silence_warning {
+                r.warned_silence = true;
+                events.push(Event::Message {
+                    level: "warning".into(),
+                    text: format!("{name} has produced no new output for {}", human(silent)),
+                });
+            }
+            if check_input && r.cancel_at.is_none() {
+                let detail = exec::waiting_for_input(&r.spawned);
+                if detail.is_some() != r.waiting_input {
+                    r.waiting_input = detail.is_some();
+                    events.push(Event::InputWait {
+                        name: name.clone(),
+                        waiting: r.waiting_input,
+                        detail: detail.unwrap_or_default(),
+                    });
+                }
             }
         }
-        for (name, line) in waits {
-            self.bus.emit(Event::InputWait {
-                name: name.clone(),
-                waiting: true,
-                detail: line.clone(),
-            });
-            self.message(
-                "warning",
-                &format!(
-                    "{name} may be waiting for input: \"{}\" (jobs cannot read from the terminal; \
-                     mark the target Interactive if it needs input)",
-                    line.trim()
-                ),
-            );
+        for e in events {
+            self.bus.emit(e);
         }
     }
 
@@ -705,10 +718,11 @@ impl Runner<'_> {
         {
             *n -= 1;
         }
-        if r.interactive {
-            self.exclusive = false;
-            self.bus.emit(Event::InteractiveFinished {
+        if r.waiting_input {
+            self.bus.emit(Event::InputWait {
                 name: name.to_string(),
+                waiting: false,
+                detail: String::new(),
             });
         }
         let duration = u64::try_from(r.start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1043,5 +1057,17 @@ pub fn load_or_compile(ws: &Workspace) -> Result<(Graph, bool), Vec<fm_lang::Dia
         Ok(Some(g)) => Ok((g, false)),
         Ok(None) => crate::workspace::compile(ws).map(|c| (c.graph, true)),
         Err(e) => Err(vec![fm_lang::Diag::error(None, format!("{e:#}"))]),
+    }
+}
+
+/// 経過時間を短く表す(`1h 05m`、`12m`)。
+fn human(d: Duration) -> String {
+    let m = d.as_secs() / 60;
+    if m >= 60 {
+        format!("{}h {:02}m", m / 60, m % 60)
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{}s", d.as_secs())
     }
 }

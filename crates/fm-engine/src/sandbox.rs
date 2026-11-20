@@ -63,8 +63,7 @@ pub fn configure(ws: &Workspace, opts: &mut RunOptions, settings: &Settings) -> 
         let o = fm_sandbox::Options {
             root: root.clone(),
             tmp: Some(run.path.join("tmp").join(&t.name)),
-            // 対話ジョブは端末の制御と相性が悪いので監視しない。
-            trace: (trace && !t.interactive).then(|| trace_path(run, &t.name)),
+            trace: trace.then(|| trace_path(run, &t.name)),
             overlay: overlay.clone(),
             probe: false,
             command: Vec::new(),

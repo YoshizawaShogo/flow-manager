@@ -4,8 +4,6 @@ mod cli;
 mod commands;
 mod enable;
 mod output;
-#[allow(dead_code)] // `fm tui` として作り直すまで使われない。
-mod tui;
 
 use std::process::ExitCode;
 
@@ -19,6 +17,7 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("__sandbox") => std::process::exit(fm_sandbox::helper_main(&args[2..])),
         Some("__tracee") => std::process::exit(fm_sandbox::tracee_main(&args[2..])),
+        Some("__pty") => std::process::exit(fm_sandbox::pty_main(&args[2..])),
         _ => {}
     }
     // ManagedTarget の Run の中では、fm が `Enable` という名前で置かれている。

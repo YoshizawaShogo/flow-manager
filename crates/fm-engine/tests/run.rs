@@ -380,3 +380,101 @@ Target after
     assert_eq!(status_of(&r, "outer"), JobStatus::Ok);
     assert_eq!(read(&env, "after.txt"), "deep\n");
 }
+
+#[test]
+fn detects_input_wait_and_delivers_input() {
+    let env = setup(
+        "\
+Target ask
+    Output
+        o = answer.txt
+    Run
+        echo computing
+        sleep 0.3
+        printf 'Name? '
+        read name
+        echo \"hello $name\" > ${o}
+",
+    );
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let bus = Arc::new(Bus::default());
+    let rx = bus.subscribe();
+    let prepared = prepare(&env.ws).unwrap();
+    let handle = prepared.handle.clone();
+    let opts = RunOptions::default();
+    let mut waits = Vec::new();
+    std::thread::scope(|s| {
+        let watcher = s.spawn(move || {
+            let mut seen = Vec::new();
+            for e in rx {
+                match e {
+                    Event::InputWait { name, waiting, .. } => {
+                        if waiting {
+                            handle.send_input(&name, b"bob\n");
+                        }
+                        seen.push(waiting);
+                    }
+                    Event::RunFinished { .. } => break,
+                    _ => {}
+                }
+            }
+            seen
+        });
+        let out = execute(
+            &env.ws,
+            graph,
+            state,
+            &[],
+            &opts,
+            Arc::clone(&bus),
+            prepared,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(out.ok);
+        drop(bus);
+        waits = watcher.join().unwrap();
+    });
+    // 入力待ちになり(true)、入力を受け取って解除された(false)。計算中には入力待ちとしない。
+    assert_eq!(waits, vec![true, false]);
+    assert_eq!(read(&env, "answer.txt"), "hello bob\n");
+}
+
+#[test]
+fn warns_when_output_stays_silent() {
+    let env = setup("Target slow\n    Run\n        echo start\n        sleep 1\n");
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let bus = Arc::new(Bus::default());
+    let rx = bus.subscribe();
+    let opts = RunOptions {
+        silence_warning: std::time::Duration::from_millis(300),
+        ..RunOptions::default()
+    };
+    let prepared = prepare(&env.ws).unwrap();
+    let out = execute(
+        &env.ws,
+        graph,
+        state,
+        &[],
+        &opts,
+        bus,
+        prepared,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(out.ok);
+    let warnings: Vec<String> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            Event::Message { level, text } if level == "warning" => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("slow has produced no new output"),
+        "{warnings:?}"
+    );
+}

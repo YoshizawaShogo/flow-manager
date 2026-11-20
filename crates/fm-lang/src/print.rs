@@ -35,9 +35,6 @@ pub fn print_def(def: &Def, indent: usize, out: &mut Vec<String>) {
     if let Some((p, _)) = &def.pool {
         out.push(format!("{p1}Pool {p}"));
     }
-    if def.interactive {
-        out.push(format!("{p1}Interactive"));
-    }
     for st in &def.body {
         match st {
             Stmt::Var(a) => out.push(format!("{p1}{} = {}", a.name, a.value.raw)),

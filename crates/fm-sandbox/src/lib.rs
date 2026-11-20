@@ -125,6 +125,24 @@ pub fn helper_main(args: &[String]) -> i32 {
     }
 }
 
+/// `fm __pty` の本体: 新しいセッションを作り、標準入力の疑似端末を制御端末にしてから
+/// コマンドに置き換わる。ジョブが `/dev/tty` を開くと、この疑似端末になる。
+pub fn pty_main(args: &[String]) -> i32 {
+    let command: Vec<String> = match args.iter().position(|a| a == "--") {
+        Some(i) => args[i + 1..].to_vec(),
+        None => args.to_vec(),
+    };
+    if let Err(e) = nix::unistd::setsid() {
+        eprintln!("fm: cannot create a session: {e}");
+        return 125;
+    }
+    if let Err(e) = rustix::process::ioctl_tiocsctty(std::io::stdin()) {
+        eprintln!("fm: cannot attach the terminal: {e}");
+        return 125;
+    }
+    exec(&command)
+}
+
 /// `fm __tracee` の本体: 監視される準備をしてからコマンドに置き換わる。
 pub fn tracee_main(args: &[String]) -> i32 {
     let command: Vec<String> = match args.iter().position(|a| a == "--") {

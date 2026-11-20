@@ -42,6 +42,7 @@ impl Ctx<'_> {
         if let Some(j) = args.jobs {
             opts.jobs = j.max(1);
         }
+        opts.pty_helper = std::env::current_exe().ok();
         let ws = self.workspace()?;
         if ws.variant.is_some() && args.no_sandbox {
             anyhow::bail!(

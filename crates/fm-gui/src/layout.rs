@@ -115,7 +115,6 @@ mod tests {
             order,
             managed: false,
             has_run: true,
-            interactive: false,
         }
     }
 

@@ -6,6 +6,7 @@
 //! ```text
 //! {"cmd":"stop"}                      実行全体を止める
 //! {"cmd":"stop_job","name":"a.b"}     1 つのジョブを止める
+//! {"cmd":"input","name":"a.b","data":"yes\n"}   ジョブの標準入力に送る
 //! ```
 //!
 //! CLI で始めた実行を、GUI や別の端末の `fm status` から見たり止めたりするのに使う。
@@ -32,6 +33,7 @@ const MAX_REPLAY_OUTPUT: usize = 20_000;
 pub enum Command {
     Stop,
     StopJob { name: String },
+    Input { name: String, data: String },
 }
 
 #[derive(Default)]
@@ -146,6 +148,7 @@ fn client(stream: UnixStream, shared: &Mutex<Shared>, handle: &RunHandle) {
             match serde_json::from_str::<Command>(&line) {
                 Ok(Command::Stop) => handle.stop(),
                 Ok(Command::StopJob { name }) => handle.stop_job(&name),
+                Ok(Command::Input { name, data }) => handle.send_input(&name, data.as_bytes()),
                 Err(_) => {}
             }
         }

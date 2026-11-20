@@ -71,8 +71,6 @@ pub struct Target {
     pub order: usize,
     pub priority: i64,
     pub pool: Option<String>,
-    /// 端末を占有して対話的に実行する。
-    pub interactive: bool,
     /// Template から作られた実体なら、その Template の完全修飾名。
     pub template: Option<String>,
     pub location: Option<Location>,
@@ -98,7 +96,6 @@ impl Target {
             order: 0,
             priority: 0,
             pool: None,
-            interactive: false,
             template: None,
             location: None,
             deps: Vec::new(),
@@ -334,9 +331,6 @@ impl Graph {
             if let Some(p) = &t.pool {
                 field("pool", p);
             }
-            if t.interactive {
-                field("interactive", "yes");
-            }
             if let Some(tp) = &t.template {
                 field("template", tp);
             }
@@ -404,7 +398,6 @@ impl Graph {
                     "parent" => t.parent = Some(value.to_string()),
                     "priority" => t.priority = value.parse().map_err(|_| err("bad priority"))?,
                     "pool" => t.pool = Some(value.to_string()),
-                    "interactive" => t.interactive = value == "yes",
                     "template" => t.template = Some(value.to_string()),
                     "location" => {
                         let (file, l) =

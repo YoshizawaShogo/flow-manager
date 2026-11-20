@@ -171,9 +171,6 @@ pub fn command_hash(t: &Target) -> String {
     for (n, p) in &t.outputs {
         put("o", &format!("{n}={p}"));
     }
-    if t.interactive {
-        put("t", "interactive");
-    }
     h.finalize().to_hex().to_string()
 }
 

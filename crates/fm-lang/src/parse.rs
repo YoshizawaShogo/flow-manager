@@ -8,7 +8,7 @@
 //! - `name = value`(変数)
 //!
 //! ターゲットの中には `Param` / `Input` / `Output` / `Env` / `Run` の各ブロック(各 1 回まで)と、
-//! `Priority n` / `Pool name` / `Interactive`、変数、入れ子のターゲットを書ける。
+//! `Priority n` / `Pool name`、変数、入れ子のターゲットを書ける。
 //! `Run` ブロックの中身はシェルにそのまま渡すので、コメントも含めて生の行として扱う。
 
 use std::collections::HashMap;
@@ -130,7 +130,6 @@ pub struct Def {
     pub blocks: Vec<(BlockKind, Loc)>,
     pub priority: Option<i64>,
     pub pool: Option<(String, Loc)>,
-    pub interactive: bool,
     /// 変数・入れ子のターゲット・Enable。
     pub body: Vec<Stmt>,
 }
@@ -149,7 +148,6 @@ impl Def {
             blocks: Vec::new(),
             priority: None,
             pool: None,
-            interactive: false,
             body: Vec::new(),
         }
     }
@@ -500,11 +498,6 @@ impl<'a> Parser<'a> {
                     (Some(p), None) if is_ident(p) => def.pool = Some((p.to_string(), loc)),
                     _ => return Err(Diag::error(Some(&loc), "expected 'Pool <name>'")),
                 }
-            } else if first == "Interactive" {
-                if words.next().is_some() {
-                    return Err(Diag::error(Some(&loc), "'Interactive' takes no arguments"));
-                }
-                def.interactive = true;
             } else if first == "Namespace" || first == "Source" {
                 return Err(Diag::error(
                     Some(&loc),

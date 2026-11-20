@@ -732,7 +732,6 @@ impl<'r> Ev<'r> {
             }
             t.pool = Some(p.clone());
         }
-        t.interactive = def.interactive;
         t.template = instance_of.clone();
         t.location = Some(Location {
             file: def.loc.file.clone(),

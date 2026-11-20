@@ -50,7 +50,6 @@ pub struct TargetInfo {
     pub order: usize,
     pub managed: bool,
     pub has_run: bool,
-    pub interactive: bool,
 }
 
 impl TargetInfo {
@@ -62,7 +61,6 @@ impl TargetInfo {
             order: t.order,
             managed: t.kind == fm_graph::Kind::Managed,
             has_run: !t.run.is_empty(),
-            interactive: t.interactive,
         }
     }
 }
@@ -126,13 +124,6 @@ pub enum Event {
         name: String,
         waiting: bool,
         detail: String,
-    },
-    /// 端末を占有するジョブの開始と終了(TUI は表示を一時停止する)。
-    InteractiveStarted {
-        name: String,
-    },
-    InteractiveFinished {
-        name: String,
     },
     Message {
         level: String,
