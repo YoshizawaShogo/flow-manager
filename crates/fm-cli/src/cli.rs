@@ -95,6 +95,9 @@ pub enum Command {
     Variants,
     /// Serve the flow to AI clients over MCP (stdio)
     Mcp,
+    /// The background session (started automatically)
+    #[command(name = "__session", hide = true)]
+    Session,
 }
 
 #[derive(Debug, Args)]

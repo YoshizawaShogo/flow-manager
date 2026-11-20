@@ -6,13 +6,13 @@
 //! - `history`: 実行ごとの履歴(テキスト)
 //! - `events`: 実行中の通知(TUI・GUI・ソケットが購読する)
 
-pub mod control;
 pub mod events;
 pub mod exec;
 pub mod hash;
 pub mod history;
 pub mod run;
 pub mod sandbox;
+pub mod session;
 pub mod state;
 pub mod tree;
 pub mod workspace;

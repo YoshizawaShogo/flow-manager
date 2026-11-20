@@ -12,7 +12,7 @@ use fm_engine::events::{Event, JobStatus};
 use fm_engine::hash::{HashCache, now_ms};
 use fm_engine::history::{self, JobRecord};
 use fm_engine::state::{Decision, decide};
-use fm_engine::{StateDb, control, tree};
+use fm_engine::{StateDb, session, tree};
 use fm_graph::Kind;
 
 use super::Ctx;
@@ -122,16 +122,21 @@ pub fn run(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
 
 /// 実行中の `fm run` に接続し、(実行 ID, ターゲットごとの状態) を得る。
 fn live_statuses(ws: &fm_engine::Workspace) -> Option<(String, HashMap<String, JobStatus>)> {
-    let stream = control::connect(ws)?;
+    let mut stream = session::connect(ws)?;
+    session::send(&mut stream, &session::Request::Subscribe).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let mut id = String::new();
     let mut map = HashMap::new();
-    for e in control::events(stream) {
-        match e {
+    for env in session::notices(stream) {
+        let session::Notice::Run { event } = env.event else {
+            continue;
+        };
+        match event {
             Event::RunStarted {
                 run_id, targets, ..
             } => {
                 id = run_id;
+                map.clear();
                 for t in targets {
                     map.insert(t.name, JobStatus::Waiting);
                 }
@@ -142,10 +147,11 @@ fn live_statuses(ws: &fm_engine::Workspace) -> Option<(String, HashMap<String, J
             Event::JobFinished { name, status, .. } => {
                 map.insert(name, status);
             }
+            Event::RunFinished { .. } => return None,
             _ => {}
         }
     }
-    Some((id, map))
+    (!id.is_empty()).then_some((id, map))
 }
 
 /// ターゲットごとの最新の実行結果(履歴から)。

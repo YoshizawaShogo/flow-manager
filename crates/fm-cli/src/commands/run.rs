@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fm_engine::{Bus, Plan, RunOptions, StateDb, Workspace};
+use fm_engine::session::{self, RunRequest};
+use fm_engine::{Event, Plan, RunOptions, StateDb, Workspace};
 
 use super::util::duration;
 use super::{Ctx, report_diags};
@@ -20,8 +21,15 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     };
     let state = StateDb::open(&ws.state_dir())?;
-    let opts = ctx.run_options(args)?;
-    let plan = fm_engine::plan(&ws, &graph, &state, &args.targets, &opts)?;
+    let mut plan_opts = RunOptions {
+        always: args.always,
+        ..RunOptions::default()
+    };
+    if let Some(j) = args.jobs {
+        plan_opts.jobs = j.max(1);
+    }
+    let plan = fm_engine::plan(&ws, &graph, &state, &args.targets, &plan_opts)?;
+    drop(state);
 
     if !plan.missing.is_empty() {
         for (t, p) in &plan.missing {
@@ -40,56 +48,95 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    if !confirm(&plan, &opts, args.yes)? {
+    if !confirm(&plan, &plan_opts, args.yes)? {
         return Ok(ExitCode::FAILURE);
     }
 
+    // Ctrl-C は「実行を止める」意思表示としてセッションに伝える。端末が閉じただけなら
+    // (SSH が切れたなど)ジョブはセッションの中で続く。
     let interrupt = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        // 2 回目の Ctrl-C ではすぐに終了する。
+        // 2 回目ではすぐに終了する(ジョブはセッションの中で止まる)。
         signal_hook::flag::register_conditional_shutdown(sig, 130, Arc::clone(&interrupt))?;
         signal_hook::flag::register(sig, Arc::clone(&interrupt))?;
     }
-    let bus = Arc::new(Bus::default());
-    let prepared = fm_engine::prepare(&ws)?;
-    let run_id = prepared.run_id.clone();
-    let server = fm_engine::control::serve(&ws, Arc::clone(&bus), prepared.handle.clone());
-    if let Err(e) = &server {
-        warning!("live view is unavailable: {e:#}");
+    let req = RunRequest {
+        targets: args.targets.clone(),
+        keep_going: args.keep_going,
+        always: args.always,
+        jobs: args.jobs,
+        no_sandbox: args.no_sandbox,
+        no_trace: args.no_trace,
+    };
+    let exe = std::env::current_exe()?;
+    let (ticket, ahead, stream) = session::submit(&ws, &exe, &req)?;
+    if ahead > 0 {
+        info!("{ahead} run(s) are ahead of this one; waiting");
     }
-    let printer = super::ui::Printer::start(bus.subscribe(), plan.will_run.len());
-    let started = std::time::Instant::now();
-    let outcome = fm_engine::execute(
-        &ws,
-        graph,
-        state,
-        &args.targets,
-        &opts,
-        Arc::clone(&bus),
-        prepared,
-        Arc::clone(&interrupt),
-    );
-    if outcome.is_err() {
-        // 途中で失敗しても、表示側が終われるように終了を知らせる。
-        bus.emit(fm_engine::Event::RunFinished {
-            ok: false,
-            at_ms: fm_engine::hash::now_ms(),
-            counts: fm_engine::Counts::default(),
+    let mut control = stream.try_clone()?;
+    // Ctrl-C を見張り、押されたら止めるよう頼む。
+    {
+        let interrupt = Arc::clone(&interrupt);
+        std::thread::spawn(move || {
+            loop {
+                if interrupt.load(Ordering::SeqCst) {
+                    warning!("stopping the run");
+                    let _ = session::send(&mut control, &session::Request::Stop);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         });
     }
-    drop(bus);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let printer = super::ui::Printer::start(rx, plan.will_run.len());
+    let started = std::time::Instant::now();
+    let mut run_id = String::new();
+    let mut finished = None;
+    for env in session::notices(stream) {
+        if env.ticket != Some(ticket) {
+            continue;
+        }
+        let session::Notice::Run { event } = env.event else {
+            continue;
+        };
+        match &event {
+            Event::RunStarted { run_id: id, .. } => run_id.clone_from(id),
+            Event::InputWait {
+                name,
+                waiting: true,
+                ..
+            } => {
+                let _ = tx.send(event.clone());
+                info!("type the input for {name} in `fm tui`");
+                continue;
+            }
+            Event::RunFinished { ok, .. } => finished = Some(*ok),
+            _ => {}
+        }
+        let _ = tx.send(event);
+        if finished.is_some() {
+            break;
+        }
+    }
+    drop(tx);
     let seen = printer.finish();
-    drop(server);
-    let outcome = outcome?;
+    let Some(ok) = finished else {
+        error!(
+            "lost the connection to the fm session; the run may still be going (see `fm status`)"
+        );
+        return Ok(ExitCode::FAILURE);
+    };
     let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let log_dir = ws.runs_dir().join(&run_id).join("logs");
     let log_of = |name: &str| {
-        let log = outcome.log_dir.join(format!("{name}.log"));
+        let log = log_dir.join(format!("{name}.log"));
         log.exists().then(|| super::build::relative(&ws, &log))
     };
-    super::ui::print_summary(&run_id, outcome.ok, elapsed, &seen, &log_of);
-    if outcome.ok {
+    super::ui::print_summary(&run_id, ok, elapsed, &seen, &log_of);
+    if ok {
         Ok(ExitCode::SUCCESS)
-    } else if interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+    } else if interrupt.load(Ordering::SeqCst) {
         Ok(ExitCode::from(130))
     } else {
         Ok(ExitCode::FAILURE)

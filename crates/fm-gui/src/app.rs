@@ -1,14 +1,12 @@
 //! 画面: 左に階層、中央に依存グラフ/タイムライン、下に選んだジョブの詳細とログ。
 
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2, epaint::CubicBezierShape,
 };
 use fm_engine::JobStatus;
-use fm_engine::control::{self, Command as Ctl};
 
 use crate::model::Model;
 
@@ -51,62 +49,6 @@ impl GuiApp {
             selected: std::env::var("FM_GUI_SELECT").ok(),
             frames: 0,
             fitted_for: usize::MAX,
-        }
-    }
-
-    /// `fm` コマンド(この GUI と同じ場所にあるもの、なければ PATH 上のもの)。
-    fn fm_command(&self) -> Command {
-        let sibling = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("fm")))
-            .filter(|p| p.exists());
-        let mut c = Command::new(sibling.unwrap_or_else(|| "fm".into()));
-        c.current_dir(&self.model.ws.root);
-        c
-    }
-
-    fn start_run(&mut self, targets: &[String]) {
-        let mut c = self.fm_command();
-        if let Some(v) = &self.model.ws.variant {
-            c.args(["--variant", v]);
-        }
-        c.args(["run", "-y"]).args(targets);
-        c.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        self.note = Some(match c.spawn() {
-            Ok(_) => "started fm run".into(),
-            Err(e) => format!("cannot start fm run: {e}"),
-        });
-    }
-
-    fn rebuild(&mut self) {
-        let out = self
-            .fm_command()
-            .arg("build")
-            .arg("--color")
-            .arg("never")
-            .output();
-        self.note = Some(match out {
-            Ok(o) => {
-                let text = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                if o.status.success() {
-                    self.model.reload();
-                }
-                text
-            }
-            Err(e) => format!("cannot run fm build: {e}"),
-        });
-    }
-
-    fn send(&mut self, cmd: &Ctl) {
-        match control::connect(&self.model.ws) {
-            Some(mut s) => {
-                if let Err(e) = control::send(&mut s, cmd) {
-                    self.note = Some(format!("cannot send: {e}"));
-                }
-            }
-            None => self.note = Some("no run is in progress".into()),
         }
     }
 }
@@ -182,46 +124,9 @@ impl eframe::App for GuiApp {
             ui.horizontal(|ui| {
                 ui.heading("fm");
                 ui.separator();
-                let running = self.model.live && self.model.finished.is_none();
-                if ui
-                    .add_enabled(!running, egui::Button::new("▶ Run all"))
-                    .clicked()
-                {
-                    self.start_run(&[]);
-                }
-                let sel = self.selected.clone();
-                if ui
-                    .add_enabled(
-                        !running && sel.is_some(),
-                        egui::Button::new("▶ Run selected"),
-                    )
-                    .clicked()
-                    && let Some(s) = sel.clone()
-                {
-                    self.start_run(&[s]);
-                }
-                if ui
-                    .add_enabled(running, egui::Button::new("■ Stop"))
-                    .clicked()
-                {
-                    self.send(&Ctl::Stop);
-                }
-                let can_stop_job = running
-                    && sel
-                        .as_ref()
-                        .is_some_and(|s| self.model.status_of(s) == JobStatus::Running);
-                if ui
-                    .add_enabled(can_stop_job, egui::Button::new("■ Stop job"))
-                    .clicked()
-                    && let Some(s) = sel
-                {
-                    self.send(&Ctl::StopJob { name: s });
-                }
-                if ui
-                    .add_enabled(!running, egui::Button::new("⟳ Build"))
-                    .clicked()
-                {
-                    self.rebuild();
+                if ui.button("⟳ Reload").clicked() {
+                    self.model.reload();
+                    self.fitted_for = usize::MAX;
                 }
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Graph, "Graph");

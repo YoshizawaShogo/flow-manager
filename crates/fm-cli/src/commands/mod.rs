@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use fm_engine::Workspace;
 
-use crate::cli::{Cli, Command, RunArgs};
+use crate::cli::{Cli, Command};
 
 /// コマンドが共通で使う情報。
 pub struct Ctx<'a> {
@@ -32,42 +32,44 @@ impl Ctx<'_> {
         };
         Workspace::find(&start, self.cli.global.variant.clone())
     }
+}
 
-    pub fn run_options(&self, args: &RunArgs) -> anyhow::Result<fm_engine::RunOptions> {
-        let mut opts = fm_engine::RunOptions {
-            keep_going: args.keep_going,
-            always: args.always,
-            ..fm_engine::RunOptions::default()
-        };
-        if let Some(j) = args.jobs {
-            opts.jobs = j.max(1);
-        }
-        opts.pty_helper = std::env::current_exe().ok();
-        let ws = self.workspace()?;
-        if ws.variant.is_some() && args.no_sandbox {
-            anyhow::bail!(
-                "variants need the sandbox (they run on an overlay of the work directory)"
-            );
-        }
-        if !args.no_sandbox {
-            match fm_engine::sandbox::probe(&ws) {
-                Ok(()) => {
-                    let settings = fm_engine::sandbox::Settings {
-                        trace: !args.no_trace,
-                        overlay: ws.variant_dirs(),
-                    };
-                    fm_engine::sandbox::configure(&ws, &mut opts, &settings)?;
-                }
-                Err(e) if ws.variant.is_some() => {
-                    anyhow::bail!("variants need the sandbox, which is unavailable here: {e}")
-                }
-                Err(e) => crate::warning!(
-                    "sandbox is unavailable ({e}); running jobs without isolation or tracing"
-                ),
-            }
-        }
-        Ok(opts)
+/// セッションの中で、実行の依頼から設定を作る(サンドボックスの準備を含む)。
+pub fn session_options(
+    ws: &Workspace,
+    req: &fm_engine::session::RunRequest,
+    warn: &dyn Fn(String),
+) -> anyhow::Result<fm_engine::RunOptions> {
+    let mut opts = fm_engine::RunOptions {
+        keep_going: req.keep_going,
+        always: req.always,
+        ..fm_engine::RunOptions::default()
+    };
+    if let Some(j) = req.jobs {
+        opts.jobs = j.max(1);
     }
+    opts.pty_helper = std::env::current_exe().ok();
+    if ws.variant.is_some() && req.no_sandbox {
+        anyhow::bail!("variants need the sandbox (they run on an overlay of the work directory)");
+    }
+    if !req.no_sandbox {
+        match fm_engine::sandbox::probe(ws) {
+            Ok(()) => {
+                let settings = fm_engine::sandbox::Settings {
+                    trace: !req.no_trace,
+                    overlay: ws.variant_dirs(),
+                };
+                fm_engine::sandbox::configure(ws, &mut opts, &settings)?;
+            }
+            Err(e) if ws.variant.is_some() => {
+                anyhow::bail!("variants need the sandbox, which is unavailable here: {e}")
+            }
+            Err(e) => warn(format!(
+                "sandbox is unavailable ({e}); running jobs without isolation or tracing"
+            )),
+        }
+    }
+    Ok(opts)
 }
 
 pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
@@ -82,6 +84,11 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Gui => gui::run(&ctx),
         Command::Variants => variants::run(&ctx),
         Command::Mcp => mcp::run(&ctx),
+        Command::Session => {
+            let ws = ctx.workspace()?;
+            fm_engine::session::serve(&ws, &session_options)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Lint { strict } => lint::lint(&ctx, *strict),
         Command::Fmt { check } => lint::fmt(&ctx, *check),
     }

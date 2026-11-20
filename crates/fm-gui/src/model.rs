@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use fm_engine::events::{Event, JobStatus, TargetInfo};
 use fm_engine::hash::now_ms;
-use fm_engine::{Workspace, control, history};
+use fm_engine::{Workspace, history, session};
 
 use crate::layout::{self, Pos};
 
@@ -42,16 +42,21 @@ impl Model {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let ws2 = ws.clone();
-        // 接続係: 実行中の fm run があればつなぎ、イベントを流す。終わったら待ち直す。
+        // 接続係: 動いているセッションがあればつなぎ、イベントを流す。終わったら待ち直す。
         std::thread::spawn(move || {
             loop {
-                if let Some(stream) = control::connect(&ws2) {
+                if let Some(mut stream) = session::connect(&ws2)
+                    && session::send(&mut stream, &session::Request::Subscribe).is_ok()
+                {
                     if tx.send(Feed::Connected).is_err() {
                         return;
                     }
                     ctx.request_repaint();
-                    for e in control::events(stream) {
-                        if tx.send(Feed::Event(Box::new(e))).is_err() {
+                    for env in session::notices(stream) {
+                        let session::Notice::Run { event } = env.event else {
+                            continue;
+                        };
+                        if tx.send(Feed::Event(Box::new(event))).is_err() {
                             return;
                         }
                         ctx.request_repaint();
