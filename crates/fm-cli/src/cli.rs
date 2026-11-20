@@ -19,6 +19,10 @@ pub struct Cli {
 /// どのサブコマンドでも使えるオプション。
 #[derive(Debug, Args)]
 pub struct GlobalArgs {
+    /// Run as if fm was started in DIR
+    #[arg(short = 'C', long, global = true, value_name = "DIR")]
+    pub directory: Option<std::path::PathBuf>,
+
     /// Show only errors and warnings
     #[arg(short, long, global = true)]
     pub quiet: bool,

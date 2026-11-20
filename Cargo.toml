@@ -12,8 +12,21 @@ authors = ["Shogo Yoshizawa"]
 # 外部クレートの採用基準: 有名で開発が活発なもの、または長年使われて枯れたものだけ。
 # 追加するときは、管理者と活動状況を採用理由としてコメントに残すこと。
 [workspace.dependencies]
+# ワークスペース内クレート。cargo-deny の allow-wildcard-paths = false に従い version を併記する。
+fm-graph = { path = "crates/fm-graph", version = "0.1.0" }
+fm-lang = { path = "crates/fm-lang", version = "0.1.0" }
+fm-engine = { path = "crates/fm-engine", version = "0.1.0" }
+
+# アプリケーション層のエラー型の定番(dtolnay 氏が管理)。
+anyhow = "1"
+# BLAKE3 の考案者チームによる公式実装。ファイル内容のハッシュに使う。
+blake3 = "1"
 # Rust の CLI 引数解析の事実上の標準。clap-rs チームが管理し、開発も活発。
 clap = { version = "4", features = ["derive"] }
+# rust-lang 組織が管理する、長年使われているグロブ展開。Input のパターン展開に使う。
+glob = "0.3"
+# 一時ディレクトリ(テスト用)。Rust の定番で、開発も活発。
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

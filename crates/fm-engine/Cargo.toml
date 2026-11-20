@@ -1,0 +1,19 @@
+[package]
+name = "fm-engine"
+description = "fm の実行エンジン(再実行判定・並列実行・履歴・サンドボックス)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+fm-graph.workspace = true
+fm-lang.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

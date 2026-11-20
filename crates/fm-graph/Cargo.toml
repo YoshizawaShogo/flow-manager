@@ -1,0 +1,12 @@
+[package]
+name = "fm-graph"
+description = "fm の中間表現(fm build が書き出す依存グラフ)とそのテキスト形式"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

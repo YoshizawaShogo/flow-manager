@@ -11,7 +11,14 @@ name = "fm"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 clap.workspace = true
+fm-engine.workspace = true
+fm-graph.workspace = true
+fm-lang.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
