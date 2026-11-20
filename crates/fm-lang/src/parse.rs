@@ -269,10 +269,13 @@ impl<'a> Parser<'a> {
                 if ctx == Ctx::Candidates {
                     return Err(Diag::error(Some(&loc), "Namespace is not allowed here"));
                 }
-                let name = match (words.next(), words.next()) {
-                    (Some(n), None) if n.ends_with(':') => n.trim_end_matches(':'),
+                // `Namespace chip :` のようにコロンの前に空白があっても受け付ける(fm fmt が直す)。
+                let rest = text["Namespace".len()..].trim();
+                let name = match rest.strip_suffix(':') {
+                    Some(n) if !n.trim().is_empty() && !n.trim().contains(' ') => n.trim(),
                     _ => return Err(Diag::error(Some(&loc), "expected 'Namespace <name>:'")),
                 };
+                let _ = words;
                 check_ident(name, &loc)?;
                 let body = self.parse_stmts(cur, Some(indent), Ctx::Namespace)?;
                 stmts.push(Stmt::Namespace {

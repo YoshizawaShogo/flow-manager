@@ -7,6 +7,7 @@
 pub mod diag;
 pub mod edit;
 pub mod eval;
+pub mod format;
 pub mod parse;
 pub mod print;
 pub mod value;

@@ -74,9 +74,17 @@ pub enum Command {
         dry_run: bool,
     },
     /// Check the Flowfile for problems
-    Lint,
-    /// Format the Flowfile
-    Fmt,
+    Lint {
+        /// Fail on warnings too
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Format the Flowfile and the files it sources
+    Fmt {
+        /// Only check; fail if a file is not formatted
+        #[arg(long)]
+        check: bool,
+    },
     /// Open the GUI
     Gui,
 }

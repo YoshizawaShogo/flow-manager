@@ -3,6 +3,7 @@
 mod build;
 mod complete;
 mod gui;
+mod lint;
 mod log;
 mod run;
 mod stats;
@@ -15,7 +16,6 @@ use std::process::ExitCode;
 use fm_engine::Workspace;
 
 use crate::cli::{Cli, Command, RunArgs};
-use crate::error;
 
 /// コマンドが共通で使う情報。
 pub struct Ctx<'a> {
@@ -69,16 +69,8 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
         Command::Gui => gui::run(&ctx),
-        other => {
-            let name = format!("{other:?}").to_lowercase();
-            let name = name
-                .split([' ', '(', '{'])
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            error!("'fm {name}' is not implemented yet");
-            Ok(ExitCode::FAILURE)
-        }
+        Command::Lint { strict } => lint::lint(&ctx, *strict),
+        Command::Fmt { check } => lint::fmt(&ctx, *check),
     }
 }
 
