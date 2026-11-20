@@ -1,0 +1,71 @@
+# cargo-deny の設定。`cargo deny check` で実行する。
+
+[graph]
+# ホストだけでなく、ビルドしうる全プラットフォームで解決した依存グラフを検査する。
+# プラットフォーム固有のクレート(winapi など)も対象にするため。
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+exclude-dev = false
+
+[advisories]
+version = 2
+# 依存ツリーのどこにあっても、メンテ停止・unsound なクレートを報告する。
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# 例外を足すときは、RUSTSEC ID と理由をコメントで残すこと。
+ignore = []
+
+[bans]
+# 重複バージョンはビルド時間・サイズの問題であって正しさの問題ではないので許可する。
+multiple-versions = "allow"
+# ワイルドカード指定はバージョン未固定と同じなので禁止する。
+wildcards = "deny"
+# ワークスペース内の path 依存も version を併記させる(リポジトリ分割に備える)。
+allow-wildcard-paths = false
+highlight = "all"
+deny = [
+    # パーサ/CLI に TLS は不要。OpenSSL を依存ツリーに入れない。
+    { crate = "openssl", use-instead = "rustls" },
+    { crate = "openssl-sys", use-instead = "rustls" },
+]
+skip = []
+skip-tree = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+include-dev = true
+include-build = true
+# 実際に依存ツリーに現れるライセンスだけを許可する。一覧にないライセンスの依存が
+# 入ると失敗するので、内容を確認してから意図して追加すること。
+# 追加してよい候補(自プロジェクトの MIT OR Apache-2.0 と両立する寛容なもの):
+#   "Apache-2.0 WITH LLVM-exception", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause",
+#   "ISC", "Zlib", "BSL-1.0"
+# コピーレフト(GPL/LGPL/AGPL)は、両ライセンスでの再配布を妨げるので追加しない。
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # unicode-ident(clap の derive マクロ経由)が使う。Unicode のデータ表のための寛容なライセンス。
+    "Unicode-3.0",
+]
+exceptions = []
+
+[licenses.private]
+# publish = false のワークスペース内クレートもライセンス検査の対象にする。
+ignore = false
+registries = []
+
+[sources]
+# crates.io 以外からの取得は禁止する。git 依存が必要になったら allow-git に明示する。
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

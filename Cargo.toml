@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# 各クレートは `license.workspace = true` などでここを継承する。
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Shogo Yoshizawa"]
+
+# 外部クレートの採用基準: 有名で開発が活発なもの、または長年使われて枯れたものだけ。
+# 追加するときは、管理者と活動状況を採用理由としてコメントに残すこと。
+[workspace.dependencies]
+# Rust の CLI 引数解析の事実上の標準。clap-rs チームが管理し、開発も活発。
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+
+cargo test --workspace
+
+# サプライチェーンの検査(ライセンス・脆弱性・禁止クレート・取得元)。deny.toml を使う。
+cargo deny check
