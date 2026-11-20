@@ -94,7 +94,35 @@ impl Model {
         self.end_ms.clear();
         self.reasons.clear();
         if let Some((id, path)) = history::runs(&self.ws).into_iter().next() {
-            for j in history::read_jobs(&path) {
+            let jobs = history::read_jobs(&path);
+            // ManagedTarget が実行時に生成した子は中間表現にないので、履歴から親の下に足す。
+            let mut infos = self.infos.clone();
+            for j in &jobs {
+                if infos.iter().any(|i| i.name == j.name) {
+                    continue;
+                }
+                let parent = j
+                    .name
+                    .rsplit_once('.')
+                    .map(|(p, _)| p.to_string())
+                    .filter(|p| infos.iter().any(|i| &i.name == p));
+                if parent.is_some() {
+                    let order = infos.iter().map(|i| i.order).max().unwrap_or(0) + 1;
+                    infos.push(TargetInfo {
+                        name: j.name.clone(),
+                        parent,
+                        deps: Vec::new(),
+                        order,
+                        managed: false,
+                        has_run: true,
+                        interactive: false,
+                    });
+                }
+            }
+            if infos.len() != self.infos.len() {
+                self.set_infos(infos);
+            }
+            for j in jobs {
                 self.status.insert(j.name.clone(), j.status);
                 if matches!(
                     j.status,
