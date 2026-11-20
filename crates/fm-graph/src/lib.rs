@@ -134,6 +134,14 @@ pub struct GlobRecord {
     pub hash: String,
 }
 
+/// `$Env{NAME}` で参照した外部の環境変数と、その値のハッシュ
+/// (値そのものは秘密かもしれないので残さない)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvRecord {
+    pub name: String,
+    pub hash: String,
+}
+
 /// 名前の表の 1 項目。ManagedTarget の子を実行時に評価するときに使う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
@@ -148,6 +156,7 @@ pub struct Graph {
     pub variant: Option<String>,
     pub sources: Vec<Source>,
     pub globs: Vec<GlobRecord>,
+    pub environ: Vec<EnvRecord>,
     pub pools: BTreeMap<String, usize>,
     pub symbols: Vec<Symbol>,
     pub targets: Vec<Target>,
@@ -288,6 +297,9 @@ impl Graph {
         }
         for g in &self.globs {
             let _ = writeln!(s, "glob {} {}", g.hash, g.pattern);
+        }
+        for e in &self.environ {
+            let _ = writeln!(s, "environ {} {}", e.name, e.hash);
         }
         for (name, size) in &self.pools {
             let _ = writeln!(s, "pool {name} {size}");
@@ -438,6 +450,13 @@ impl Graph {
                         hash: hash.to_string(),
                     });
                 }
+                "environ" => {
+                    let (name, hash) = value.split_once(' ').ok_or_else(|| err("bad environ"))?;
+                    g.environ.push(EnvRecord {
+                        name: name.to_string(),
+                        hash: hash.to_string(),
+                    });
+                }
                 "pool" => {
                     let (name, size) = value.split_once(' ').ok_or_else(|| err("bad pool"))?;
                     g.pools.insert(
@@ -512,6 +531,10 @@ mod tests {
             globs: vec![GlobRecord {
                 pattern: "src/*.v".into(),
                 hash: "cd".into(),
+            }],
+            environ: vec![EnvRecord {
+                name: "HOME".into(),
+                hash: "ef".into(),
             }],
             pools: [("lic".to_string(), 2)].into(),
             symbols: vec![

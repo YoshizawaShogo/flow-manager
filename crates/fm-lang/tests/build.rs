@@ -333,3 +333,34 @@ fn sources_are_recorded() {
     assert_eq!(g.sources[1].path, "lib/tools.flow");
     assert_eq!(g.target("lib.t").unwrap().run, vec!["gcc --version"]);
 }
+
+#[test]
+fn environment_variables() {
+    let home = std::env::var("HOME").unwrap();
+    let g = build(
+        "\
+root = $Env{HOME}/tools
+Target t
+    Env
+        TOOL = /opt/tool
+        PATH = $Env{TOOL}/bin:$Env{PATH}
+    Run
+        echo ${root} $Env{TOOL} $$Env{X}
+",
+    );
+    let t = g.target("t").unwrap();
+    assert_eq!(
+        t.run,
+        vec![format!("echo {home}/tools /opt/tool $Env{{X}}")]
+    );
+    let path = std::env::var("PATH").unwrap();
+    assert_eq!(
+        t.env[1],
+        ("PATH".to_string(), format!("/opt/tool/bin:{path}"))
+    );
+    let names: Vec<&str> = g.environ.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["HOME", "PATH"]);
+
+    let e = build_err("Target t\n    Run\n        echo $Env{FM_SURELY_UNSET_VARIABLE_42}\n");
+    assert!(e.contains("is not set"), "{e}");
+}

@@ -150,6 +150,14 @@ pub fn stale_reasons(ws: &Workspace, graph: &Graph) -> Vec<String> {
             Err(_) => out.push(format!("{} was removed", src.path)),
         }
     }
+    for e in &graph.environ {
+        let now = std::env::var(&e.name).map(|v| fm_lang::hash_hex(v.as_bytes()));
+        match now {
+            Ok(h) if h == e.hash => {}
+            Ok(_) => out.push(format!("environment variable {} changed", e.name)),
+            Err(_) => out.push(format!("environment variable {} is no longer set", e.name)),
+        }
+    }
     for g in &graph.globs {
         if fm_lang::glob_hash(&ws.root, &g.pattern) != g.hash {
             out.push(format!("files matching '{}' changed", g.pattern));

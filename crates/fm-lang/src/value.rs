@@ -30,6 +30,8 @@ pub fn parse_path(s: &str) -> Option<Vec<String>> {
 pub enum Piece {
     Lit(String),
     Ref(Vec<String>),
+    /// `$Env{NAME}`: 環境変数(ターゲットの Env ブロック、なければ fm build 時の環境)。
+    Env(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +43,8 @@ pub struct TemplateError {
 /// 値を、文字列と `${…}` 参照の並びに分解する。
 ///
 /// - `${a.b}` は fm の変数の参照
-/// - `$${…}` は `${…}` という文字列そのもの(シェルに渡す)
+/// - `$Env{NAME}` は環境変数の参照
+/// - `$${…}` は `${…}`、`$$Env{…}` は `$Env{…}` という文字列そのもの(シェルに渡す)
 /// - それ以外の `$` はそのまま(`$HOME` などはシェルが展開する)
 pub fn parse_template(s: &str) -> Result<Vec<Piece>, TemplateError> {
     let mut out = Vec::new();
@@ -51,6 +54,28 @@ pub fn parse_template(s: &str) -> Result<Vec<Piece>, TemplateError> {
         if let Some(r) = rest.strip_prefix("$${") {
             lit.push_str("${");
             rest = r;
+        } else if let Some(r) = rest.strip_prefix("$$Env{") {
+            lit.push_str("$Env{");
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("$Env{") {
+            let Some(end) = r.find('}') else {
+                return Err(TemplateError {
+                    message: format!("unterminated '$Env{{' in \"{s}\""),
+                    hint: Some("to pass '$Env{' to the shell, write '$$Env{'".into()),
+                });
+            };
+            let name = &r[..end];
+            if !is_env_key(name) {
+                return Err(TemplateError {
+                    message: format!("invalid environment variable name '$Env{{{name}}}'"),
+                    hint: None,
+                });
+            }
+            if !lit.is_empty() {
+                out.push(Piece::Lit(std::mem::take(&mut lit)));
+            }
+            out.push(Piece::Env(name.to_string()));
+            rest = &r[end + 1..];
         } else if let Some(r) = rest.strip_prefix("${") {
             let Some(end) = r.find('}') else {
                 return Err(TemplateError {
@@ -137,6 +162,11 @@ mod tests {
                 Piece::Lit(" $HOME $$ ${f%.v}".into()),
             ]
         );
+        assert_eq!(
+            parse_template("$Env{HOME}/x $$Env{Y}").unwrap(),
+            vec![Piece::Env("HOME".into()), Piece::Lit("/x $Env{Y}".into())]
+        );
+        assert!(parse_template("$Env{a b}").is_err());
         let e = parse_template("${f%.v}").unwrap_err();
         assert!(e.hint.unwrap().contains("$${f%.v}"));
         assert!(parse_template("${open").is_err());

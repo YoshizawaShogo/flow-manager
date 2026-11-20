@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 
-use fm_graph::{GlobRecord, Graph, Kind, Location, Source, Symbol, Target};
+use fm_graph::{EnvRecord, GlobRecord, Graph, Kind, Location, Source, Symbol, Target};
 
 use crate::diag::{Diag, Loc};
 use crate::parse::{BlockKind, Def, Loader, Parser, Stmt, Value, parse_candidates};
@@ -104,6 +104,10 @@ struct Ev<'r> {
     stack: RefCell<Vec<Id>>,
     root_dir: &'r Path,
     globs: RefCell<BTreeMap<String, String>>,
+    /// 参照した外部の環境変数と、その値のハッシュ。
+    environ: RefCell<BTreeMap<String, String>>,
+    /// 展開中の Env ブロックの項目(自分自身への `$Env{…}` は外部の環境を指す)。
+    env_stack: RefCell<Vec<(Id, String)>>,
     errors: RefCell<Vec<Diag>>,
     warnings: RefCell<Vec<Diag>>,
     lints: RefCell<Vec<Diag>>,
@@ -132,6 +136,8 @@ impl<'r> Ev<'r> {
             stack: RefCell::new(Vec::new()),
             root_dir,
             globs: RefCell::new(BTreeMap::new()),
+            environ: RefCell::new(BTreeMap::new()),
+            env_stack: RefCell::new(Vec::new()),
             errors: RefCell::new(Vec::new()),
             warnings: RefCell::new(Vec::new()),
             lints: RefCell::new(Vec::new()),
@@ -615,9 +621,58 @@ impl<'r> Ev<'r> {
                     r.deps.extend(v.deps);
                     r.files.extend(v.files);
                 }
+                Piece::Env(name) => {
+                    let v = self.env_value(scope, &name, &value.loc)?;
+                    r.text.push_str(&v.text);
+                    r.deps.extend(v.deps);
+                    r.files.extend(v.files);
+                }
             }
         }
         Ok(r)
+    }
+
+    /// `$Env{name}`: 最も内側のターゲットの Env ブロック、なければ外部の環境変数。
+    fn env_value(&self, scope: Id, name: &str, loc: &Loc) -> Result<Resolved, Diag> {
+        let mut cur = Some(scope);
+        while let Some(id) = cur {
+            if let EKind::Def {
+                def,
+                concrete: true,
+                ..
+            } = &self.ents[id].kind
+            {
+                let busy = self
+                    .env_stack
+                    .borrow()
+                    .iter()
+                    .any(|(t, n)| *t == id && n == name);
+                if !busy && let Some(a) = def.env.iter().find(|a| a.name == name) {
+                    self.env_stack.borrow_mut().push((id, name.to_string()));
+                    let r = self.expand(&a.value, id, None);
+                    self.env_stack.borrow_mut().pop();
+                    return r;
+                }
+                break;
+            }
+            cur = self.ents[id].parent;
+        }
+        match std::env::var(name) {
+            Ok(v) => {
+                self.environ
+                    .borrow_mut()
+                    .insert(name.to_string(), crate::hash_hex(v.as_bytes()));
+                Ok(Resolved {
+                    text: v,
+                    ..Resolved::default()
+                })
+            }
+            Err(_) => Err(Diag::error(
+                Some(loc),
+                format!("environment variable '{name}' is not set"),
+            )
+            .with_hint("set it before `fm build`, or define it in the target's Env block")),
+        }
     }
 
     fn sorted_children(&self, id: Id) -> Vec<Id> {
@@ -705,7 +760,11 @@ impl<'r> Ev<'r> {
             }
         }
         for a in &def.env {
-            let r = self.expand(&a.value, id, None)?;
+            // `PATH = …:$Env{PATH}` の右辺の PATH は外部の環境変数を指す。
+            self.env_stack.borrow_mut().push((id, a.name.clone()));
+            let r = self.expand(&a.value, id, None);
+            self.env_stack.borrow_mut().pop();
+            let r = r?;
             t.env.push((a.name.clone(), r.text));
             deps.extend(r.deps);
             files.extend(r.files);
@@ -945,6 +1004,15 @@ pub fn build_from(
             .iter()
             .map(|(pattern, hash)| GlobRecord {
                 pattern: pattern.clone(),
+                hash: hash.clone(),
+            })
+            .collect(),
+        environ: ev
+            .environ
+            .borrow()
+            .iter()
+            .map(|(name, hash)| EnvRecord {
+                name: name.clone(),
                 hash: hash.clone(),
             })
             .collect(),
