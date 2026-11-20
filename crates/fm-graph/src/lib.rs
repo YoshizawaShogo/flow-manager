@@ -257,6 +257,29 @@ impl Graph {
     /// 名前は階層の指定でもある(`chip.cpu` は配下の `chip.cpu.alu` なども含む)。
     /// グロブも使える: `*` は区切り 1 つ分の中の任意の文字列、`**` は 0 段以上の階層。
     /// 例: `chip.*.synth`、`chip.**.synth`、`chip.cpu.syn*`。
+    /// 指定(名前・階層・グロブ)に当たるターゲット。依存は含めない。`names` が空なら全部。
+    pub fn select(&self, names: &[String]) -> Result<BTreeSet<String>, String> {
+        let all = self.targets.iter().map(|t| t.name.clone());
+        if names.is_empty() {
+            return Ok(all.collect());
+        }
+        let mut out = BTreeSet::new();
+        for n in names {
+            let pattern: Vec<&str> = n.split('.').collect();
+            let matched: Vec<String> = self
+                .targets
+                .iter()
+                .map(|t| t.name.clone())
+                .filter(|k| matches_target(&pattern, &k.split('.').collect::<Vec<_>>()))
+                .collect();
+            if matched.is_empty() {
+                return Err(n.clone());
+            }
+            out.extend(matched);
+        }
+        Ok(out)
+    }
+
     pub fn closure(&self, names: &[String]) -> Result<BTreeSet<String>, String> {
         let deps = self.effective_deps();
         let mut stack: Vec<String> = Vec::new();

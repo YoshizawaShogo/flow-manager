@@ -28,6 +28,11 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
     if let Some(j) = args.jobs {
         plan_opts.jobs = j.max(1);
     }
+    if args.force {
+        plan_opts.force = graph
+            .select(&args.targets)
+            .map_err(|n| anyhow::anyhow!("unknown target '{n}'"))?;
+    }
     let plan = fm_engine::plan(&ws, &graph, &state, &args.targets, &plan_opts)?;
     drop(state);
 
@@ -64,6 +69,7 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
         targets: args.targets.clone(),
         keep_going: args.keep_going,
         always: args.always,
+        force: args.force,
         jobs: args.jobs,
         no_sandbox: args.no_sandbox,
         no_trace: args.no_trace,

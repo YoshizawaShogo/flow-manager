@@ -40,6 +40,9 @@ pub struct RunOptions {
     pub keep_going: bool,
     /// 判定を無視してすべて実行する。
     pub always: bool,
+    /// 判定を無視して実行するターゲット(依存先は普通に判定する)。乱数で結果が変わるジョブを
+    /// やり直すときなど。
+    pub force: std::collections::BTreeSet<String>,
     pub wrapper: Option<WrapperFn>,
     pub after_job: Option<AfterJobFn>,
     /// 出力が変わらないまま、この時間が過ぎたら警告する(入力待ちかどうかは問わない)。
@@ -54,6 +57,7 @@ impl std::fmt::Debug for RunOptions {
             .field("jobs", &self.jobs)
             .field("keep_going", &self.keep_going)
             .field("always", &self.always)
+            .field("force", &self.force)
             .field("wrapper", &self.wrapper.is_some())
             .field("after_job", &self.after_job.is_some())
             .field("silence_warning", &self.silence_warning)
@@ -67,6 +71,7 @@ impl Default for RunOptions {
             jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
             keep_going: false,
             always: false,
+            force: std::collections::BTreeSet::new(),
             wrapper: None,
             after_job: None,
             silence_warning: Duration::from_secs(3600),
@@ -135,6 +140,8 @@ pub fn plan(
         let upstream = deps[name].iter().find(|d| p.will_run.contains_key(*d));
         let reason = if opts.always {
             Some("forced by --always".to_string())
+        } else if opts.force.contains(name) {
+            Some("forced".to_string())
         } else if t.kind == Kind::Managed {
             Some("managed targets always run".to_string())
         } else if let Some(d) = upstream {
@@ -500,6 +507,8 @@ impl Runner<'_> {
             Some(f)
         } else if self.opts.always {
             Some("forced by --always".into())
+        } else if self.opts.force.contains(name) {
+            Some("forced".into())
         } else if t.kind == Kind::Managed {
             Some("managed target".into())
         } else {

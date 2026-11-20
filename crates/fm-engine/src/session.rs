@@ -43,6 +43,9 @@ pub struct RunRequest {
     pub keep_going: bool,
     #[serde(default)]
     pub always: bool,
+    /// 指定したターゲット自身を、最新でも実行し直す(依存先は普通に判定する)。
+    #[serde(default)]
+    pub force: bool,
     #[serde(default)]
     pub jobs: Option<usize>,
     #[serde(default)]
@@ -263,10 +266,16 @@ fn execute_one(
         }
     };
     let warn = |t: String| message("warning", t);
-    let opts = match options(ws, req, &warn) {
+    let mut opts = match options(ws, req, &warn) {
         Ok(o) => o,
         Err(e) => return finish_failed(format!("{e:#}")),
     };
+    if req.force {
+        match graph.select(&req.targets) {
+            Ok(s) => opts.force = s,
+            Err(n) => return finish_failed(format!("unknown target '{n}'")),
+        }
+    }
     let state = match crate::state::StateDb::open(&ws.state_dir()) {
         Ok(s) => s,
         Err(e) => return finish_failed(format!("{e:#}")),

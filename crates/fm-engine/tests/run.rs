@@ -474,3 +474,22 @@ fn warns_when_output_stays_silent() {
         .collect();
     assert_eq!(silent, vec!["slow"]);
 }
+
+#[test]
+fn force_reruns_only_the_selected_targets() {
+    let env = setup(CHAIN);
+    write(&env, "in.txt", "abc\n");
+    run(&env, &[]);
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let opts = RunOptions {
+        jobs: 4,
+        force: graph.select(&["app".to_string()]).unwrap(),
+        ..RunOptions::default()
+    };
+    let (ok, r) = run_with(&env, &["app"], opts);
+    assert!(ok);
+    // 依存先(gen)は最新なのでそのまま、選んだ app だけやり直す。
+    assert_eq!(status_of(&r, "gen"), JobStatus::UpToDate);
+    assert_eq!(status_of(&r, "app"), JobStatus::Ok);
+    assert_eq!(read(&env, "runs.log"), "gen\napp\napp\n");
+}

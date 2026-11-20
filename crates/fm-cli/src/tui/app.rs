@@ -33,6 +33,8 @@ pub enum Focus {
 pub enum Right {
     /// 選んだジョブの出力。
     Log,
+    /// 選んだターゲットの定義(入出力・依存・展開済みの Run など)。
+    Target,
     /// 選んだジョブの標準入力にキーを送る(画面は出力のまま)。
     Input,
     Shell,
@@ -87,6 +89,8 @@ pub enum Effect {
 
 pub struct App {
     pub infos: Vec<TargetInfo>,
+    /// 中間表現のターゲット(Target タブで中身を見せる)。
+    pub targets: HashMap<String, fm_graph::Target>,
     pub nodes: Vec<TreeNode>,
     pub status: HashMap<String, JobStatus>,
     pub start_ms: HashMap<String, u64>,
@@ -126,6 +130,7 @@ impl App {
     pub fn new(infos: Vec<TargetInfo>, tz_offset: i64) -> Self {
         let mut app = Self {
             infos: Vec::new(),
+            targets: HashMap::new(),
             nodes: Vec::new(),
             status: HashMap::new(),
             start_ms: HashMap::new(),
@@ -170,6 +175,9 @@ impl App {
     }
 
     pub fn notify(&mut self, level: Level, target: Option<String>, text: String) {
+        // 同じ知らせは重ねず、新しいものとして末尾に移す。
+        self.notices
+            .retain(|n| !(n.level == level && n.target == target && n.text == text));
         self.notices.push(NoticeItem {
             level,
             target,
@@ -337,7 +345,7 @@ impl App {
             E::Planned(result) => match result {
                 Ok(c) if c.will_run == 0 => {
                     self.message = Some(format!(
-                        "everything is up to date ({} target(s))",
+                        "everything is up to date ({} target(s)); F to force a rerun",
                         c.up_to_date
                     ));
                 }
@@ -350,7 +358,7 @@ impl App {
             E::Message(m) => self.message = Some(m),
             E::Tick => self.tick += 1,
         }
-        if self.right != Right::Shell
+        if matches!(self.right, Right::Log | Right::Input)
             && let Some(e) = self.log_effect()
         {
             fx.push(e);
@@ -567,7 +575,7 @@ impl App {
                         }));
                     }
                 }
-                Right::Log => self.focus = Focus::Tree,
+                Right::Log | Right::Target => self.focus = Focus::Tree,
             }
             return;
         }
@@ -587,6 +595,11 @@ impl App {
                 } else {
                     Focus::Tree
                 };
+            }
+            KeyCode::Char(c) if view::TABS.iter().any(|t| view::tab_key(*t) == c) => {
+                if let Some(t) = view::TABS.into_iter().find(|t| view::tab_key(*t) == c) {
+                    self.select_tab(t, fx);
+                }
             }
             KeyCode::Char(c) if self.button_for_key(c).is_some() => {
                 if let Some(b) = self.button_for_key(c) {
@@ -695,6 +708,15 @@ impl App {
                 }));
             }
             Button::RunAll => fx.push(Effect::Plan(RunRequest::default())),
+            Button::ForceRerun => match self.selected.clone() {
+                // 選んだターゲット(グループなら配下)を、最新でもやり直す。依存先は普通に判定する。
+                Some(sel) => fx.push(Effect::Plan(RunRequest {
+                    targets: vec![sel],
+                    force: true,
+                    ..RunRequest::default()
+                })),
+                None => self.message = Some("select what to rerun".into()),
+            },
             Button::RerunFailed => {
                 let failed: Vec<String> = self
                     .status
@@ -723,11 +745,22 @@ impl App {
                 self.message = Some("stopping the run".into());
                 fx.push(Effect::Session(Request::Stop));
             }
-            Button::Log => {
-                self.right = Right::Log;
-                self.focus = Focus::Tree;
+            Button::Quit => {
+                self.quit = true;
+                fx.push(Effect::Quit);
             }
-            Button::Input => match self.selected_target() {
+        }
+    }
+
+    /// 右ペインのタブを切り替える。
+    pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
+        match tab {
+            Right::Log | Right::Target => {
+                self.right = tab;
+                self.focus = Focus::Tree;
+                self.log_scroll = 0;
+            }
+            Right::Input => match self.selected_target() {
                 Some(t) if self.status_of(&t) == JobStatus::Running => {
                     self.right = Right::Input;
                     self.focus = Focus::Terminal;
@@ -736,7 +769,7 @@ impl App {
                 }
                 _ => self.message = Some("select a running job to type into it".into()),
             },
-            Button::Shell => {
+            Right::Shell => {
                 self.right = Right::Shell;
                 self.focus = Focus::Terminal;
                 if self.shell.is_none() {
@@ -747,10 +780,6 @@ impl App {
                     });
                 }
                 self.message = Some("shell; Ctrl-O to leave".into());
-            }
-            Button::Quit => {
-                self.quit = true;
-                fx.push(Effect::Quit);
             }
         }
     }
@@ -771,6 +800,10 @@ impl App {
                 } else if inside(a.bar) {
                     if let Some(b) = view::button_at(self, x) {
                         self.press(b, fx);
+                    }
+                } else if inside(a.tabs) {
+                    if let Some(t) = view::tab_at(self, x) {
+                        self.select_tab(t, fx);
                     }
                 } else if inside(a.tree) {
                     self.focus = Focus::Tree;
@@ -1024,6 +1057,47 @@ mod tests {
         a.update(AppEvent::Planned(Ok(c)));
         let fx = a.update(key(KeyCode::Char('y')));
         assert_eq!(fx, vec![Effect::Submit(RunRequest::default())]);
+
+        // Force rerun は、選んだものを最新でもやり直す依頼になる。
+        let fx = a.update(key(KeyCode::Char('F')));
+        assert_eq!(
+            fx,
+            vec![Effect::Plan(RunRequest {
+                targets: vec!["cpu".into()],
+                force: true,
+                ..RunRequest::default()
+            })]
+        );
+    }
+
+    #[test]
+    fn tabs_are_separate_from_commands() {
+        let mut a = app();
+        a.selected = Some("cpu.alu".into());
+        a.update(key(KeyCode::Char('d')));
+        assert_eq!(a.right, Right::Target);
+        let tabs = view::areas(&a).tabs;
+        let mut x = tabs.x;
+        while view::tab_at(&a, x) != Some(Right::Log) {
+            x += 1;
+        }
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: tabs.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.update(AppEvent::Term(TermEvent::Mouse(click)));
+        assert_eq!(a.right, Right::Log);
+    }
+
+    #[test]
+    fn identical_notices_are_not_repeated() {
+        let mut a = app();
+        for _ in 0..3 {
+            a.notify(Level::Info, Some("x".into()), "x added y".into());
+        }
+        assert_eq!(a.notices.len(), 1);
     }
 
     #[test]

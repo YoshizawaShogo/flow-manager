@@ -123,6 +123,11 @@ pub struct RunArgs {
     #[arg(short = 'B', long)]
     pub always: bool,
 
+    /// Rerun the named targets even if they are up to date (their dependencies are
+    /// checked as usual), e.g. jobs whose results depend on random numbers
+    #[arg(short = 'F', long)]
+    pub force: bool,
+
     /// Do not ask for confirmation before running
     #[arg(short, long)]
     pub yes: bool,

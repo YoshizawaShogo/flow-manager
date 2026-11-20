@@ -60,6 +60,11 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     };
     let infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
     let mut app = App::new(infos, tz_offset());
+    app.targets = graph
+        .targets
+        .iter()
+        .map(|t| (t.name.clone(), t.clone()))
+        .collect();
     load_history(&ws, &mut app);
     let stale = fm_engine::stale_reasons(&ws, &graph);
     if !stale.is_empty() {
@@ -243,7 +248,12 @@ fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, 
         }
     };
     let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
-    let opts = RunOptions::default();
+    let mut opts = RunOptions::default();
+    if req.force {
+        opts.force = graph
+            .select(&req.targets)
+            .map_err(|n| format!("unknown target '{n}'"))?;
+    }
     let p =
         fm_engine::plan(ws, &graph, &state, &req.targets, &opts).map_err(|e| format!("{e:#}"))?;
     if let Some((t, path)) = p.missing.first() {

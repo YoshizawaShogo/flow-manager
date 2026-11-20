@@ -8,7 +8,7 @@
 //! ├ notices ───────────────┤│                                      │
 //! │ ⌨ chip.fpu is waiting  ││                                      │
 //! └────────────────────────┘└──────────────────────────────────────┘
-//!  idle  r Run  a Run all  f Rerun  s Stop  S Stop all  o Log  i Input  t Shell  q Quit
+//!  idle  r Run  a Run all  F Force rerun  f Rerun failed  s Stop job  S Stop all  q Quit
 //! ```
 //!
 //! マウスの当たり判定も、描画と同じ [`areas`] で求める(画面上の位置を覚えておかない)。
@@ -28,29 +28,26 @@ pub const MIN_RIGHT: u16 = 20;
 const BAR_STATE_WIDTH: u16 = 11;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
+/// 下の列のコマンドのボタン(右ペインのタブとは別)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Run,
     RunAll,
+    ForceRerun,
     RerunFailed,
     StopJob,
     StopAll,
-    Log,
-    Input,
-    Shell,
     Quit,
 }
 
 impl Button {
-    pub const ALL: [Button; 9] = [
+    pub const ALL: [Button; 7] = [
         Button::Run,
         Button::RunAll,
+        Button::ForceRerun,
         Button::RerunFailed,
         Button::StopJob,
         Button::StopAll,
-        Button::Log,
-        Button::Input,
-        Button::Shell,
         Button::Quit,
     ];
 
@@ -58,12 +55,10 @@ impl Button {
         match self {
             Button::Run => 'r',
             Button::RunAll => 'a',
+            Button::ForceRerun => 'F',
             Button::RerunFailed => 'f',
             Button::StopJob => 's',
             Button::StopAll => 'S',
-            Button::Log => 'o',
-            Button::Input => 'i',
-            Button::Shell => 't',
             Button::Quit => 'q',
         }
     }
@@ -72,15 +67,52 @@ impl Button {
         match self {
             Button::Run => "Run",
             Button::RunAll => "Run all",
-            Button::RerunFailed => "Rerun",
-            Button::StopJob => "Stop",
+            Button::ForceRerun => "Force rerun",
+            Button::RerunFailed => "Rerun failed",
+            Button::StopJob => "Stop job",
             Button::StopAll => "Stop all",
-            Button::Log => "Log",
-            Button::Input => "Input",
-            Button::Shell => "Shell",
             Button::Quit => "Quit",
         }
     }
+}
+
+/// 右ペインのタブ。
+pub const TABS: [Right; 4] = [Right::Log, Right::Target, Right::Input, Right::Shell];
+
+pub fn tab_key(t: Right) -> char {
+    match t {
+        Right::Log => 'o',
+        Right::Target => 'd',
+        Right::Input => 'i',
+        Right::Shell => 't',
+    }
+}
+
+fn tab_label(t: Right) -> &'static str {
+    match t {
+        Right::Log => "Log",
+        Right::Target => "Target",
+        Right::Input => "Input",
+        Right::Shell => "Shell",
+    }
+}
+
+fn tab_width(t: Right) -> u16 {
+    u16::try_from(tab_label(t).chars().count() + 4).unwrap_or(u16::MAX)
+}
+
+/// タブの列の、`x` の位置にあるタブ。
+pub fn tab_at(app: &App, x: u16) -> Option<Right> {
+    let a = areas(app);
+    let mut pos = a.tabs.x + 1;
+    for t in TABS {
+        let w = tab_width(t);
+        if x >= pos && x < pos + w {
+            return Some(t);
+        }
+        pos += w + 1;
+    }
+    None
 }
 
 /// 画面の区画。
@@ -88,6 +120,8 @@ impl Button {
 pub struct Areas {
     pub tree: Rect,
     pub notices: Rect,
+    /// 右ペインのタブの列。
+    pub tabs: Rect,
     pub right: Rect,
     pub bar: Rect,
     /// 左右の境界の列(ドラッグで幅を変える)。
@@ -103,8 +137,10 @@ pub fn areas(app: &App) -> Areas {
             .saturating_sub(MIN_RIGHT)
             .max(MIN_LEFT.min(main.width)),
     );
-    let [left, right] =
+    let [left, right_col] =
         Layout::horizontal([Constraint::Length(left_w), Constraint::Min(1)]).areas(main);
+    let [tabs, right] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(right_col);
     let wanted = u16::try_from(app.notices.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
@@ -114,6 +150,7 @@ pub fn areas(app: &App) -> Areas {
     Areas {
         tree,
         notices,
+        tabs,
         right,
         bar,
         divider: left.x + left.width.saturating_sub(1),
@@ -140,8 +177,8 @@ fn button_width(b: Button) -> u16 {
 
 fn status_style(s: JobStatus) -> Style {
     let c = match s {
-        JobStatus::Ok => Color::Green,
-        JobStatus::UpToDate | JobStatus::Waiting => Color::DarkGray,
+        JobStatus::Ok | JobStatus::UpToDate => Color::Green,
+        JobStatus::Waiting => Color::DarkGray,
         JobStatus::Failed | JobStatus::Cancelled => Color::Red,
         JobStatus::Skipped => Color::Yellow,
         JobStatus::Running => Color::Blue,
@@ -159,8 +196,7 @@ fn mark(app: &App, name: Option<&str>, s: JobStatus) -> (String, Style) {
         return (if on { "⌨".into() } else { " ".into() }, style);
     }
     let m = match s {
-        JobStatus::Ok => "✔",
-        JobStatus::UpToDate => "·",
+        JobStatus::Ok | JobStatus::UpToDate => "✔",
         JobStatus::Failed => "✘",
         JobStatus::Cancelled => "■",
         JobStatus::Skipped => "⊘",
@@ -206,6 +242,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     let a = areas(app);
     draw_tree(f, app, a.tree);
     draw_notices(f, app, a.notices);
+    draw_tabs(f, app, a.tabs);
     draw_right(f, app, a.right);
     draw_bar(f, app, a.bar);
     if let Some(c) = &app.confirm {
@@ -352,6 +389,17 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 draw_screen(f, sh.parser.screen(), inner, focused);
             }
         }
+        Right::Target => {
+            let name = app.selected.clone().unwrap_or_default();
+            let blk = block(format!(" target: {name} "), false);
+            let inner = blk.inner(area);
+            f.render_widget(blk, area);
+            let lines: Vec<Line<'_>> = target_lines(app, &name)
+                .into_iter()
+                .skip(app.log_scroll)
+                .collect();
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
         Right::Log | Right::Input => {
             let target = app.log_target();
             let mut title = match &target {
@@ -465,6 +513,92 @@ fn color(c: vt100::Color) -> Color {
     }
 }
 
+fn draw_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let mut spans = vec![Span::raw(" ")];
+    for t in TABS {
+        let style = if t == app.right {
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        spans.push(Span::styled(
+            format!(" {} {} ", tab_key(t), tab_label(t)),
+            style,
+        ));
+        spans.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Target タブの中身: 種類・位置・依存・入出力・環境変数・展開済みの Run。
+fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
+    let head = |s: &str| {
+        Line::styled(
+            s.to_string(),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )
+    };
+    let dim = |s: String| Line::styled(s, Style::new().fg(Color::DarkGray));
+    let Some(t) = app.targets.get(name) else {
+        return vec![dim(if app.infos.iter().any(|i| i.name == name) {
+            "generated at run time by a managed target; see its candidates in the parent".into()
+        } else {
+            "select a target to see its definition".into()
+        })];
+    };
+    let mut out = Vec::new();
+    let kind = match (t.kind == fm_graph::Kind::Managed, &t.template) {
+        (true, _) => "ManagedTarget".to_string(),
+        (false, Some(tp)) => format!("Target (instance of Template {tp})"),
+        (false, None) => "Target".to_string(),
+    };
+    out.push(Line::raw(kind));
+    if let Some(l) = &t.location {
+        out.push(dim(format!("defined at {l}")));
+    }
+    if t.priority != 0 || t.pool.is_some() {
+        out.push(dim(format!(
+            "priority {}{}",
+            t.priority,
+            t.pool
+                .as_ref()
+                .map(|p| format!(", pool {p}"))
+                .unwrap_or_default()
+        )));
+    }
+    let mut section = |title: &str, items: Vec<String>| {
+        if !items.is_empty() {
+            out.push(Line::raw(""));
+            out.push(head(title));
+            out.extend(items.into_iter().map(|i| Line::raw(format!("  {i}"))));
+        }
+    };
+    section("Depends on", t.deps.clone());
+    section(
+        "Input",
+        t.inputs.iter().map(|(n, p)| format!("{n} = {p}")).collect(),
+    );
+    section(
+        "Output",
+        t.outputs
+            .iter()
+            .map(|(n, p)| format!("{n} = {p}"))
+            .collect(),
+    );
+    section(
+        "Env",
+        t.env.iter().map(|(k, v)| format!("{k} = {v}")).collect(),
+    );
+    section("Run", t.run.clone());
+    if !t.candidates.is_empty() {
+        section("Candidates", t.candidates.clone());
+    }
+    out
+}
+
 fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     let state = if app.running {
         Span::styled(" ● running ", Style::new().fg(Color::Blue))
@@ -475,17 +609,7 @@ fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     };
     let mut spans = vec![state];
     for b in Button::ALL {
-        let active = matches!(
-            (b, app.right),
-            (Button::Log, Right::Log)
-                | (Button::Input, Right::Input)
-                | (Button::Shell, Right::Shell)
-        );
-        let style = if active {
-            Style::new().bg(Color::Cyan).fg(Color::Black)
-        } else {
-            Style::new().bg(Color::DarkGray).fg(Color::White)
-        };
+        let style = Style::new().bg(Color::DarkGray).fg(Color::White);
         spans.push(Span::styled(format!(" {} {} ", b.key(), b.label()), style));
         spans.push(Span::raw(" "));
     }
@@ -510,8 +634,13 @@ fn draw_confirm(f: &mut Frame<'_>, c: &super::app::Confirm, area: Rect) {
     } else {
         c.request.targets.join(", ")
     };
+    let verb = if c.request.force {
+        "Force rerun"
+    } else {
+        "Run"
+    };
     let mut text = vec![
-        Line::raw(format!("Run {target}?")),
+        Line::raw(format!("{verb} {target}?")),
         Line::raw(format!(
             "{} job(s) to run, {} up to date",
             c.will_run, c.up_to_date
