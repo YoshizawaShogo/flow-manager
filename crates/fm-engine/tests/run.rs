@@ -465,16 +465,12 @@ fn warns_when_output_stays_silent() {
     )
     .unwrap();
     assert!(out.ok);
-    let warnings: Vec<String> = rx
+    let silent: Vec<String> = rx
         .try_iter()
         .filter_map(|e| match e {
-            Event::Message { level, text } if level == "warning" => Some(text),
+            Event::Silent { name, for_ms } if for_ms >= 300 => Some(name),
             _ => None,
         })
         .collect();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(
-        warnings[0].contains("slow has produced no new output"),
-        "{warnings:?}"
-    );
+    assert_eq!(silent, vec!["slow"]);
 }

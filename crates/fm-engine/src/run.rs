@@ -616,7 +616,10 @@ impl Runner<'_> {
                 self.saw_output(&name);
                 self.bus.emit(Event::JobOutput { name, line });
             }
-            Msg::Partial { name, .. } => self.saw_output(&name),
+            Msg::Partial { name, text } => {
+                self.saw_output(&name);
+                self.bus.emit(Event::JobPartial { name, text });
+            }
             Msg::Exited {
                 name,
                 code,
@@ -680,9 +683,9 @@ impl Runner<'_> {
             let silent = now.duration_since(r.last_output);
             if !r.warned_silence && silent >= self.opts.silence_warning {
                 r.warned_silence = true;
-                events.push(Event::Message {
-                    level: "warning".into(),
-                    text: format!("{name} has produced no new output for {}", human(silent)),
+                events.push(Event::Silent {
+                    name: name.clone(),
+                    for_ms: u64::try_from(silent.as_millis()).unwrap_or(u64::MAX),
                 });
             }
             if check_input && r.cancel_at.is_none() {
@@ -1057,17 +1060,5 @@ pub fn load_or_compile(ws: &Workspace) -> Result<(Graph, bool), Vec<fm_lang::Dia
         Ok(Some(g)) => Ok((g, false)),
         Ok(None) => crate::workspace::compile(ws).map(|c| (c.graph, true)),
         Err(e) => Err(vec![fm_lang::Diag::error(None, format!("{e:#}"))]),
-    }
-}
-
-/// 経過時間を短く表す(`1h 05m`、`12m`)。
-fn human(d: Duration) -> String {
-    let m = d.as_secs() / 60;
-    if m >= 60 {
-        format!("{}h {:02}m", m / 60, m % 60)
-    } else if m > 0 {
-        format!("{m}m")
-    } else {
-        format!("{}s", d.as_secs())
     }
 }

@@ -1,0 +1,1035 @@
+//! TUI の状態と、イベントによる更新。
+//!
+//! `App::update` は I/O をしない。状態を変え、実行してほしい処理([`Effect`])を返すだけ。
+//! 描画は `view` が状態から行う。テストはイベントを流して状態と Effect を確かめる。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use fm_engine::events::{Event, JobStatus, TargetInfo};
+use fm_engine::session::{Notice as SessionNotice, Request, RunRequest};
+use fm_engine::tree::{self, TreeNode};
+use ratatui::crossterm::event::{
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+
+use super::keys;
+use super::shell::Shell;
+use super::view::{self, Areas, Button};
+
+/// ジョブごとに覚えておく出力の行数。
+const KEEP_LINES: usize = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Tree,
+    Notices,
+    /// 右ペイン(入力・シェル)にキーを渡す。
+    Terminal,
+}
+
+/// 右ペインの表示。種類ごとに 1 つだけ(ありえない組み合わせを作らない)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Right {
+    /// 選んだジョブの出力。
+    Log,
+    /// 選んだジョブの標準入力にキーを送る(画面は出力のまま)。
+    Input,
+    Shell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Error,
+    Warning,
+    Info,
+}
+
+/// 左下のお知らせ。選ぶと該当するジョブに飛ぶ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeItem {
+    pub level: Level,
+    pub target: Option<String>,
+    pub text: String,
+    /// 入力待ちの知らせ(解除されたら消す)。
+    pub input_wait: bool,
+}
+
+/// 実行の確認(TUI の中で出す)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirm {
+    pub request: RunRequest,
+    pub will_run: usize,
+    pub up_to_date: usize,
+    pub estimate_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// 実行計画を立てる(結果は `AppEvent::Planned` で戻る)。
+    Plan(RunRequest),
+    Submit(RunRequest),
+    /// 動いているセッションへの依頼(停止・入力)。
+    Session(Request),
+    SpawnShell {
+        rows: u16,
+        cols: u16,
+    },
+    ShellWrite(Vec<u8>),
+    ShellResize {
+        rows: u16,
+        cols: u16,
+    },
+    /// 履歴のログを読む(結果は `AppEvent::LogLoaded`)。
+    LoadLog(String),
+    Quit,
+}
+
+pub struct App {
+    pub infos: Vec<TargetInfo>,
+    pub nodes: Vec<TreeNode>,
+    pub status: HashMap<String, JobStatus>,
+    pub start_ms: HashMap<String, u64>,
+    pub took_ms: HashMap<String, u64>,
+    pub reasons: HashMap<String, String>,
+    pub waiting_input: HashSet<String>,
+    pub output: HashMap<String, VecDeque<String>>,
+    pub partial: HashMap<String, String>,
+    /// 履歴から読んだログ(実行中の出力がないジョブ用)。
+    pub history_logs: HashMap<String, Vec<String>>,
+    pub notices: Vec<NoticeItem>,
+    pub run_id: Option<String>,
+    pub live: bool,
+    pub running: bool,
+    pub folds: HashMap<String, bool>,
+    pub selected: Option<String>,
+    pub tree_scroll: usize,
+    pub notice_selected: usize,
+    pub notice_scroll: usize,
+    pub focus: Focus,
+    pub right: Right,
+    /// 出力の表示位置(末尾から何行遡っているか)。0 なら末尾に追従。
+    pub log_scroll: usize,
+    pub shell: Option<Shell>,
+    pub left_width: u16,
+    pub dragging: bool,
+    pub size: (u16, u16),
+    pub tick: u64,
+    pub message: Option<String>,
+    pub confirm: Option<Confirm>,
+    /// 時刻の表示に使う、UTC からのずれ(秒)。
+    pub tz_offset: i64,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(infos: Vec<TargetInfo>, tz_offset: i64) -> Self {
+        let mut app = Self {
+            infos: Vec::new(),
+            nodes: Vec::new(),
+            status: HashMap::new(),
+            start_ms: HashMap::new(),
+            took_ms: HashMap::new(),
+            reasons: HashMap::new(),
+            waiting_input: HashSet::new(),
+            output: HashMap::new(),
+            partial: HashMap::new(),
+            history_logs: HashMap::new(),
+            notices: Vec::new(),
+            run_id: None,
+            live: false,
+            running: false,
+            folds: HashMap::new(),
+            selected: None,
+            tree_scroll: 0,
+            notice_selected: 0,
+            notice_scroll: 0,
+            focus: Focus::Tree,
+            right: Right::Log,
+            log_scroll: 0,
+            shell: None,
+            left_width: 48,
+            dragging: false,
+            size: (120, 40),
+            tick: 0,
+            message: None,
+            confirm: None,
+            tz_offset,
+            quit: false,
+        };
+        app.set_infos(infos);
+        app
+    }
+
+    pub fn set_infos(&mut self, infos: Vec<TargetInfo>) {
+        self.nodes = tree::build(&tree::display_order(&infos));
+        self.infos = infos;
+        if self.selected.is_none() {
+            self.selected = self.rows().first().map(|(_, n)| n.path.clone());
+        }
+    }
+
+    pub fn notify(&mut self, level: Level, target: Option<String>, text: String) {
+        self.notices.push(NoticeItem {
+            level,
+            target,
+            text,
+            input_wait: false,
+        });
+    }
+
+    pub fn status_of(&self, name: &str) -> JobStatus {
+        self.status.get(name).copied().unwrap_or(JobStatus::Waiting)
+    }
+
+    /// ノード配下のターゲットの状態をまとめる: (完了数, 総数, 代表の状態)。
+    pub fn summary(&self, node: &TreeNode) -> (usize, usize, JobStatus) {
+        let targets = node.targets();
+        let statuses: Vec<JobStatus> = targets.iter().map(|t| self.status_of(t)).collect();
+        let done = statuses.iter().filter(|s| s.is_done()).count();
+        let rep = if statuses
+            .iter()
+            .any(|s| matches!(s, JobStatus::Failed | JobStatus::Cancelled))
+        {
+            JobStatus::Failed
+        } else if statuses.contains(&JobStatus::Running) {
+            JobStatus::Running
+        } else if done == statuses.len() && statuses.iter().all(|s| *s == JobStatus::UpToDate) {
+            JobStatus::UpToDate
+        } else if done == statuses.len() && statuses.contains(&JobStatus::Skipped) {
+            JobStatus::Skipped
+        } else if done == statuses.len() && done > 0 {
+            JobStatus::Ok
+        } else {
+            JobStatus::Waiting
+        };
+        (done, targets.len(), rep)
+    }
+
+    pub fn expanded(&self, node: &TreeNode) -> bool {
+        if let Some(open) = self.folds.get(&node.path) {
+            return *open;
+        }
+        // 自動: 配下が全部成功して終わったら畳む(最上位は畳まない。全体が 1 行になってしまうため)。
+        if !node.path.contains('.') {
+            return true;
+        }
+        let (done, total, rep) = self.summary(node);
+        !(done == total && done > 0 && matches!(rep, JobStatus::Ok | JobStatus::UpToDate))
+    }
+
+    pub fn rows(&self) -> Vec<(usize, &TreeNode)> {
+        tree::flatten(&self.nodes, &|n| self.expanded(n))
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        let sel = self.selected.as_deref()?;
+        self.rows().iter().position(|(_, n)| n.path == sel)
+    }
+
+    /// 選んでいるのがターゲット(実行できるもの)ならその名前。
+    pub fn selected_target(&self) -> Option<String> {
+        let sel = self.selected.as_ref()?;
+        self.infos
+            .iter()
+            .any(|i| &i.name == sel)
+            .then(|| sel.clone())
+    }
+
+    /// 出力を表示するジョブ。
+    pub fn log_target(&self) -> Option<String> {
+        self.selected.clone()
+    }
+
+    /// `target` を選び、祖先を開き、見える位置までスクロールする。
+    pub fn jump_to(&mut self, target: &str) {
+        let mut prefix = String::new();
+        for seg in target.split('.') {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(seg);
+            if prefix != target {
+                self.folds.insert(prefix.clone(), true);
+            }
+        }
+        self.selected = Some(target.to_string());
+        self.log_scroll = 0;
+        self.focus = Focus::Tree;
+        self.ensure_visible();
+    }
+
+    fn ensure_visible(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        let height = usize::from(view::areas(self).tree.height.saturating_sub(2)).max(1);
+        if row < self.tree_scroll {
+            self.tree_scroll = row;
+        } else if row >= self.tree_scroll + height {
+            self.tree_scroll = row + 1 - height;
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let rows: Vec<String> = self.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        if rows.is_empty() {
+            return;
+        }
+        let cur = self.selected_row().unwrap_or(0);
+        let next = cur.saturating_add_signed(delta).min(rows.len() - 1);
+        self.selected = Some(rows[next].clone());
+        self.log_scroll = 0;
+        self.ensure_visible();
+    }
+
+    /// 選んだジョブの出力を、履歴から読む必要があれば Effect を返す(1 回だけ)。
+    fn log_effect(&mut self) -> Option<Effect> {
+        let t = self.selected_target()?;
+        if self.output.contains_key(&t) || self.history_logs.contains_key(&t) {
+            return None;
+        }
+        // 読み終わるまでの間は空として扱い、何度も読みに行かない。
+        self.history_logs.insert(t.clone(), Vec::new());
+        Some(Effect::LoadLog(t))
+    }
+
+    /// 表示する出力の行(末尾の未確定の行も含む)。
+    pub fn log_lines(&self, target: &str) -> Vec<String> {
+        let mut lines: Vec<String> = match self.output.get(target) {
+            Some(buf) => buf.iter().cloned().collect(),
+            None => self.history_logs.get(target).cloned().unwrap_or_default(),
+        };
+        if let Some(p) = self.partial.get(target) {
+            lines.push(p.clone());
+        }
+        lines
+    }
+
+    pub fn update(&mut self, event: super::AppEvent) -> Vec<Effect> {
+        use super::AppEvent as E;
+        let mut fx = Vec::new();
+        match event {
+            E::Term(t) => self.term_event(t, &mut fx),
+            E::Notice(env) => {
+                if let SessionNotice::Run { event } = env.event {
+                    self.run_event(event, &mut fx);
+                }
+            }
+            E::Connected => self.live = true,
+            E::Disconnected => {
+                self.live = false;
+                self.running = false;
+            }
+            E::Shell(bytes) => {
+                if let Some(s) = &mut self.shell {
+                    s.parser.process(&bytes);
+                }
+            }
+            E::ShellExited => {
+                self.shell = None;
+                if self.right == Right::Shell {
+                    self.right = Right::Log;
+                    self.focus = Focus::Tree;
+                }
+                self.message = Some("the shell exited".into());
+            }
+            E::Planned(result) => match result {
+                Ok(c) if c.will_run == 0 => {
+                    self.message = Some(format!(
+                        "everything is up to date ({} target(s))",
+                        c.up_to_date
+                    ));
+                }
+                Ok(c) => self.confirm = Some(c),
+                Err(e) => self.notify(Level::Error, None, e),
+            },
+            E::LogLoaded { target, lines } => {
+                self.history_logs.insert(target, lines);
+            }
+            E::Message(m) => self.message = Some(m),
+            E::Tick => self.tick += 1,
+        }
+        if self.right != Right::Shell
+            && let Some(e) = self.log_effect()
+        {
+            fx.push(e);
+        }
+        fx
+    }
+
+    fn run_event(&mut self, event: Event, fx: &mut Vec<Effect>) {
+        match event {
+            Event::RunStarted {
+                run_id, targets, ..
+            } => {
+                self.run_id = Some(run_id);
+                self.running = true;
+                for t in &targets {
+                    self.status.insert(t.name.clone(), JobStatus::Waiting);
+                    self.output.remove(&t.name);
+                    self.partial.remove(&t.name);
+                    self.history_logs.remove(&t.name);
+                    self.reasons.remove(&t.name);
+                }
+                let mut infos = self.infos.clone();
+                for t in targets {
+                    if !infos.iter().any(|i| i.name == t.name) {
+                        infos.push(t);
+                    }
+                }
+                self.set_infos(infos);
+            }
+            Event::TargetsAdded { parent, targets } => {
+                let names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+                let mut infos = self.infos.clone();
+                infos.retain(|i| !names.contains(&i.name));
+                infos.extend(targets);
+                self.set_infos(infos);
+                self.notify(
+                    Level::Info,
+                    Some(parent.clone()),
+                    format!("{parent} added {}", names.join(", ")),
+                );
+            }
+            Event::JobStarted { name, at_ms } => {
+                self.status.insert(name.clone(), JobStatus::Running);
+                self.start_ms.insert(name, at_ms);
+            }
+            Event::JobOutput { name, line } => {
+                self.partial.remove(&name);
+                let buf = self.output.entry(name).or_default();
+                buf.push_back(strip_ansi(&line));
+                if buf.len() > KEEP_LINES {
+                    buf.pop_front();
+                }
+            }
+            Event::JobPartial { name, text } => {
+                self.partial.insert(name, strip_ansi(&text));
+            }
+            Event::JobFinished {
+                name,
+                status,
+                duration_ms,
+                reason,
+                ..
+            } => {
+                self.status.insert(name.clone(), status);
+                self.took_ms.insert(name.clone(), duration_ms);
+                self.waiting_input.remove(&name);
+                self.notices
+                    .retain(|n| !(n.input_wait && n.target.as_deref() == Some(&name)));
+                if let Some(r) = &reason {
+                    self.reasons.insert(name.clone(), r.clone());
+                }
+                if matches!(status, JobStatus::Failed | JobStatus::Cancelled) {
+                    let why = reason.unwrap_or_else(|| "failed".into());
+                    self.notify(Level::Error, Some(name.clone()), format!("{name}: {why}"));
+                }
+                if self.right == Right::Input
+                    && self.selected.as_deref() == Some(&name)
+                    && self.focus == Focus::Terminal
+                {
+                    self.right = Right::Log;
+                    self.focus = Focus::Tree;
+                }
+            }
+            Event::InputWait {
+                name,
+                waiting,
+                detail,
+            } => {
+                if waiting {
+                    self.waiting_input.insert(name.clone());
+                    self.notices.push(NoticeItem {
+                        level: Level::Warning,
+                        target: Some(name.clone()),
+                        text: format!("{name} is waiting for input ({detail}); press i to type"),
+                        input_wait: true,
+                    });
+                } else {
+                    self.waiting_input.remove(&name);
+                    self.notices
+                        .retain(|n| !(n.input_wait && n.target.as_deref() == Some(&name)));
+                }
+            }
+            Event::Silent { name, for_ms } => {
+                self.notify(
+                    Level::Warning,
+                    Some(name.clone()),
+                    format!(
+                        "{name}: no new output for {}",
+                        crate::commands::util::duration(for_ms)
+                    ),
+                );
+            }
+            Event::Message { level, text } => {
+                let lv = match level.as_str() {
+                    "error" => Level::Error,
+                    "warning" => Level::Warning,
+                    "info" => Level::Info,
+                    _ => return,
+                };
+                self.notify(lv, None, text);
+            }
+            Event::RunFinished { ok, .. } => {
+                self.running = false;
+                self.message = Some(if ok {
+                    "run finished".into()
+                } else {
+                    "run finished with errors".into()
+                });
+                let _ = fx;
+            }
+        }
+    }
+
+    fn term_event(&mut self, ev: TermEvent, fx: &mut Vec<Effect>) {
+        match ev {
+            TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.key(k, fx),
+            TermEvent::Mouse(m) => self.mouse(m, fx),
+            TermEvent::Paste(text) => match (self.focus, self.right) {
+                (Focus::Terminal, Right::Shell) => {
+                    let bracketed = self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.parser.screen().bracketed_paste());
+                    let mut data = Vec::new();
+                    if bracketed {
+                        data.extend_from_slice(b"\x1b[200~");
+                    }
+                    data.extend_from_slice(text.as_bytes());
+                    if bracketed {
+                        data.extend_from_slice(b"\x1b[201~");
+                    }
+                    fx.push(Effect::ShellWrite(data));
+                }
+                (Focus::Terminal, Right::Input) => {
+                    if let Some(t) = self.selected_target() {
+                        fx.push(Effect::Session(Request::Input {
+                            name: t,
+                            data: text,
+                        }));
+                    }
+                }
+                _ => {}
+            },
+            TermEvent::Resize(w, h) => {
+                self.size = (w, h);
+                let r = view::areas(self).right;
+                fx.push(Effect::ShellResize {
+                    rows: r.height.saturating_sub(2),
+                    cols: r.width.saturating_sub(2),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // 確認の窓。
+        if let Some(c) = self.confirm.take() {
+            if matches!(k.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter) {
+                self.message = Some(format!("starting {} job(s)", c.will_run));
+                fx.push(Effect::Submit(c.request));
+            } else {
+                self.message = Some("cancelled".into());
+            }
+            return;
+        }
+        // 右ペインにフォーカスがあるときは、Ctrl-O 以外のキーをすべて渡す。
+        if self.focus == Focus::Terminal {
+            if ctrl && k.code == KeyCode::Char('o') {
+                self.focus = Focus::Tree;
+                return;
+            }
+            match self.right {
+                Right::Shell => {
+                    let app_cursor = self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.parser.screen().application_cursor());
+                    if let Some(s) = self.shell.as_mut() {
+                        s.parser.screen_mut().set_scrollback(0);
+                    }
+                    if let Some(bytes) = keys::encode(k, app_cursor) {
+                        fx.push(Effect::ShellWrite(bytes));
+                    }
+                }
+                Right::Input => {
+                    if let (Some(t), Some(bytes)) = (self.selected_target(), keys::encode(k, false))
+                    {
+                        self.log_scroll = 0;
+                        fx.push(Effect::Session(Request::Input {
+                            name: t,
+                            data: String::from_utf8_lossy(&bytes).into_owned(),
+                        }));
+                    }
+                }
+                Right::Log => self.focus = Focus::Tree,
+            }
+            return;
+        }
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            fx.push(Effect::Quit);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('q') => {
+                self.quit = true;
+                fx.push(Effect::Quit);
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = if self.focus == Focus::Tree && !self.notices.is_empty() {
+                    Focus::Notices
+                } else {
+                    Focus::Tree
+                };
+            }
+            KeyCode::Char(c) if self.button_for_key(c).is_some() => {
+                if let Some(b) = self.button_for_key(c) {
+                    self.press(b, fx);
+                }
+            }
+            _ if self.focus == Focus::Notices => self.notice_key(k),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home => self.move_selection(isize::MIN / 2),
+            KeyCode::End => self.move_selection(isize::MAX / 2),
+            KeyCode::Left => self.set_fold(false),
+            KeyCode::Right => self.set_fold(true),
+            KeyCode::Enter | KeyCode::Char(' ') => self.toggle_fold(),
+            KeyCode::Char('[') => self.scroll_log(5),
+            KeyCode::Char(']') => self.scroll_log(-5),
+            _ => {}
+        }
+    }
+
+    fn notice_key(&mut self, k: KeyEvent) {
+        let n = self.notices.len();
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.notice_selected = self.notice_selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.notice_selected = (self.notice_selected + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Enter => self.open_notice(self.notice_selected),
+            KeyCode::Char('c') => {
+                self.notices.retain(|x| x.input_wait);
+                self.notice_selected = 0;
+                self.notice_scroll = 0;
+                self.focus = Focus::Tree;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_notice(&mut self, idx: usize) {
+        self.notice_selected = idx;
+        if let Some(t) = self.notices.get(idx).and_then(|n| n.target.clone()) {
+            self.jump_to(&t);
+        }
+    }
+
+    fn set_fold(&mut self, open: bool) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        let rows = self.rows();
+        let Some((_, node)) = rows.iter().find(|(_, n)| n.path == sel) else {
+            return;
+        };
+        if !node.children.is_empty() {
+            let path = node.path.clone();
+            self.folds.insert(path, open);
+        } else if !open && let Some((parent, _)) = sel.rsplit_once('.') {
+            // 子で ← を押したら親へ。
+            self.selected = Some(parent.to_string());
+            self.ensure_visible();
+        }
+    }
+
+    fn toggle_fold(&mut self) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        let rows = self.rows();
+        if let Some((_, node)) = rows.iter().find(|(_, n)| n.path == sel)
+            && !node.children.is_empty()
+        {
+            let open = self.expanded(node);
+            self.folds.insert(sel, !open);
+        }
+    }
+
+    fn scroll_log(&mut self, delta: isize) {
+        if self.right == Right::Shell {
+            if let Some(s) = self.shell.as_mut() {
+                let cur = s.parser.screen().scrollback();
+                s.parser
+                    .screen_mut()
+                    .set_scrollback(cur.saturating_add_signed(delta));
+            }
+            return;
+        }
+        let total = self.log_target().map_or(0, |t| self.log_lines(&t).len());
+        self.log_scroll = self.log_scroll.saturating_add_signed(delta).min(total);
+    }
+
+    fn button_for_key(&self, c: char) -> Option<Button> {
+        Button::ALL.into_iter().find(|b| b.key() == c)
+    }
+
+    pub fn press(&mut self, b: Button, fx: &mut Vec<Effect>) {
+        match b {
+            Button::Run => {
+                let targets: Vec<String> = self.selected.clone().into_iter().collect();
+                fx.push(Effect::Plan(RunRequest {
+                    targets,
+                    ..RunRequest::default()
+                }));
+            }
+            Button::RunAll => fx.push(Effect::Plan(RunRequest::default())),
+            Button::RerunFailed => {
+                let failed: Vec<String> = self
+                    .status
+                    .iter()
+                    .filter(|(_, s)| matches!(s, JobStatus::Failed | JobStatus::Cancelled))
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| self.infos.iter().any(|i| &i.name == n && i.has_run))
+                    .collect();
+                if failed.is_empty() {
+                    self.message = Some("nothing has failed".into());
+                } else {
+                    fx.push(Effect::Plan(RunRequest {
+                        targets: failed,
+                        ..RunRequest::default()
+                    }));
+                }
+            }
+            Button::StopJob => match self.selected_target() {
+                Some(t) if self.status_of(&t) == JobStatus::Running => {
+                    self.message = Some(format!("stopping {t}"));
+                    fx.push(Effect::Session(Request::StopJob { name: t }));
+                }
+                _ => self.message = Some("select a running job to stop it".into()),
+            },
+            Button::StopAll => {
+                self.message = Some("stopping the run".into());
+                fx.push(Effect::Session(Request::Stop));
+            }
+            Button::Log => {
+                self.right = Right::Log;
+                self.focus = Focus::Tree;
+            }
+            Button::Input => match self.selected_target() {
+                Some(t) if self.status_of(&t) == JobStatus::Running => {
+                    self.right = Right::Input;
+                    self.focus = Focus::Terminal;
+                    self.log_scroll = 0;
+                    self.message = Some(format!("typing into {t}; Ctrl-O to leave"));
+                }
+                _ => self.message = Some("select a running job to type into it".into()),
+            },
+            Button::Shell => {
+                self.right = Right::Shell;
+                self.focus = Focus::Terminal;
+                if self.shell.is_none() {
+                    let r = view::areas(self).right;
+                    fx.push(Effect::SpawnShell {
+                        rows: r.height.saturating_sub(2),
+                        cols: r.width.saturating_sub(2),
+                    });
+                }
+                self.message = Some("shell; Ctrl-O to leave".into());
+            }
+            Button::Quit => {
+                self.quit = true;
+                fx.push(Effect::Quit);
+            }
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent, fx: &mut Vec<Effect>) {
+        let a: Areas = view::areas(self);
+        let (x, y) = (m.column, m.row);
+        let inside = |r: ratatui::layout::Rect| {
+            x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+        };
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.confirm.is_some() {
+                    return;
+                }
+                if x == a.divider && y < a.bar.y {
+                    self.dragging = true;
+                } else if inside(a.bar) {
+                    if let Some(b) = view::button_at(self, x) {
+                        self.press(b, fx);
+                    }
+                } else if inside(a.tree) {
+                    self.focus = Focus::Tree;
+                    let row = usize::from(y.saturating_sub(a.tree.y + 1)) + self.tree_scroll;
+                    let rows: Vec<(usize, String, bool)> = self
+                        .rows()
+                        .iter()
+                        .map(|(d, n)| (*d, n.path.clone(), !n.children.is_empty()))
+                        .collect();
+                    if let Some((_, path, group)) = rows.get(row).cloned() {
+                        let same = self.selected.as_deref() == Some(path.as_str());
+                        self.selected = Some(path);
+                        self.log_scroll = 0;
+                        if group && same {
+                            self.toggle_fold();
+                        }
+                    }
+                } else if inside(a.notices) {
+                    let row = usize::from(y.saturating_sub(a.notices.y + 1)) + self.notice_scroll;
+                    if row < self.notices.len() {
+                        self.open_notice(row);
+                    }
+                } else if inside(a.right) && self.right != Right::Log {
+                    self.focus = Focus::Terminal;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                self.left_width =
+                    x.clamp(view::MIN_LEFT, self.size.0.saturating_sub(view::MIN_RIGHT));
+                let r = view::areas(self).right;
+                fx.push(Effect::ShellResize {
+                    rows: r.height.saturating_sub(2),
+                    cols: r.width.saturating_sub(2),
+                });
+            }
+            MouseEventKind::Up(_) => self.dragging = false,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta: isize = if m.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                if inside(a.tree) {
+                    let max = self.rows().len().saturating_sub(1);
+                    self.tree_scroll = self.tree_scroll.saturating_add_signed(delta).min(max);
+                } else if inside(a.notices) {
+                    let max = self.notices.len().saturating_sub(1);
+                    self.notice_scroll = self.notice_scroll.saturating_add_signed(delta).min(max);
+                } else if inside(a.right) {
+                    self.scroll_log(-delta);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 表示用に、端末の制御文字(色・カーソル移動)を取り除く。`\r` で上書きされる進捗表示は最後の部分を残す。
+pub fn strip_ansi(s: &str) -> String {
+    let s = s.rsplit('\r').find(|p| !p.is_empty()).unwrap_or("");
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\t' {
+            out.push_str("    ");
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::AppEvent;
+    use fm_engine::session::Envelope;
+
+    fn info(name: &str, order: usize, deps: &[&str]) -> TargetInfo {
+        TargetInfo {
+            name: name.into(),
+            parent: None,
+            deps: deps.iter().map(|s| s.to_string()).collect(),
+            order,
+            managed: false,
+            has_run: true,
+        }
+    }
+
+    fn app() -> App {
+        App::new(
+            vec![
+                info("rtl.a", 0, &[]),
+                info("rtl.b", 1, &[]),
+                info("cpu.alu", 2, &["rtl.a"]),
+            ],
+            0,
+        )
+    }
+
+    fn run(event: Event) -> AppEvent {
+        AppEvent::Notice(Envelope {
+            ticket: Some(1),
+            event: SessionNotice::Run { event },
+        })
+    }
+
+    fn key(c: KeyCode) -> AppEvent {
+        AppEvent::Term(TermEvent::Key(KeyEvent::new(c, KeyModifiers::NONE)))
+    }
+
+    fn finished(name: &str, status: JobStatus) -> AppEvent {
+        run(Event::JobFinished {
+            name: name.into(),
+            status,
+            at_ms: 0,
+            duration_ms: 1000,
+            exit_code: Some(0),
+            reason: Some("exit code 1".into()),
+        })
+    }
+
+    #[test]
+    fn finished_groups_fold_and_failures_become_notices() {
+        let mut a = app();
+        a.update(finished("rtl.a", JobStatus::Ok));
+        a.update(finished("rtl.b", JobStatus::Ok));
+        a.update(finished("cpu.alu", JobStatus::Failed));
+        let paths: Vec<String> = a.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        // 最上位の階層は、全部成功しても畳まない。
+        assert_eq!(paths, vec!["rtl", "rtl.a", "rtl.b", "cpu", "cpu.alu"]);
+
+        // それより下の階層は、全部成功したら畳む。失敗があれば開いたまま。
+        let mut b = App::new(
+            vec![
+                info("top.rtl.a", 0, &[]),
+                info("top.rtl.b", 1, &[]),
+                info("top.cpu.alu", 2, &[]),
+            ],
+            0,
+        );
+        b.update(finished("top.rtl.a", JobStatus::Ok));
+        b.update(finished("top.rtl.b", JobStatus::Ok));
+        b.update(finished("top.cpu.alu", JobStatus::Failed));
+        let paths: Vec<String> = b.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        assert_eq!(paths, vec!["top", "top.rtl", "top.cpu", "top.cpu.alu"]);
+        assert_eq!(a.notices.len(), 1);
+        assert_eq!(a.notices[0].target.as_deref(), Some("cpu.alu"));
+    }
+
+    #[test]
+    fn clicking_a_notice_jumps_to_its_job() {
+        let mut a = app();
+        a.update(finished("rtl.a", JobStatus::Ok));
+        a.update(finished("rtl.b", JobStatus::Ok));
+        a.notify(Level::Warning, Some("rtl.b".into()), "look".into());
+        a.selected = Some("cpu.alu".into());
+        let notices = view::areas(&a).notices;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: notices.x + 2,
+            row: notices.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.update(AppEvent::Term(TermEvent::Mouse(click)));
+        assert_eq!(a.selected.as_deref(), Some("rtl.b"));
+        // 畳まれていた rtl が開いている。
+        assert!(a.rows().iter().any(|(_, n)| n.path == "rtl.b"));
+    }
+
+    #[test]
+    fn input_mode_sends_keys_to_the_job() {
+        let mut a = app();
+        a.update(run(Event::JobStarted {
+            name: "cpu.alu".into(),
+            at_ms: 0,
+        }));
+        a.update(run(Event::InputWait {
+            name: "cpu.alu".into(),
+            waiting: true,
+            detail: "sh".into(),
+        }));
+        assert!(a.notices[0].input_wait);
+        a.selected = Some("cpu.alu".into());
+        a.update(key(KeyCode::Char('i')));
+        assert_eq!(a.focus, Focus::Terminal);
+        let fx = a.update(key(KeyCode::Char('y')));
+        assert_eq!(
+            fx,
+            vec![Effect::Session(Request::Input {
+                name: "cpu.alu".into(),
+                data: "y".into()
+            })]
+        );
+        // q もジョブへの入力になる(TUI は終了しない)。
+        let fx = a.update(key(KeyCode::Char('q')));
+        assert!(
+            !a.quit
+                && matches!(&fx[0], Effect::Session(Request::Input { data, .. }) if data == "q")
+        );
+        a.update(run(Event::InputWait {
+            name: "cpu.alu".into(),
+            waiting: false,
+            detail: String::new(),
+        }));
+        assert!(a.notices.is_empty());
+        let ctrl_o = AppEvent::Term(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        a.update(ctrl_o);
+        assert_eq!(a.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn run_asks_for_confirmation() {
+        let mut a = app();
+        a.selected = Some("cpu".into());
+        let fx = a.update(key(KeyCode::Char('r')));
+        assert_eq!(
+            fx,
+            vec![Effect::Plan(RunRequest {
+                targets: vec!["cpu".into()],
+                ..RunRequest::default()
+            })]
+        );
+        let c = Confirm {
+            request: RunRequest::default(),
+            will_run: 2,
+            up_to_date: 1,
+            estimate_ms: 0,
+        };
+        a.update(AppEvent::Planned(Ok(c)));
+        let fx = a.update(key(KeyCode::Char('y')));
+        assert_eq!(fx, vec![Effect::Submit(RunRequest::default())]);
+    }
+
+    #[test]
+    fn strips_control_sequences() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi("10%\r50%\r"), "50%");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+    }
+}

@@ -1,0 +1,365 @@
+//! `fm tui`: ジョブの管理と制御の画面。
+//!
+//! - 左上: ジョブの階層(状態・開始時刻・所要時間)。配下が全部成功した階層は畳む
+//! - 左下: お知らせ(失敗・入力待ち・長い沈黙・子の生成など)。選ぶとそのジョブへ飛ぶ
+//! - 右: 選んだジョブの出力 / ジョブへの入力 / 普通のシェル
+//! - 下: ボタン(マウスでもキーでも押せる)
+//!
+//! 実行はセッション(裏で動くエンジン)が行い、TUI はその様子を映して依頼を送るだけ。
+//! TUI を閉じても、SSH が切れても、ジョブは続く。開き直せば続きから見られる。
+//!
+//! 構成: すべての入力(キー・マウス・セッションの知らせ・シェルの出力・時刻)を 1 本の
+//! 流れにまとめ、`App::update` が状態を変えて Effect を返し、ここで実行してから描く。
+
+mod app;
+mod keys;
+mod shell;
+mod view;
+
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use fm_engine::events::{JobStatus, TargetInfo};
+use fm_engine::session::{self, Envelope};
+use fm_engine::{RunOptions, StateDb, Workspace, history};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
+use ratatui::crossterm::execute;
+
+use self::app::{App, Confirm, Effect, Level};
+use crate::commands::{Ctx, report_diags};
+
+const TICK: Duration = Duration::from_millis(250);
+/// イベントをまとめて処理する上限の時間(出力が大量に流れても描画と操作を止めない)。
+const DRAIN_BUDGET: Duration = Duration::from_millis(8);
+
+pub enum AppEvent {
+    Term(event::Event),
+    Notice(Envelope),
+    Connected,
+    Disconnected,
+    Shell(Vec<u8>),
+    ShellExited,
+    Planned(Result<Confirm, String>),
+    LogLoaded { target: String, lines: Vec<String> },
+    Message(String),
+    Tick,
+}
+
+pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
+    let ws = ctx.workspace()?;
+    let graph = match fm_engine::load_or_compile(&ws) {
+        Ok((g, _)) => g,
+        Err(diags) => {
+            report_diags(&diags);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
+    let mut app = App::new(infos, tz_offset());
+    load_history(&ws, &mut app);
+    let stale = fm_engine::stale_reasons(&ws, &graph);
+    if !stale.is_empty() {
+        app.notify(
+            Level::Warning,
+            None,
+            format!(
+                "the flow changed since the last `fm build` ({})",
+                stale.join(", ")
+            ),
+        );
+    }
+
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    spawn_input(tx.clone());
+    spawn_subscriber(&ws, tx.clone());
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            while tx.send(AppEvent::Tick).is_ok() {
+                std::thread::sleep(TICK);
+            }
+        });
+    }
+
+    let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    let size = terminal.size()?;
+    app.size = (size.width, size.height);
+    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
+    ratatui::restore();
+    let _ = std::io::stdout().flush();
+    result?;
+    if app.running {
+        crate::info!("the run continues in the background; `fm tui` shows it again");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    rx: &Receiver<AppEvent>,
+    tx: &Sender<AppEvent>,
+    ws: &Workspace,
+) -> anyhow::Result<()> {
+    // 動作確認用: FM_TUI_DUMP=path なら、終了時に最後の画面を文字で書き出す。
+    let dump = std::env::var_os("FM_TUI_DUMP");
+    let mut last_screen = String::new();
+    let mut draw = |terminal: &mut ratatui::DefaultTerminal, app: &App| -> anyhow::Result<()> {
+        let frame = terminal.draw(|f| view::draw(f, app))?;
+        if dump.is_some() {
+            let area = frame.buffer.area;
+            last_screen.clear();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    last_screen.push_str(frame.buffer[(x, y)].symbol());
+                }
+                last_screen.push('\n');
+            }
+        }
+        Ok(())
+    };
+    draw(terminal, app)?;
+    // セッションへの依頼は 1 本の接続で送る(キー入力の順番を保つため)。
+    let mut link: Option<std::os::unix::net::UnixStream> = None;
+    loop {
+        let first = match rx.recv_timeout(TICK * 4) {
+            Ok(e) => e,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        let start = Instant::now();
+        let mut effects = app.update(first);
+        while start.elapsed() < DRAIN_BUDGET {
+            match rx.try_recv() {
+                Ok(e) => effects.extend(app.update(e)),
+                Err(_) => break,
+            }
+        }
+        let mut done = app.quit;
+        for e in effects {
+            if execute_effect(e, app, tx, ws, &mut link) {
+                done = true;
+            }
+        }
+        if done {
+            if let Some(path) = &dump {
+                let _ = std::fs::write(path, &last_screen);
+            }
+            return Ok(());
+        }
+        draw(terminal, app)?;
+    }
+}
+
+/// Effect を実行する。終了するなら true。
+fn execute_effect(
+    e: Effect,
+    app: &mut App,
+    tx: &Sender<AppEvent>,
+    ws: &Workspace,
+    link: &mut Option<std::os::unix::net::UnixStream>,
+) -> bool {
+    match e {
+        Effect::Quit => return true,
+        Effect::Plan(req) => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(AppEvent::Planned(plan(&ws, req)));
+            });
+        }
+        Effect::Submit(req) => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let result = std::env::current_exe()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|exe| session::submit(&ws, &exe, &req));
+                if let Err(e) = result {
+                    let _ = tx.send(AppEvent::Message(format!("cannot start the run: {e:#}")));
+                }
+                // 実行の様子は、購読している接続から届く。
+            });
+        }
+        Effect::Session(req) => {
+            // 前の接続が切れていたら(セッションが入れ替わったら)つなぎ直す。
+            let sent = link
+                .as_mut()
+                .is_some_and(|s| session::send(s, &req).is_ok());
+            if !sent {
+                *link = session::connect(ws);
+                match link.as_mut() {
+                    Some(s) => {
+                        if let Err(e) = session::send(s, &req) {
+                            app.message = Some(format!("cannot reach the session: {e}"));
+                            *link = None;
+                        }
+                    }
+                    None => app.message = Some("no run is in progress".into()),
+                }
+            }
+        }
+        Effect::SpawnShell { rows, cols } => {
+            match shell::Shell::spawn(&ws.root, rows, cols, tx.clone()) {
+                Ok(s) => app.shell = Some(s),
+                Err(e) => app.message = Some(format!("cannot start a shell: {e}")),
+            }
+        }
+        Effect::ShellWrite(data) => {
+            if let Some(s) = app.shell.as_mut() {
+                s.write(&data);
+            }
+        }
+        Effect::ShellResize { rows, cols } => {
+            if let Some(s) = app.shell.as_mut() {
+                s.resize(rows, cols);
+            }
+        }
+        Effect::LoadLog(target) => {
+            let lines = read_log(ws, &target);
+            let _ = tx.send(AppEvent::LogLoaded { target, lines });
+        }
+    }
+    false
+}
+
+fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, String> {
+    let graph = match fm_engine::load_or_compile(ws) {
+        Ok((g, _)) => g,
+        Err(d) => {
+            return Err(d
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+    };
+    let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
+    let opts = RunOptions::default();
+    let p =
+        fm_engine::plan(ws, &graph, &state, &req.targets, &opts).map_err(|e| format!("{e:#}"))?;
+    if let Some((t, path)) = p.missing.first() {
+        return Err(format!(
+            "{t}: input {path} does not exist and no target produces it"
+        ));
+    }
+    Ok(Confirm {
+        request: req,
+        will_run: p.will_run.len(),
+        up_to_date: p.up_to_date.len(),
+        estimate_ms: p.estimate_ms,
+    })
+}
+
+/// 履歴からジョブのログを読む(新しい実行から順に探す)。
+fn read_log(ws: &Workspace, target: &str) -> Vec<String> {
+    for (_, path) in history::runs(ws).into_iter().take(30) {
+        if let Ok(text) = std::fs::read_to_string(path.join("logs").join(format!("{target}.log"))) {
+            return text.lines().map(app::strip_ansi).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// 最新の実行の結果を読み込む。生成された子(中間表現にないもの)も親の下に足す。
+fn load_history(ws: &Workspace, app: &mut App) {
+    let Some((id, path)) = history::runs(ws).into_iter().next() else {
+        return;
+    };
+    let jobs = history::read_jobs(&path);
+    let mut infos = app.infos.clone();
+    for j in &jobs {
+        if infos.iter().any(|i| i.name == j.name) {
+            continue;
+        }
+        let parent = j
+            .name
+            .rsplit_once('.')
+            .map(|(p, _)| p.to_string())
+            .filter(|p| infos.iter().any(|i| &i.name == p));
+        if parent.is_some() {
+            let order = infos.iter().map(|i| i.order).max().unwrap_or(0) + 1;
+            infos.push(TargetInfo {
+                name: j.name.clone(),
+                parent,
+                deps: Vec::new(),
+                order,
+                managed: false,
+                has_run: true,
+            });
+        }
+    }
+    app.set_infos(infos);
+    for j in jobs {
+        app.status.insert(j.name.clone(), j.status);
+        if matches!(
+            j.status,
+            JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled
+        ) {
+            app.start_ms.insert(j.name.clone(), j.start_ms);
+            app.took_ms.insert(j.name.clone(), j.duration_ms);
+        }
+        if let Some(r) = j.reason {
+            app.reasons.insert(j.name, r);
+        }
+    }
+    app.run_id = Some(id);
+}
+
+fn spawn_input(tx: Sender<AppEvent>) {
+    std::thread::spawn(move || {
+        while let Ok(e) = event::read() {
+            if tx.send(AppEvent::Term(e)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// 動いているセッションがあれば購読する。終わったら待ち直す(次の実行で立ち上がる)。
+fn spawn_subscriber(ws: &Workspace, tx: Sender<AppEvent>) {
+    let ws = ws.clone();
+    std::thread::spawn(move || {
+        loop {
+            if let Some(mut stream) = session::connect(&ws)
+                && session::send(&mut stream, &session::Request::Subscribe).is_ok()
+            {
+                if tx.send(AppEvent::Connected).is_err() {
+                    return;
+                }
+                for env in session::notices(stream) {
+                    if tx.send(AppEvent::Notice(env)).is_err() {
+                        return;
+                    }
+                }
+                if tx.send(AppEvent::Disconnected).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+}
+
+/// ローカル時刻の UTC からのずれ(秒)。`date +%z` で調べる(分からなければ 0)。
+fn tz_offset() -> i64 {
+    let out = std::process::Command::new("date").arg("+%z").output();
+    let Ok(out) = out else { return 0 };
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (sign, digits) = match s.split_at_checked(1) {
+        Some(("-", d)) => (-1, d),
+        Some(("+", d)) => (1, d),
+        _ => return 0,
+    };
+    let h: i64 = digits.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
+    let m: i64 = digits.get(2..4).and_then(|x| x.parse().ok()).unwrap_or(0);
+    sign * (h * 3600 + m * 60)
+}

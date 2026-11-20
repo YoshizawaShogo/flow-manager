@@ -81,6 +81,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
+        Command::Tui => crate::tui::run(&ctx),
         Command::Gui => gui::run(&ctx),
         Command::Variants => variants::run(&ctx),
         Command::Mcp => mcp::run(&ctx),

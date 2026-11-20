@@ -149,6 +149,12 @@ fn print_events(rx: Receiver<Event>, mut total: usize) -> Seen {
                     let _ = writeln!(out, "{line}");
                 }
             }
+            Event::Silent { name, for_ms } => {
+                drop(out);
+                let text = format!("{name} has produced no new output for {}", duration(for_ms));
+                warning!("{text}");
+                seen.warnings.push(text);
+            }
             Event::InputWait {
                 name,
                 waiting: true,

@@ -1,0 +1,610 @@
+//! TUI の描画とレイアウト。
+//!
+//! ```text
+//! ┌ jobs ──────────────────┐┌ log: chip.cpu.fpu ───────────────────┐
+//! │ ▾ ● chip         3/5   ││ synthesizing fpu                     │
+//! │     ✔ alu  10:02  0:08 ││ Password: █                          │
+//! │     ⌨ fpu  10:02  1:12 ││                                      │
+//! ├ notices ───────────────┤│                                      │
+//! │ ⌨ chip.fpu is waiting  ││                                      │
+//! └────────────────────────┘└──────────────────────────────────────┘
+//!  idle  r Run  a Run all  f Rerun  s Stop  S Stop all  o Log  i Input  t Shell  q Quit
+//! ```
+//!
+//! マウスの当たり判定も、描画と同じ [`areas`] で求める(画面上の位置を覚えておかない)。
+
+use fm_engine::JobStatus;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+
+use super::app::{App, Focus, Level, Right};
+
+pub const MIN_LEFT: u16 = 24;
+pub const MIN_RIGHT: u16 = 20;
+/// ボタンの列の左端にある状態表示の幅。
+const BAR_STATE_WIDTH: u16 = 11;
+const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Run,
+    RunAll,
+    RerunFailed,
+    StopJob,
+    StopAll,
+    Log,
+    Input,
+    Shell,
+    Quit,
+}
+
+impl Button {
+    pub const ALL: [Button; 9] = [
+        Button::Run,
+        Button::RunAll,
+        Button::RerunFailed,
+        Button::StopJob,
+        Button::StopAll,
+        Button::Log,
+        Button::Input,
+        Button::Shell,
+        Button::Quit,
+    ];
+
+    pub fn key(self) -> char {
+        match self {
+            Button::Run => 'r',
+            Button::RunAll => 'a',
+            Button::RerunFailed => 'f',
+            Button::StopJob => 's',
+            Button::StopAll => 'S',
+            Button::Log => 'o',
+            Button::Input => 'i',
+            Button::Shell => 't',
+            Button::Quit => 'q',
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Button::Run => "Run",
+            Button::RunAll => "Run all",
+            Button::RerunFailed => "Rerun",
+            Button::StopJob => "Stop",
+            Button::StopAll => "Stop all",
+            Button::Log => "Log",
+            Button::Input => "Input",
+            Button::Shell => "Shell",
+            Button::Quit => "Quit",
+        }
+    }
+}
+
+/// 画面の区画。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Areas {
+    pub tree: Rect,
+    pub notices: Rect,
+    pub right: Rect,
+    pub bar: Rect,
+    /// 左右の境界の列(ドラッグで幅を変える)。
+    pub divider: u16,
+}
+
+pub fn areas(app: &App) -> Areas {
+    let area = Rect::new(0, 0, app.size.0, app.size.1);
+    let [main, bar] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    let left_w = app.left_width.clamp(
+        MIN_LEFT.min(main.width),
+        main.width
+            .saturating_sub(MIN_RIGHT)
+            .max(MIN_LEFT.min(main.width)),
+    );
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(left_w), Constraint::Min(1)]).areas(main);
+    let wanted = u16::try_from(app.notices.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let notices_h = wanted.clamp(3, (left.height / 3).max(3));
+    let [tree, notices] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(notices_h)]).areas(left);
+    Areas {
+        tree,
+        notices,
+        right,
+        bar,
+        divider: left.x + left.width.saturating_sub(1),
+    }
+}
+
+/// ボタンの列の、`x` の位置にあるボタン。
+pub fn button_at(app: &App, x: u16) -> Option<Button> {
+    let mut pos = BAR_STATE_WIDTH;
+    for b in Button::ALL {
+        let w = button_width(b);
+        if x >= pos && x < pos + w {
+            return Some(b);
+        }
+        pos += w + 1;
+        let _ = app;
+    }
+    None
+}
+
+fn button_width(b: Button) -> u16 {
+    u16::try_from(b.label().chars().count() + 4).unwrap_or(u16::MAX)
+}
+
+fn status_style(s: JobStatus) -> Style {
+    let c = match s {
+        JobStatus::Ok => Color::Green,
+        JobStatus::UpToDate | JobStatus::Waiting => Color::DarkGray,
+        JobStatus::Failed | JobStatus::Cancelled => Color::Red,
+        JobStatus::Skipped => Color::Yellow,
+        JobStatus::Running => Color::Blue,
+    };
+    Style::new().fg(c)
+}
+
+fn mark(app: &App, name: Option<&str>, s: JobStatus) -> (String, Style) {
+    if let Some(n) = name
+        && app.waiting_input.contains(n)
+    {
+        // 入力待ちは点滅させる。
+        let on = (app.tick / 2).is_multiple_of(2);
+        let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        return (if on { "⌨".into() } else { " ".into() }, style);
+    }
+    let m = match s {
+        JobStatus::Ok => "✔",
+        JobStatus::UpToDate => "·",
+        JobStatus::Failed => "✘",
+        JobStatus::Cancelled => "■",
+        JobStatus::Skipped => "⊘",
+        JobStatus::Running => SPINNER[usize::try_from(app.tick % 4).unwrap_or(0)],
+        JobStatus::Waiting => "○",
+    };
+    (m.into(), status_style(s))
+}
+
+fn block(title: String, focused: bool) -> Block<'static> {
+    let style = if focused {
+        Style::new().fg(Color::Cyan)
+    } else {
+        Style::new().fg(Color::DarkGray)
+    };
+    Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(style)
+        .title(Span::styled(
+            title,
+            Style::new().add_modifier(Modifier::BOLD),
+        ))
+}
+
+/// UTC のミリ秒を、ローカルの時刻(時:分:秒)にする。
+fn clock(ms: u64, tz_offset: i64) -> String {
+    let secs = i64::try_from(ms / 1000).unwrap_or(0) + tz_offset;
+    let s = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
+
+fn short(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+pub fn draw(f: &mut Frame<'_>, app: &App) {
+    let a = areas(app);
+    draw_tree(f, app, a.tree);
+    draw_notices(f, app, a.notices);
+    draw_right(f, app, a.right);
+    draw_bar(f, app, a.bar);
+    if let Some(c) = &app.confirm {
+        draw_confirm(f, c, f.area());
+    }
+}
+
+fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let running = app
+        .status
+        .values()
+        .filter(|s| **s == JobStatus::Running)
+        .count();
+    let failed = app
+        .status
+        .values()
+        .filter(|s| matches!(s, JobStatus::Failed | JobStatus::Cancelled))
+        .count();
+    let mut title = String::from(" jobs ");
+    if let Some(id) = &app.run_id {
+        title.push_str(&format!("· run {id} "));
+    }
+    if running > 0 {
+        title.push_str(&format!("· ● {running} "));
+    }
+    if failed > 0 {
+        title.push_str(&format!("· ✘ {failed} "));
+    }
+    let blk = block(title, app.focus == Focus::Tree);
+    let inner = blk.inner(area);
+    f.render_widget(blk, area);
+    let now = fm_engine::hash::now_ms();
+    let rows = app.rows();
+    let height = usize::from(inner.height);
+    let name_w = usize::from(inner.width).saturating_sub(24).max(8);
+    let lines: Vec<Line<'_>> = rows
+        .iter()
+        .skip(app.tree_scroll)
+        .take(height)
+        .map(|(depth, node)| {
+            let group = !node.children.is_empty();
+            let fold = if !group {
+                "  "
+            } else if app.expanded(node) {
+                "▾ "
+            } else {
+                "▸ "
+            };
+            let (status, detail) = if node.is_target && !group {
+                let s = app.status_of(&node.path);
+                let started = app
+                    .start_ms
+                    .get(&node.path)
+                    .map(|t| clock(*t, app.tz_offset));
+                let took = match s {
+                    JobStatus::Running => app
+                        .start_ms
+                        .get(&node.path)
+                        .map(|t| short(now.saturating_sub(*t))),
+                    JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled => {
+                        app.took_ms.get(&node.path).map(|d| short(*d))
+                    }
+                    JobStatus::UpToDate => Some("up to date".into()),
+                    JobStatus::Skipped => Some("skipped".into()),
+                    JobStatus::Waiting => None,
+                };
+                let detail = format!(
+                    "{:>8} {:>8}",
+                    started.unwrap_or_default(),
+                    took.unwrap_or_default()
+                );
+                (s, detail)
+            } else {
+                let (done, total, rep) = app.summary(node);
+                (rep, format!("{:>17}", format!("{done}/{total}")))
+            };
+            let (m, mstyle) = mark(app, (!group).then_some(node.path.as_str()), status);
+            let indent = "  ".repeat(*depth);
+            let label_w = name_w.saturating_sub(indent.len() + 4);
+            let label: String = if node.label.chars().count() > label_w {
+                let mut s: String = node.label.chars().take(label_w.saturating_sub(1)).collect();
+                s.push('…');
+                s
+            } else {
+                node.label.clone()
+            };
+            let mut style = Style::new();
+            if group {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if app.selected.as_deref() == Some(node.path.as_str()) {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            Line::from(vec![
+                Span::raw(format!("{indent}{fold}")),
+                Span::styled(format!("{m} "), mstyle),
+                Span::styled(format!("{label:<label_w$}"), style),
+                Span::styled(detail, Style::new().fg(Color::DarkGray)),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_notices(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let title = format!(" notices ({}) ", app.notices.len());
+    let blk = block(title, app.focus == Focus::Notices);
+    let inner = blk.inner(area);
+    f.render_widget(blk, area);
+    let lines: Vec<Line<'_>> = app
+        .notices
+        .iter()
+        .enumerate()
+        .skip(app.notice_scroll)
+        .take(usize::from(inner.height))
+        .map(|(i, n)| {
+            let (m, color) = match n.level {
+                Level::Error => ("✘", Color::Red),
+                Level::Warning if n.input_wait => ("⌨", Color::Yellow),
+                Level::Warning => ("!", Color::Yellow),
+                Level::Info => ("·", Color::Blue),
+            };
+            let mut style = Style::new();
+            if app.focus == Focus::Notices && i == app.notice_selected {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            Line::from(vec![
+                Span::styled(format!("{m} "), Style::new().fg(color)),
+                Span::styled(n.text.clone(), style),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let focused = app.focus == Focus::Terminal;
+    match app.right {
+        Right::Shell => {
+            let blk = block(" shell (Ctrl-O to leave) ".into(), focused);
+            let inner = blk.inner(area);
+            f.render_widget(blk, area);
+            if let Some(sh) = &app.shell {
+                draw_screen(f, sh.parser.screen(), inner, focused);
+            }
+        }
+        Right::Log | Right::Input => {
+            let target = app.log_target();
+            let mut title = match &target {
+                Some(t) => format!(
+                    " {}: {t} ",
+                    if app.right == Right::Input {
+                        "input"
+                    } else {
+                        "log"
+                    }
+                ),
+                None => " log ".into(),
+            };
+            if let Some(t) = &target {
+                if let Some(r) = app.reasons.get(t)
+                    && app.status_of(t) != JobStatus::Ok
+                {
+                    title.push_str(&format!("── {r} "));
+                }
+                if app.right == Right::Input {
+                    title.push_str("── Ctrl-O to leave ");
+                }
+            }
+            let blk = block(title, focused);
+            let inner = blk.inner(area);
+            f.render_widget(blk, area);
+            let Some(t) = target else {
+                return;
+            };
+            if app.selected_target().is_none() {
+                let hint = Line::styled(
+                    "select a job to see its output",
+                    Style::new().fg(Color::DarkGray),
+                );
+                f.render_widget(Paragraph::new(hint), inner);
+                return;
+            }
+            let lines = app.log_lines(&t);
+            let height = usize::from(inner.height);
+            let end = lines.len().saturating_sub(app.log_scroll);
+            let start = end.saturating_sub(height);
+            let shown: Vec<Line<'_>> = lines[start..end]
+                .iter()
+                .map(|l| Line::raw(l.clone()))
+                .collect();
+            let n = shown.len();
+            f.render_widget(Paragraph::new(shown), inner);
+            if app.right == Right::Input && focused && app.log_scroll == 0 {
+                // カーソルを最後の行の末尾に置く(打った文字はジョブの端末がエコーする)。
+                let last = lines.last().map_or(0, |l| l.chars().count());
+                let row = u16::try_from(n.saturating_sub(1)).unwrap_or(0);
+                let col = u16::try_from(last)
+                    .unwrap_or(0)
+                    .min(inner.width.saturating_sub(1));
+                f.set_cursor_position((inner.x + col, inner.y + row));
+            }
+        }
+    }
+}
+
+/// vt100 の画面を描く。
+fn draw_screen(f: &mut Frame<'_>, screen: &vt100::Screen, area: Rect, focused: bool) {
+    let buf = f.buffer_mut();
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let mut style = Style::new()
+                .fg(color(cell.fgcolor()))
+                .bg(color(cell.bgcolor()));
+            if cell.bold() {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if cell.italic() {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            if cell.underline() {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            if cell.inverse() {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            let text = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
+            if let Some(c) = buf.cell_mut((area.x + col, area.y + row)) {
+                c.set_symbol(text).set_style(style);
+            }
+        }
+    }
+    if focused && screen.scrollback() == 0 && !screen.hide_cursor() {
+        let (r, c) = screen.cursor_position();
+        f.set_cursor_position((
+            area.x + c.min(area.width.saturating_sub(1)),
+            area.y + r.min(area.height.saturating_sub(1)),
+        ));
+    }
+}
+
+fn color(c: vt100::Color) -> Color {
+    match c {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let state = if app.running {
+        Span::styled(" ● running ", Style::new().fg(Color::Blue))
+    } else if app.live {
+        Span::styled(" ● session ", Style::new().fg(Color::Blue))
+    } else {
+        Span::styled(" idle      ", Style::new().fg(Color::DarkGray))
+    };
+    let mut spans = vec![state];
+    for b in Button::ALL {
+        let active = matches!(
+            (b, app.right),
+            (Button::Log, Right::Log)
+                | (Button::Input, Right::Input)
+                | (Button::Shell, Right::Shell)
+        );
+        let style = if active {
+            Style::new().bg(Color::Cyan).fg(Color::Black)
+        } else {
+            Style::new().bg(Color::DarkGray).fg(Color::White)
+        };
+        spans.push(Span::styled(format!(" {} {} ", b.key(), b.label()), style));
+        spans.push(Span::raw(" "));
+    }
+    if let Some(m) = &app.message {
+        spans.push(Span::styled(format!(" {m}"), Style::new().fg(Color::Gray)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_confirm(f: &mut Frame<'_>, c: &super::app::Confirm, area: Rect) {
+    let w = 56.min(area.width);
+    let h = 7.min(area.height);
+    let r = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    f.render_widget(Clear, r);
+    let target = if c.request.targets.is_empty() {
+        "all targets".to_string()
+    } else {
+        c.request.targets.join(", ")
+    };
+    let mut text = vec![
+        Line::raw(format!("Run {target}?")),
+        Line::raw(format!(
+            "{} job(s) to run, {} up to date",
+            c.will_run, c.up_to_date
+        )),
+    ];
+    if c.estimate_ms > 0 {
+        text.push(Line::raw(format!(
+            "estimated {}",
+            crate::commands::util::duration(c.estimate_ms)
+        )));
+    }
+    text.push(Line::styled(
+        "[y] run   [any other key] cancel",
+        Style::new().fg(Color::DarkGray),
+    ));
+    f.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .block(block(" confirm ".into(), true)),
+        r,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fm_engine::TargetInfo;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn renders_panes_and_buttons() {
+        let infos = vec![
+            TargetInfo {
+                name: "chip.alu".into(),
+                parent: None,
+                deps: vec![],
+                order: 0,
+                managed: false,
+                has_run: true,
+            },
+            TargetInfo {
+                name: "chip.fpu".into(),
+                parent: None,
+                deps: vec![],
+                order: 1,
+                managed: false,
+                has_run: true,
+            },
+        ];
+        let mut app = App::new(infos, 0);
+        app.size = (110, 20);
+        app.status.insert("chip.fpu".into(), JobStatus::Running);
+        app.waiting_input.insert("chip.fpu".into());
+        app.selected = Some("chip.fpu".into());
+        app.output
+            .insert("chip.fpu".into(), ["synthesizing".to_string()].into());
+        app.partial.insert("chip.fpu".into(), "Password: ".into());
+        app.notify(
+            Level::Warning,
+            Some("chip.fpu".into()),
+            "chip.fpu is waiting".into(),
+        );
+        let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        t.draw(|f| draw(f, &app)).unwrap();
+        let text: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for want in [
+            "jobs",
+            "notices (1)",
+            "log: chip.fpu",
+            "synthesizing",
+            "Password:",
+            "r Run",
+            "q Quit",
+            "⌨",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+        // ボタンの当たり判定は描画と一致する。
+        let mut x = 0;
+        while x < 110 && button_at(&app, x) != Some(Button::Quit) {
+            x += 1;
+        }
+        let row: String = (0..110)
+            .map(|c| t.backend().buffer()[(c, 19)].symbol().to_string())
+            .collect();
+        let start = row.char_indices().nth(usize::from(x)).map_or(0, |(i, _)| i);
+        assert!(row[start..].starts_with(" q Quit"), "{row}");
+    }
+}

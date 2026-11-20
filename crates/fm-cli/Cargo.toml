@@ -18,8 +18,11 @@ fm-graph.workspace = true
 fm-lang.workspace = true
 fm-sandbox.workspace = true
 ratatui.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
+vt100.workspace = true
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

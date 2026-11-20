@@ -89,7 +89,9 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Open the GUI
+    /// Open the TUI to run, watch and control jobs
+    Tui,
+    /// Open the GUI (dependency graph and timeline)
     Gui,
     /// List the variants and their last runs
     Variants,

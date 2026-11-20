@@ -111,6 +111,16 @@ pub enum Event {
         name: String,
         line: String,
     },
+    /// 改行のまだ来ていない出力の末尾(プロンプトなど)。次の JobOutput で確定する。
+    JobPartial {
+        name: String,
+        text: String,
+    },
+    /// ジョブの出力が `for_ms` の間変わっていない(入力待ちかどうかは問わない)。
+    Silent {
+        name: String,
+        for_ms: u64,
+    },
     JobFinished {
         name: String,
         status: JobStatus,
