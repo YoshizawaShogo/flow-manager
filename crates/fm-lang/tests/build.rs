@@ -235,6 +235,14 @@ Namespace n:
     );
     assert!(all.contains("'x' shadows 'x'"), "{all}");
     assert!(all.contains("recommended order"), "{all}");
+
+    // Enable で作った実体は「使われていないテンプレート」ではない。
+    let out = build_files(&[(
+        "Flowfile",
+        "Template t\n    Run\n        true\nEnable t As inst\n",
+    )])
+    .unwrap();
+    assert!(out.lints.is_empty(), "{:?}", out.lints);
 }
 
 #[test]

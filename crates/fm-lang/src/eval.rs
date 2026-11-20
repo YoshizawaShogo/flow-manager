@@ -845,9 +845,11 @@ impl<'r> Ev<'r> {
             }
             let what = match &ent.kind {
                 EKind::Var(_) => "variable",
-                EKind::Def { def, .. } if def.kind.is_template() && !self.is_candidate(i) => {
-                    "template (never enabled)"
-                }
+                EKind::Def {
+                    def,
+                    concrete: false,
+                    ..
+                } if def.kind.is_template() && !self.is_candidate(i) => "template (never enabled)",
                 _ => continue,
             };
             self.lints.borrow_mut().push(Diag::warning(

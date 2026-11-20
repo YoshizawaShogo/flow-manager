@@ -1,0 +1,58 @@
+# fm のサンプル: 合成 → タイミング違反の処理(実行時に生成) → 結合
+#
+#   fm run            # 確認のあと実行(TUI)
+#   fm run -n         # 何が実行されるかだけ表示
+#   fm status         # 状態
+#   fm --variant slow run   # 周波数を下げた条件で実行(サンドボックスが必要)
+#   fm gui            # GUI
+
+Pool synth_license = 1
+
+Namespace chip:
+    freq = 500
+
+    Namespace tools:
+        Source flows/tools.flow
+
+    Target lint
+        Input
+            rtl = src/*.v
+        Output
+            report = out/lint.txt
+        Run
+            grep -n TODO ${rtl} > ${report} || true
+
+    Enable tools.synth module=alu As alu
+    Enable tools.synth module=fpu effort=high As fpu
+
+    # 合成ログに ERROR があれば、そのモジュールの修正ジョブを実行時に作る。
+    ManagedTarget timing
+        Input
+            logs = ${alu.log} ${fpu.log}
+        Run
+            for m in $(grep -h '^ERROR timing' ${logs} | awk '{print $3}' | tr -d :); do
+                Enable fix module=$m As $m
+            done
+        Template fix
+            Param
+                module
+            Output
+                eco = out/${module}.eco
+            Run
+                echo "ECO for ${module}: upsize cells on critical path" | tee ${eco}
+
+    Target top
+        Input
+            rtl = src/top.v
+            alu = ${alu.net}
+            fpu = ${fpu.net}
+            checked = ${timing}
+            lint = ${lint.report}
+        Output
+            net = out/top.net
+        Run
+            cat ${alu} ${fpu} > ${net}
+            echo "top assembled from $(cat ${alu}) + $(cat ${fpu}) lines"
+
+Variant slow
+    chip.freq = 300

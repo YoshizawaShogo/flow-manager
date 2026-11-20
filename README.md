@@ -1,1 +1,230 @@
-# flow-manager
+# flow-manager (`fm`)
+
+フロー管理ツール。Ninja のように記述を一度コンパイルしてから実行し、Shake のように内容ハッシュで
+再実行を判断し、FlowTracer のように実行中のツールを監視して依存の漏れを見つける。
+EDA のような長時間・多段のフローを、会社の Linux サーバー上で回すことを想定している。
+
+```text
+Flowfile ──fm build──▶ .fm/graph(人が読める中間表現)──fm run──▶ ジョブ(サンドボックス内で並列実行)
+                                                        │
+                       fm status / fm log / fm stats / fm gui / fm mcp
+```
+
+## 特徴
+
+- **内容で判定する再実行**: まず mtime とサイズを見て、変わっていれば内容のハッシュ(BLAKE3)を比べる。
+  touch や同じ内容での上書きでは再実行しない。上流が作り直しても出力が同じなら下流は止まる(early cutoff)。
+  コマンド・環境変数・宣言が変われば再実行する。
+- **2 段構成**: `fm build` が Flowfile を評価して `.fm/graph` に書き出し、`fm run` などはそれを読む。
+  記述を直したのに `fm build` を忘れていれば警告する(勝手には作り直さない)。
+- **サンドボックスが標準**: 各ジョブはユーザー名前空間とマウント名前空間の中で動き、書けるのは
+  ワークディレクトリ・ジョブ専用の /tmp・/dev/shm だけ。root 権限も bwrap も要らない。
+- **実行時の監視と `fm complete`**: ptrace でファイル操作を記録し、宣言していないのに読んだファイルを
+  すぐに再実行の判定に使う。記述への追加は `fm complete` が提案する。初回から完璧な記述は要らない。
+- **ManagedTarget**: 途中結果(ログのエラー・終了コード・生成ファイル)を見て、実行時にグラフを伸ばす。
+- **条件(バリアント)**: 変数を差し替えた条件ごとに、同じパスで別のデータを扱う(overlayfs)。
+- **見やすい実行**: 確認プロンプト(見積もり時間つき)、階層を折りたたむ TUI、DAG とタイムラインの GUI。
+- **データはすべてテキスト**: 中間表現・状態・履歴・ログは、そのまま開いても読める。
+
+## 必要なもの
+
+- Linux(x86_64 で監視が使える。ほかのアーキテクチャでは監視なしで動く)
+- サンドボックスには非特権のユーザー名前空間が必要(`unshare -Ur true` が通れば使える)。
+  使えない環境では警告を出して、隔離なしで実行する。
+- GUI には X11 か Wayland(SSH 越しなら `ssh -X` や VNC)
+
+## インストール
+
+```bash
+cargo build --release
+```
+
+```bash
+cp target/release/fm target/release/fm-gui ~/.local/bin/
+```
+
+`fm gui` は `fm` と同じディレクトリの `fm-gui` を起動する。
+
+## 使い方
+
+```bash
+cd examples/chip
+```
+
+```bash
+fm run
+```
+
+| コマンド | 内容 |
+|---|---|
+| `fm build` | Flowfile を評価して `.fm/graph` を書く |
+| `fm run [TARGET…]` | 実行計画を示し、確認してから実行する。中間表現がなければ先にコンパイルする |
+| `fm status [TARGET…]` | 状態を階層で表示する(実行中ならその状況) |
+| `fm log TARGET` | ジョブのログ(`--run ID` で過去の実行) |
+| `fm stats` | 所要時間・失敗回数の集計、namespace ごとの合計 |
+| `fm complete` | 監視で見つけた宣言漏れを Flowfile に追加する(`-n` で表示だけ) |
+| `fm lint` / `fm fmt` | 記述の検査 / 整形(`--check`) |
+| `fm variants` | 条件の一覧と最新の結果 |
+| `fm gui` | GUI |
+| `fm mcp` | AI クライアント向けの MCP サーバー |
+
+`fm run` のおもなオプション: `-j N`(同時実行数、既定は CPU 数)、`-k`(失敗しても続行)、
+`-n`(実行せずに計画だけ表示)、`-B`(全部実行し直す)、`-y`(確認しない)、`--plain`(TUI を使わない)、
+`--no-sandbox`、`--no-trace`。全サブコマンド共通: `-C DIR`、`--variant NAME`、`-q`、`-v`、`--color`。
+
+端末でなく `-y` もない場合、`fm run` は実行しない(CI では `-y` を付ける)。
+
+## Flowfile
+
+```text
+cc = gcc                                  # 変数(単一代入。同じ名前を 2 回定義するとエラー)
+Pool lic = 2                              # 同時に 2 つまで
+
+Namespace chip:                           # スコープ。何度でも開き直せる
+    freq = 500
+
+    Template synth                        # Enable で実体化する定義
+        Param
+            module
+            effort = medium               # 既定値
+        Pool lic
+        Input
+            rtl = src/${module}.v
+        Output
+            net = out/${module}.v
+        Env
+            LM_LICENSE_FILE = $Env{LM_LICENSE_FILE}
+        Run
+            yosys -D FREQ=${freq} -p "read ${rtl}; synth; write ${net}"
+
+    Enable synth module=alu As alu        # 実体 chip.alu
+    Enable synth module=fpu As fpu
+
+    Target top                            # 書けば常に有効
+        Input
+            alu = ${alu.net}              # 他ターゲットの出力を参照すると依存になる
+            fpu = ${chip.fpu.net}
+        Run
+            ./scripts/top.sh ${alu} ${fpu}
+
+Variant slow                              # fm --variant slow …
+    chip.freq = 300
+```
+
+### 規則
+
+- **予約語**は大文字 + 小文字で始まる語(`Namespace` `Target` `Template` `ManagedTarget`
+  `ManagedTemplate` `Enable` `As` `Param` `Input` `Output` `Env` `Run` `Source` `Pool` `Priority`
+  `Interactive` `Variant`)。この形の語は予約語専用。
+- **名前**(変数・ターゲット・namespace)は小文字・数字・`_` だけ(`[a-z][a-z0-9_]*`)。
+  同じ階層で namespace・変数・ターゲットの名前は重複できない。
+- **参照**は `${name}` だけ。`$var` はシェルにそのまま渡る(Make のように `$$` と書く必要はない)。
+  シェルに `${…}` を渡したいときは `$${…}`。
+- **名前解決**: `${a.b.c}` の先頭 `a` を内側のスコープから外側へ探し、残りはその中を辿る。
+  ドット付きの先頭は namespace かターゲットにだけ一致する。
+- **環境変数**は `$Env{NAME}`: ターゲットの Env ブロック、なければ `fm build` 時の環境。
+  参照した環境変数が変わると「`fm build` が必要」と警告する(値そのものは保存しない)。
+- **ブロック**(`Param` `Input` `Output` `Env` `Run`)は各ターゲットに 1 回まで。推奨順に並べる
+  (`fm fmt` が並べ替える)。`Param` は Template にだけ書ける。
+- **Run** は 1 つのスクリプトとして `/bin/sh -e -c` で実行する。標準入力は `/dev/null`。
+  入力が必要なジョブは `Interactive` を付ける(端末を占有して 1 つずつ実行する)。
+- **親子ジョブ**: Target の中に Target を書くと、親は子が全部終わってから完了する。
+  親を参照すれば子を全部待ち、子を参照すればその子だけ待つ。
+- **実行順**: 実行可能になったものは同時に始める。`-j` やプールで枠が足りないときは
+  `Priority` の大きいもの → 記述に書いた順。表示順はトポロジカル順(同順位は書いた順)。
+- **`Source path`** で別のファイルを、書いた場所の namespace に読み込む(同じファイルは 1 回まで)。
+- 宣言した出力のディレクトリは fm が作る。出力はワークディレクトリの中に限る。
+
+## ManagedTarget(実行時のグラフ拡張)
+
+```text
+ManagedTarget timing
+    Input
+        logs = ${alu.log} ${fpu.log}
+    Run
+        for m in $(grep -h '^ERROR timing' ${logs} | awk '{print $3}'); do
+            Enable fix module=$m As $m          # Run の中でも同じ書き方
+        done
+    Template fix                                # 候補(普通の構文で書くので fm build で検査できる)
+        Param
+            module
+        Output
+            eco = out/${module}.eco
+        Run
+            make_eco ${module} > ${eco}
+```
+
+- Run の中でだけ `Enable` コマンドが使える(ManagedTarget の外には存在しない。Flowfile の
+  他の Run に書くと `fm build` がエラーにする)。
+- 上流が失敗していても起動する。失敗で停止中でも、失敗を処理する ManagedTarget とその子は実行する。
+- 生成した子は毎回作り直す(子自体は普通のハッシュ判定を受ける)。下流は子が全部終わるまで待つ。
+- 入れ子(ManagedTemplate)は 8 段まで。生成した子は `.fm/runs/<id>/managed/` に残る。
+- 上流の結果を調べるには、普通に `fm status` や `fm log` を使う。
+
+## サンドボックスと監視
+
+- 書き込めるのはワークディレクトリ、ジョブ専用の /tmp、/dev/shm だけ。$HOME を含め、ほかはすべて
+  読み取り専用になる。ネットワークは制限しない(ライセンスサーバーなど)。
+- 監視(x86_64)は、成功した `open`・`creat`・`rename`・`unlink`・`mkdir`・`link`・`truncate`・
+  `execve` などを記録する。ワークディレクトリ内で宣言されていない読み込みは、すぐに次回の判定に使う。
+- 宣言漏れは `.fm/suggestions.jsonl` に貯まり、`fm complete` が `Input` / `Output` に足す
+  (Template の実体は、引数に依存しうるので手で直すよう案内する)。
+
+## 条件(バリアント)
+
+`fm --variant slow run` は、ワークディレクトリに overlayfs を重ねた中でジョブを実行する。上位層は
+`$XDG_DATA_HOME/fm/variants/` の下に置く(overlayfs は層が重なることを許さないため)。
+条件ごとに中間表現・状態・履歴が分かれ、同じパスの出力が条件ごとに別に保たれる。
+
+## GUI
+
+`fm gui` で開く。
+
+- **Graph**: 依存グラフ(namespace の枠つき)。状態で色分けし、ドラッグとホイールで移動・拡大する。
+- **Timeline**: ジョブごとの実行区間と、同時実行数の推移。並列度が落ちている区間が分かる。
+- 左に階層、下に選んだジョブの詳細とログ。CLI で始めた実行にもつながり、実行・停止もできる。
+
+## AI 連携(MCP)
+
+fm は API キーを持たない。普段使っている AI クライアントから fm に接続する。
+
+```bash
+claude mcp add fm -- fm -C /path/to/project mcp
+```
+
+読み取り専用の道具: `graph`・`status`・`log`・`undeclared`(監視で見つけた宣言漏れ)・
+`flowfile`・`lint`・`stats`。たとえば「個別に足された `.c` を `src/*.c` にまとめて」と頼むと、
+AI が `undeclared` と `flowfile` を読んで Flowfile を直せる。
+
+## `.fm/` の中身
+
+| パス | 内容 |
+|---|---|
+| `graph` | 中間表現(`fm build` が書く) |
+| `state.jsonl` | 各ターゲットの前回成功時の記録(ハッシュ) |
+| `runs/<id>/` | 実行ごとの `jobs.jsonl`・`summary.json`・`logs/`・`managed/`・`trace/` |
+| `suggestions.jsonl` | 監視で見つけた宣言漏れ |
+| `run.sock` | 実行中の `fm run` への接続口(パスが長すぎるときは `$XDG_RUNTIME_DIR` に置く) |
+| `variants/<name>/` | 条件ごとの graph・state・runs |
+
+## 制限
+
+- 監視は ptrace なので、システムコールの多いジョブ(小さなコンパイルを大量に回すなど)は遅くなる。
+  気になる場合は `--no-trace`。
+- $HOME が読み取り専用になるので、ホームに書き込むツールはサンドボックス内で失敗する。
+  その場合は `--no-sandbox`(条件の実行には使えない)。
+- スクリプトが ssh で他のサーバーに投げた処理は監視できない。入力待ちらしい場合は、出力の様子から
+  警告するだけ。
+- ManagedTarget が生成した子は `fm status` に出ない(実行中の表示・TUI・GUI・履歴には出る)。
+
+## ライセンス
+
+次のどちらかを選んで利用できます。
+
+- Apache License, Version 2.0([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License([LICENSE-MIT](LICENSE-MIT))
+
+### コントリビューション
+
+特に明示しない限り、あなたが本プロジェクトに意図的に提出したコントリビューションは、
+Apache-2.0 ライセンスの定義に従い、追加の条件なしに上記のデュアルライセンスで提供されるものとします。
