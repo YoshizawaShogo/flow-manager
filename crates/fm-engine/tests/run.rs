@@ -1,0 +1,353 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use fm_engine::events::{Event, JobStatus};
+use fm_engine::{Bus, RunOptions, StateDb, Workspace, compile, execute, plan, prepare};
+
+struct Env {
+    _dir: tempfile::TempDir,
+    ws: Workspace,
+}
+
+fn setup(flow: &str) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Flowfile"), flow).unwrap();
+    let ws = Workspace::find(dir.path(), None).unwrap();
+    Env { _dir: dir, ws }
+}
+
+fn write(env: &Env, rel: &str, text: &str) {
+    let p = env.ws.root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+fn read(env: &Env, rel: &str) -> String {
+    std::fs::read_to_string(env.ws.root.join(rel)).unwrap_or_default()
+}
+
+/// 実行して、ジョブごとの最終状態を (名前, 状態) の列で返す。
+fn run_with(env: &Env, targets: &[&str], opts: RunOptions) -> (bool, Vec<(String, JobStatus)>) {
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let bus = Arc::new(Bus::default());
+    let rx = bus.subscribe();
+    let targets: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
+    let prepared = prepare(&env.ws).unwrap();
+    let out = execute(
+        &env.ws,
+        graph,
+        state,
+        &targets,
+        &opts,
+        bus,
+        prepared,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut finished = Vec::new();
+    for e in rx.try_iter() {
+        if let Event::JobFinished { name, status, .. } = e {
+            finished.push((name, status));
+        }
+    }
+    (out.ok, finished)
+}
+
+fn run(env: &Env, targets: &[&str]) -> (bool, Vec<(String, JobStatus)>) {
+    run_with(
+        env,
+        targets,
+        RunOptions {
+            jobs: 4,
+            ..RunOptions::default()
+        },
+    )
+}
+
+fn status_of(results: &[(String, JobStatus)], name: &str) -> JobStatus {
+    results
+        .iter()
+        .rev()
+        .find(|(n, _)| n == name)
+        .map(|(_, s)| *s)
+        .unwrap_or_else(|| panic!("no result for {name}: {results:?}"))
+}
+
+const CHAIN: &str = "\
+Target gen
+    Input
+        src = in.txt
+    Output
+        out = gen.txt
+    Run
+        tr a-z A-Z < ${src} | cut -c1 > ${out}
+        echo gen >> runs.log
+Target app
+    Input
+        g = ${gen.out}
+    Output
+        out = app.txt
+    Run
+        cat ${g} ${g} > ${out}
+        echo app >> runs.log
+";
+
+#[test]
+fn reruns_only_what_changed_with_early_cutoff() {
+    let env = setup(CHAIN);
+    write(&env, "in.txt", "abc\n");
+    let (ok, r) = run(&env, &[]);
+    assert!(ok);
+    assert_eq!(status_of(&r, "gen"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "app"), JobStatus::Ok);
+    assert_eq!(read(&env, "app.txt"), "A\nA\n");
+
+    // 何も変わっていなければ実行しない。
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "gen"), JobStatus::UpToDate);
+    assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
+
+    // 同じ内容で書き直しても実行しない(mtime ではなく内容で判定)。
+    write(&env, "in.txt", "abc\n");
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "gen"), JobStatus::UpToDate);
+
+    // 入力は変わったが gen の出力は同じ("A")→ app は実行しない(early cutoff)。
+    write(&env, "in.txt", "axyz\n");
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "gen"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
+    assert_eq!(read(&env, "runs.log"), "gen\napp\ngen\n");
+
+    // 出力を外から書き換えたら作り直す。
+    write(&env, "app.txt", "tampered");
+    let (_, r) = run(&env, &["app"]);
+    assert_eq!(status_of(&r, "app"), JobStatus::Ok);
+    assert_eq!(read(&env, "app.txt"), "A\nA\n");
+}
+
+#[test]
+fn plan_reports_reasons_and_missing_inputs() {
+    let env = setup(CHAIN);
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let p = plan(&env.ws, &graph, &state, &[], &RunOptions::default()).unwrap();
+    assert_eq!(p.missing, vec![("gen".to_string(), "in.txt".to_string())]);
+    assert_eq!(p.will_run["gen"], "never run successfully");
+    assert_eq!(p.will_run["app"], "dependency gen will run");
+    assert!(
+        plan(
+            &env.ws,
+            &graph,
+            &state,
+            &["nope".into()],
+            &RunOptions::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn failures_skip_dependents_unless_keep_going() {
+    let flow = "\
+Target bad
+    Run
+        exit 3
+Target after
+    Input
+        x = ${bad}
+    Run
+        echo after
+Target other
+    Priority -1
+    Run
+        echo other > other.txt
+";
+    let env = setup(flow);
+    let (ok, r) = run_with(
+        &env,
+        &[],
+        RunOptions {
+            jobs: 1,
+            ..RunOptions::default()
+        },
+    );
+    assert!(!ok);
+    assert_eq!(status_of(&r, "bad"), JobStatus::Failed);
+    assert_eq!(status_of(&r, "after"), JobStatus::Skipped);
+    // -j1 で優先度が低いので bad の後。bad の失敗で止まるので着手しない。
+    assert_eq!(status_of(&r, "other"), JobStatus::Skipped);
+
+    let (ok, r) = run_with(
+        &env,
+        &[],
+        RunOptions {
+            jobs: 1,
+            keep_going: true,
+            ..RunOptions::default()
+        },
+    );
+    assert!(!ok);
+    assert_eq!(status_of(&r, "other"), JobStatus::Ok);
+}
+
+#[test]
+fn priority_and_declaration_order_with_one_job() {
+    let flow = "\
+Target a
+    Run
+        echo a >> order.log
+Target b
+    Run
+        echo b >> order.log
+Target c
+    Priority 5
+    Run
+        echo c >> order.log
+";
+    let env = setup(flow);
+    run_with(
+        &env,
+        &[],
+        RunOptions {
+            jobs: 1,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(read(&env, "order.log"), "c\na\nb\n");
+}
+
+#[test]
+fn pools_limit_concurrency() {
+    let flow = "\
+Pool lic = 1
+Template job
+    Param
+        n
+    Pool lic
+    Run
+        if [ -e lock ]; then echo overlap >> bad.log; fi
+        touch lock; sleep 0.2; rm lock
+Enable job n=1 As j1
+Enable job n=2 As j2
+Enable job n=3 As j3
+";
+    let env = setup(flow);
+    let (ok, _) = run_with(
+        &env,
+        &[],
+        RunOptions {
+            jobs: 8,
+            ..RunOptions::default()
+        },
+    );
+    assert!(ok);
+    assert_eq!(read(&env, "bad.log"), "");
+}
+
+#[test]
+fn managed_targets_extend_the_graph_at_run_time() {
+    let flow = "\
+Target synth
+    Output
+        log = synth.log
+    Run
+        printf 'ok\\nERROR alu\\nERROR fpu\\n' > ${log}
+        exit 1
+ManagedTarget check
+    Input
+        log = ${synth.log}
+    Run
+        for m in $(grep ERROR ${log} | cut -d' ' -f2); do
+            printf 'fix\\tmodule=%s\\tAs\\t%s\\n' $m $m >> \"$FM_ENABLE_FILE\"
+        done
+    Template fix
+        Param
+            module
+        Output
+            out = fixed/${module}.txt
+        Run
+            echo fixed ${module} > ${out}
+Target report
+    Input
+        c = ${check}
+    Run
+        cat fixed/*.txt > report.txt
+";
+    let env = setup(flow);
+    let (ok, r) = run(&env, &["report"]);
+    // synth が失敗しているので全体は失敗。それでも check は起動して子を作る。
+    assert!(!ok);
+    assert_eq!(status_of(&r, "synth"), JobStatus::Failed);
+    assert_eq!(status_of(&r, "check.alu"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "check.fpu"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "check"), JobStatus::Ok);
+    // 失敗で停止中なので、失敗の処理(check とその子)以外は着手しない。
+    assert_eq!(status_of(&r, "report"), JobStatus::Skipped);
+
+    let (ok, r) = run_with(
+        &env,
+        &["report"],
+        RunOptions {
+            jobs: 4,
+            keep_going: true,
+            ..RunOptions::default()
+        },
+    );
+    assert!(!ok);
+    assert_eq!(status_of(&r, "report"), JobStatus::Ok);
+    assert_eq!(read(&env, "report.txt"), "fixed alu\nfixed fpu\n");
+    let latest = read(&env, ".fm/runs/latest");
+    let generated = read(
+        &env,
+        &format!(".fm/runs/{}/managed/check.flow", latest.trim()),
+    );
+    assert!(generated.contains("check.alu"), "{generated}");
+}
+
+#[test]
+fn parents_wait_for_children_and_aggregate() {
+    let flow = "\
+Target all
+    Target one
+        Output
+            o = one.txt
+        Run
+            echo 1 > ${o}
+    Target two
+        Output
+            o = two.txt
+        Run
+            echo 2 > ${o}
+Target after
+    Input
+        a = ${all}
+    Run
+        cat ${a} > after.txt
+";
+    let env = setup(flow);
+    let (ok, r) = run(&env, &["after"]);
+    assert!(ok, "{r:?}");
+    assert_eq!(read(&env, "after.txt"), "1\n2\n");
+    assert_eq!(status_of(&r, "all"), JobStatus::Ok);
+    let (_, r) = run(&env, &["after"]);
+    assert_eq!(status_of(&r, "all"), JobStatus::UpToDate);
+    assert_eq!(status_of(&r, "after"), JobStatus::UpToDate);
+}
+
+#[test]
+fn history_is_text() {
+    let env = setup("Target t\n    Run\n        echo hello\n");
+    run(&env, &[]);
+    let runs = fm_engine::history::runs(&env.ws);
+    assert_eq!(runs.len(), 1);
+    let jobs = fm_engine::history::read_jobs(&runs[0].1);
+    assert_eq!(jobs[0].name, "t");
+    assert_eq!(jobs[0].status, JobStatus::Ok);
+    let log = std::fs::read_to_string(runs[0].1.join("logs/t.log")).unwrap();
+    assert_eq!(log, "hello\n");
+    assert!(fm_engine::history::read_summary(&runs[0].1).unwrap().ok);
+    let _ = Path::new("");
+}

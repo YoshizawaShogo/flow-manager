@@ -1,0 +1,324 @@
+//! 各ターゲットの前回成功時の記録(`.fm/state.jsonl`)と、再実行の判定。
+//!
+//! 1 行が 1 件の JSON で、同じターゲットは後の行が勝つ。完了するたびに追記するので、
+//! 途中で中断しても完了済みの記録は残る。行が増えすぎたら開くときに書き直す。
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+
+use fm_graph::Target;
+use serde::{Deserialize, Serialize};
+
+use crate::hash::{FileSig, HashCache};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// Run・Env・入出力の宣言をまとめたハッシュ。
+    pub cmd: String,
+    /// 静的な入力と、実行時の監視で見つけた入力の、記録時点の状態。
+    pub inputs: Vec<(String, FileSig)>,
+    /// 実行時の監視で見つけた(宣言されていない)入力。
+    #[serde(default)]
+    pub discovered: Vec<String>,
+    pub outputs: Vec<(String, FileSig)>,
+    pub duration_ms: u64,
+    pub finished_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Entry {
+    Put { target: String, record: Record },
+    Remove { target: String },
+}
+
+#[derive(Debug)]
+pub struct StateDb {
+    path: PathBuf,
+    records: HashMap<String, Record>,
+    log: Option<File>,
+}
+
+impl StateDb {
+    pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(state_dir)?;
+        let path = state_dir.join("state.jsonl");
+        let mut records = HashMap::new();
+        let mut lines = 0usize;
+        if let Ok(f) = File::open(&path) {
+            for line in BufReader::new(f).lines() {
+                let Ok(line) = line else { break };
+                lines += 1;
+                // 中断で壊れた最終行は読み飛ばす。
+                match serde_json::from_str::<Entry>(&line) {
+                    Ok(Entry::Put { target, record }) => {
+                        records.insert(target, record);
+                    }
+                    Ok(Entry::Remove { target }) => {
+                        records.remove(&target);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let mut db = Self {
+            path,
+            records,
+            log: None,
+        };
+        if lines > 200 && lines > db.records.len() * 3 {
+            db.compact()?;
+        }
+        Ok(db)
+    }
+
+    pub fn get(&self, target: &str) -> Option<&Record> {
+        self.records.get(target)
+    }
+
+    pub fn put(&mut self, target: &str, record: Record) -> anyhow::Result<()> {
+        self.append(&Entry::Put {
+            target: target.to_string(),
+            record: record.clone(),
+        })?;
+        self.records.insert(target.to_string(), record);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, target: &str) -> anyhow::Result<()> {
+        if self.records.remove(target).is_some() {
+            self.append(&Entry::Remove {
+                target: target.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) -> anyhow::Result<()> {
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            let mut keys: Vec<&String> = self.records.keys().collect();
+            keys.sort();
+            for k in keys {
+                let e = Entry::Put {
+                    target: k.clone(),
+                    record: self.records[k].clone(),
+                };
+                writeln!(f, "{}", serde_json::to_string(&e)?)?;
+            }
+        }
+        fs::rename(&tmp, &self.path)?;
+        self.log = None;
+        Ok(())
+    }
+
+    fn append(&mut self, e: &Entry) -> anyhow::Result<()> {
+        if self.log.is_none() {
+            self.log = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        let mut line = serde_json::to_string(e)?;
+        line.push('\n');
+        if let Some(f) = self.log.as_mut() {
+            f.write_all(line.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// ハッシュキャッシュの初期値(記録済みのファイルの状態)。
+    pub fn known_sigs(&self, root: &Path) -> Vec<(String, FileSig)> {
+        let mut out = Vec::new();
+        for r in self.records.values() {
+            for (p, s) in r.inputs.iter().chain(&r.outputs) {
+                out.push((abs(root, p).to_string_lossy().into_owned(), s.clone()));
+            }
+        }
+        out
+    }
+}
+
+fn abs(root: &Path, p: &str) -> PathBuf {
+    if p.starts_with('/') {
+        PathBuf::from(p)
+    } else {
+        root.join(p)
+    }
+}
+
+/// Run・Env・入出力の宣言のハッシュ。どれかが変われば再実行する。
+pub fn command_hash(t: &Target) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut put = |tag: &str, s: &str| {
+        h.update(tag.as_bytes()).update(s.as_bytes()).update(b"\0");
+    };
+    for r in &t.run {
+        put("r", r);
+    }
+    for (k, v) in &t.env {
+        put("e", &format!("{k}={v}"));
+    }
+    for (n, p) in &t.inputs {
+        put("i", &format!("{n}={p}"));
+    }
+    for (n, p) in &t.outputs {
+        put("o", &format!("{n}={p}"));
+    }
+    if t.interactive {
+        put("t", "interactive");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    UpToDate,
+    Run(String),
+}
+
+/// 前回の記録と比べて、実行が必要かを判定する。
+pub fn decide(root: &Path, t: &Target, rec: Option<&Record>, cache: &HashCache) -> Decision {
+    let Some(rec) = rec else {
+        return Decision::Run("never run successfully".into());
+    };
+    if rec.cmd != command_hash(t) {
+        return Decision::Run("command or declarations changed".into());
+    }
+    for (_, o) in &t.outputs {
+        match cache.sig(&abs(root, o)) {
+            Ok(Some(sig)) => match rec.outputs.iter().find(|(p, _)| p == o) {
+                Some((_, prev)) if prev.hash == sig.hash => {}
+                Some(_) => return Decision::Run(format!("output {o} was modified outside of fm")),
+                None => return Decision::Run(format!("output {o} was not produced last time")),
+            },
+            Ok(None) => return Decision::Run(format!("output {o} does not exist")),
+            Err(e) => return Decision::Run(format!("cannot read output {o}: {e}")),
+        }
+    }
+    for (_, i) in &t.inputs {
+        if !rec.inputs.iter().any(|(p, _)| p == i) {
+            return Decision::Run(format!("input {i} is new"));
+        }
+    }
+    for (p, prev) in &rec.inputs {
+        match cache.sig(&abs(root, p)) {
+            Ok(Some(sig)) if sig.hash == prev.hash => {}
+            Ok(Some(_)) => return Decision::Run(format!("input {p} changed")),
+            Ok(None) => return Decision::Run(format!("input {p} does not exist")),
+            Err(e) => return Decision::Run(format!("cannot read input {p}: {e}")),
+        }
+    }
+    Decision::UpToDate
+}
+
+/// 成功したジョブの記録を作る。`discovered` は実行時の監視で見つけた入力。
+pub fn make_record(
+    root: &Path,
+    t: &Target,
+    cache: &HashCache,
+    discovered: &[String],
+    duration_ms: u64,
+) -> Record {
+    let mut inputs = Vec::new();
+    let mut found = Vec::new();
+    for (_, p) in &t.inputs {
+        if let Ok(Some(sig)) = cache.sig(&abs(root, p)) {
+            inputs.push((p.clone(), sig));
+        }
+    }
+    for p in discovered {
+        if inputs.iter().any(|(q, _)| q == p) {
+            continue;
+        }
+        if let Ok(Some(sig)) = cache.sig(&abs(root, p)) {
+            inputs.push((p.clone(), sig));
+            found.push(p.clone());
+        }
+    }
+    let mut outputs = Vec::new();
+    for (_, o) in &t.outputs {
+        if let Ok(Some(sig)) = cache.sig(&abs(root, o)) {
+            outputs.push((o.clone(), sig));
+        }
+    }
+    Record {
+        cmd: command_hash(t),
+        inputs,
+        discovered: found,
+        outputs,
+        duration_ms,
+        finished_ms: crate::hash::now_ms(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target {
+        let mut t = Target::new("t");
+        t.inputs.push(("i".into(), "in.txt".into()));
+        t.outputs.push(("o".into(), "out.txt".into()));
+        t.run.push("cp in.txt out.txt".into());
+        t
+    }
+
+    #[test]
+    fn decision_follows_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let t = target();
+        let cache = HashCache::default();
+        assert!(matches!(decide(root, &t, None, &cache), Decision::Run(_)));
+
+        fs::write(root.join("in.txt"), "a").unwrap();
+        fs::write(root.join("out.txt"), "a").unwrap();
+        let rec = make_record(root, &t, &cache, &[], 5);
+        assert_eq!(decide(root, &t, Some(&rec), &cache), Decision::UpToDate);
+
+        // 同じ内容で書き直しても(mtime が変わっても)最新のまま。
+        fs::write(root.join("in.txt"), "a").unwrap();
+        assert_eq!(decide(root, &t, Some(&rec), &cache), Decision::UpToDate);
+
+        fs::write(root.join("in.txt"), "b").unwrap();
+        assert_eq!(
+            decide(root, &t, Some(&rec), &cache),
+            Decision::Run("input in.txt changed".into())
+        );
+
+        let mut t2 = target();
+        t2.run[0].push_str(" -v");
+        assert!(matches!(
+            decide(root, &t2, Some(&rec), &cache),
+            Decision::Run(_)
+        ));
+    }
+
+    #[test]
+    fn db_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Record {
+            cmd: "x".into(),
+            inputs: vec![],
+            discovered: vec![],
+            outputs: vec![],
+            duration_ms: 1,
+            finished_ms: 2,
+        };
+        {
+            let mut db = StateDb::open(dir.path()).unwrap();
+            db.put("a", rec.clone()).unwrap();
+            db.put("b", rec.clone()).unwrap();
+            db.remove("b").unwrap();
+        }
+        let db = StateDb::open(dir.path()).unwrap();
+        assert_eq!(db.get("a"), Some(&rec));
+        assert!(db.get("b").is_none());
+    }
+}

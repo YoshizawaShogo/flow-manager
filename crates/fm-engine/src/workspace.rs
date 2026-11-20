@@ -66,8 +66,19 @@ impl Workspace {
         self.state_dir().join("runs")
     }
 
+    /// 実行中の fm run への接続口。Unix ドメインソケットのパス長の上限(約 108 バイト)を
+    /// 超える場合は、`$XDG_RUNTIME_DIR`(なければ /tmp)にワークディレクトリごとの名前で置く。
     pub fn socket_path(&self) -> PathBuf {
-        self.state_dir().join("run.sock")
+        let preferred = self.state_dir().join("run.sock");
+        if preferred.as_os_str().len() < 100 {
+            return preferred;
+        }
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let id = fm_lang::hash_hex(self.state_dir().as_os_str().as_encoded_bytes());
+        dir.join(format!("fm-{}.sock", &id[..16]))
     }
 
     pub fn suggestions_path(&self) -> PathBuf {

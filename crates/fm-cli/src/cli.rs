@@ -51,9 +51,19 @@ pub enum Command {
     Log {
         /// Target whose log to show
         target: String,
+        /// Show the log from this run instead of the latest one
+        #[arg(long, value_name = "ID")]
+        run: Option<String>,
     },
     /// Summarize the job history
-    Stats,
+    Stats {
+        /// Number of recent runs to summarize
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        runs: usize,
+        /// Show every target instead of the slowest 20
+        #[arg(long)]
+        all: bool,
+    },
     /// Suggest undeclared inputs and outputs found in the last run
     Complete,
     /// Check the Flowfile for problems
@@ -88,6 +98,10 @@ pub struct RunArgs {
     /// Do not ask for confirmation before running
     #[arg(short, long)]
     pub yes: bool,
+
+    /// Print plain lines instead of the interactive display
+    #[arg(long)]
+    pub plain: bool,
 }
 
 #[cfg(test)]

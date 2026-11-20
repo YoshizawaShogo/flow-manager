@@ -25,6 +25,14 @@ blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 # rust-lang 組織が管理する、長年使われているグロブ展開。Input のパターン展開に使う。
 glob = "0.3"
+# Unix のシステムコール(シグナル・名前空間・マウント・ptrace)の安全なラッパー。
+# nix-rust 組織が管理し、長年使われている。
+nix = { version = "0.31", features = ["signal", "process", "sched", "mount", "ptrace", "fs", "user"] }
+# シリアライズの事実上の標準(serde-rs、dtolnay 氏ほか)。状態・履歴・イベントの JSON に使う。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# シグナルハンドラを安全に登録する定番(vorner 氏が管理、長年使われている)。Ctrl-C で子を止めるのに使う。
+signal-hook = "0.3"
 # 一時ディレクトリ(テスト用)。Rust の定番で、開発も活発。
 tempfile = "3"
 

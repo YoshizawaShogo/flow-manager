@@ -64,7 +64,10 @@ pub enum ColorChoice {
 pub struct Config {
     /// これより重要度の低いメッセージは出さない。
     pub max_level: Level,
+    /// 標準エラー(メッセージ)に色を付けるか。
     pub color: bool,
+    /// 標準出力(ジョブの結果の一覧など)に色を付けるか。
+    pub color_stdout: bool,
 }
 
 impl Config {
@@ -79,14 +82,17 @@ impl Config {
         } else {
             Level::Info
         };
-        let color = match color {
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        let decide = |is_tty: bool| match color {
             ColorChoice::Always => true,
             ColorChoice::Never => false,
-            ColorChoice::Auto => {
-                std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-            }
+            ColorChoice::Auto => is_tty && !no_color,
         };
-        Self { max_level, color }
+        Self {
+            max_level,
+            color: decide(std::io::stderr().is_terminal()),
+            color_stdout: decide(std::io::stdout().is_terminal()),
+        }
     }
 }
 
@@ -95,11 +101,44 @@ impl Default for Config {
         Self {
             max_level: Level::Info,
             color: false,
+            color_stdout: false,
         }
     }
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
+
+/// 標準出力に書く文字列の装飾。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    Green,
+    Red,
+    Yellow,
+    Blue,
+    Dim,
+    Bold,
+}
+
+/// 標準出力用に装飾する(色を使わない設定ならそのまま)。
+pub fn paint(style: Style, text: &str) -> String {
+    if !config().color_stdout {
+        return text.to_string();
+    }
+    let code = match style {
+        Style::Green => "32",
+        Style::Red => "31",
+        Style::Yellow => "33",
+        Style::Blue => "34",
+        Style::Dim => "90",
+        Style::Bold => "1",
+    };
+    format!("\x1b[{code}m{text}\x1b[0m")
+}
+
+/// 表示量の設定(`-q` なら false)。
+pub fn verbose_enough(level: Level) -> bool {
+    level <= config().max_level
+}
 
 /// 出力の設定を確定する。2 回目以降の呼び出しは無視する。
 pub fn init(config: Config) {
@@ -165,6 +204,7 @@ mod tests {
         Config {
             max_level,
             color: false,
+            color_stdout: false,
         }
     }
 
@@ -196,6 +236,7 @@ mod tests {
         let c = Config {
             max_level: Level::Info,
             color: true,
+            color_stdout: false,
         };
         assert_eq!(
             format(c, Level::Error, "boom").unwrap(),

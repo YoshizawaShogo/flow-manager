@@ -1,0 +1,1047 @@
+//! 依存順の並列実行。
+//!
+//! - 実行可能になったものは同時に実行する。`-j` やプールで枠が足りないときは、
+//!   明示した優先度(`Priority`)→ 記述に書いた順で始める
+//! - 実行直前に、前回の記録と内容ハッシュで再実行の要否を判定する(early cutoff)
+//! - 親は子が全部終わってから完了する。ManagedTarget は自分の Run の後に子を生成し、
+//!   子が全部終わってから完了する(下流はそこで合流する)
+//! - ManagedTarget は上流が失敗していても起動する(失敗の処理がおもな用途のため)
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use fm_graph::{Graph, Kind, Target};
+
+use crate::events::{Bus, Counts, Event, JobStatus, TargetInfo};
+use crate::exec::{self, JobSpec, Spawned, Wrapper};
+use crate::hash::{HashCache, now_ms};
+use crate::history::{JobRecord, RunDir, Summary};
+use crate::state::{Decision, StateDb, decide, make_record};
+use crate::workspace::Workspace;
+
+/// 出力が途絶えてから「入力待ちかもしれない」と知らせるまでの時間。
+const INPUT_WAIT_AFTER: Duration = Duration::from_secs(30);
+/// 停止を指示してから強制終了するまでの時間。
+const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// ジョブごとの起動用ラッパー(サンドボックス)を作る関数。
+pub type WrapperFn = Arc<dyn Fn(&Target, &RunDir) -> Option<Wrapper> + Send + Sync>;
+/// ジョブ終了後に呼ぶ関数(実行時の監視の結果を読むなど)。見つけた入力を返す。
+pub type AfterJobFn = Arc<dyn Fn(&Target, &RunDir) -> Vec<String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RunOptions {
+    pub jobs: usize,
+    pub keep_going: bool,
+    /// 判定を無視してすべて実行する。
+    pub always: bool,
+    pub wrapper: Option<WrapperFn>,
+    pub after_job: Option<AfterJobFn>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("jobs", &self.jobs)
+            .field("keep_going", &self.keep_going)
+            .field("always", &self.always)
+            .field("wrapper", &self.wrapper.is_some())
+            .field("after_job", &self.after_job.is_some())
+            .finish()
+    }
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            keep_going: false,
+            always: false,
+            wrapper: None,
+            after_job: None,
+        }
+    }
+}
+
+/// 実行計画(確認プロンプトと `-n` 用)。
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    /// 対象のターゲット(トポロジカル順)。
+    pub order: Vec<String>,
+    /// 実行する見込みのターゲットと理由。上流の結果次第で実行しないこともある。
+    pub will_run: BTreeMap<String, String>,
+    pub up_to_date: Vec<String>,
+    /// 生成元がなく、存在もしない入力 (ターゲット, パス)。
+    pub missing: Vec<(String, String)>,
+    /// 履歴からの見積もり時間。履歴のないジョブは数に入れていない。
+    pub estimate_ms: u64,
+    pub unknown_estimates: usize,
+}
+
+pub fn plan(
+    ws: &Workspace,
+    graph: &Graph,
+    state: &StateDb,
+    targets: &[String],
+    opts: &RunOptions,
+) -> anyhow::Result<Plan> {
+    let closure = graph
+        .closure(targets)
+        .map_err(|n| anyhow::anyhow!("unknown target '{n}'"))?;
+    let order: Vec<String> = graph
+        .topo_order()
+        .map_err(|c| anyhow::anyhow!("dependency cycle among: {}", c.join(", ")))?
+        .into_iter()
+        .filter(|n| closure.contains(n))
+        .collect();
+    let producers = producers(graph);
+    let deps = graph.effective_deps();
+    let cache = HashCache::new(state.known_sigs(&ws.root));
+    let mut p = Plan {
+        order: order.clone(),
+        ..Plan::default()
+    };
+    let mut finish: HashMap<&str, u64> = HashMap::new();
+    let mut total = 0u64;
+    for name in &order {
+        let t = graph.target(name).expect("target in graph");
+        for (_, path) in &t.inputs {
+            if !producers.contains_key(path.as_str()) && !ws.abs(path).exists() {
+                p.missing.push((name.clone(), path.clone()));
+            }
+        }
+        let start = deps[name]
+            .iter()
+            .filter_map(|d| finish.get(d.as_str()))
+            .max()
+            .copied()
+            .unwrap_or(0);
+        if t.run.is_empty() {
+            finish.insert(name, start);
+            continue;
+        }
+        let upstream = deps[name].iter().find(|d| p.will_run.contains_key(*d));
+        let reason = if opts.always {
+            Some("forced by --always".to_string())
+        } else if t.kind == Kind::Managed {
+            Some("managed targets always run".to_string())
+        } else if let Some(d) = upstream {
+            Some(format!("dependency {d} will run"))
+        } else {
+            match decide(&ws.root, t, state.get(name), &cache) {
+                Decision::UpToDate => None,
+                Decision::Run(r) => Some(r),
+            }
+        };
+        let own = match reason {
+            Some(r) => {
+                p.will_run.insert(name.clone(), r);
+                match state.get(name) {
+                    Some(rec) => rec.duration_ms,
+                    None => {
+                        p.unknown_estimates += 1;
+                        0
+                    }
+                }
+            }
+            None => {
+                p.up_to_date.push(name.clone());
+                0
+            }
+        };
+        total += own;
+        finish.insert(name, start + own);
+    }
+    let critical = finish.values().max().copied().unwrap_or(0);
+    let jobs = u64::try_from(opts.jobs.max(1)).unwrap_or(1);
+    p.estimate_ms = critical.max(total / jobs);
+    Ok(p)
+}
+
+fn producers(graph: &Graph) -> HashMap<&str, &str> {
+    let mut m = HashMap::new();
+    for t in &graph.targets {
+        for (_, o) in &t.outputs {
+            m.insert(o.as_str(), t.name.as_str());
+        }
+    }
+    m
+}
+
+/// ジョブスレッドと制御元から実行ループへのメッセージ。
+#[derive(Debug)]
+pub enum Msg {
+    Output {
+        name: String,
+        line: String,
+    },
+    Partial {
+        name: String,
+        text: String,
+    },
+    Exited {
+        name: String,
+        code: Option<i32>,
+        signal: Option<i32>,
+        error: Option<String>,
+    },
+    Stop,
+    StopJob(String),
+}
+
+/// 実行中の fm run を外から止めるための手綱。
+#[derive(Debug, Clone)]
+pub struct RunHandle {
+    tx: Sender<Msg>,
+}
+
+impl RunHandle {
+    pub fn stop(&self) {
+        let _ = self.tx.send(Msg::Stop);
+    }
+
+    pub fn stop_job(&self, name: &str) {
+        let _ = self.tx.send(Msg::StopJob(name.to_string()));
+    }
+}
+
+#[derive(Debug, Default)]
+struct Node {
+    status: Option<JobStatus>,
+    remaining: usize,
+    dependents: Vec<String>,
+    forced: Option<String>,
+    ran: bool,
+    /// ManagedTarget の Run が終わり、子の完了を待っている。
+    own_done: bool,
+    /// 子の失敗(ManagedTarget・親ジョブの完了時の結果に使う)。
+    child_failed: Option<String>,
+    /// 失敗を処理する側(上流の失敗で起動した ManagedTarget と、その子)。
+    /// 失敗で停止中でも着手する。
+    handler: bool,
+}
+
+struct Running {
+    spawned: Spawned,
+    start: Instant,
+    start_ms: u64,
+    interactive: bool,
+    cancel_at: Option<Instant>,
+    last_output: Instant,
+    last_line: String,
+    warned_wait: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub run_id: String,
+    pub ok: bool,
+    pub counts: Counts,
+    pub failed: Vec<String>,
+    pub log_dir: std::path::PathBuf,
+}
+
+/// 実行の準備(履歴ディレクトリの作成)をして、止めるための手綱を返す。
+pub struct Prepared {
+    pub handle: RunHandle,
+    pub run_id: String,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    run: RunDir,
+}
+
+pub fn prepare(ws: &Workspace) -> anyhow::Result<Prepared> {
+    let (tx, rx) = mpsc::channel();
+    let run = RunDir::create(ws, now_ms())?;
+    Ok(Prepared {
+        handle: RunHandle { tx: tx.clone() },
+        run_id: run.id.clone(),
+        tx,
+        rx,
+        run,
+    })
+}
+
+/// `targets`(空なら全部)を実行する。`interrupt` が立ったら停止する(Ctrl-C 用)。
+#[allow(clippy::too_many_arguments)] // 実行に必要な独立した入力をそのまま受け取る。
+pub fn execute(
+    ws: &Workspace,
+    graph: Graph,
+    state: StateDb,
+    targets: &[String],
+    opts: &RunOptions,
+    bus: Arc<Bus>,
+    prepared: Prepared,
+    interrupt: Arc<AtomicBool>,
+) -> anyhow::Result<Outcome> {
+    let closure = graph
+        .closure(targets)
+        .map_err(|n| anyhow::anyhow!("unknown target '{n}'"))?;
+    let mut r = Runner {
+        ws,
+        cache: HashCache::new(state.known_sigs(&ws.root)),
+        graph,
+        opts,
+        bus,
+        state,
+        run: prepared.run,
+        tx: prepared.tx,
+        rx: prepared.rx,
+        nodes: HashMap::new(),
+        ready: BTreeSet::new(),
+        running: HashMap::new(),
+        pool_use: HashMap::new(),
+        exclusive: false,
+        stopping: false,
+        stop_on_failure: false,
+        counts: Counts::default(),
+        failed: Vec::new(),
+        started_ms: now_ms(),
+    };
+    r.add_nodes(&closure);
+    let planned: Vec<String> = r
+        .graph
+        .targets
+        .iter()
+        .filter(|t| closure.contains(&t.name) && !t.run.is_empty())
+        .map(|t| t.name.clone())
+        .collect();
+    let infos = r
+        .graph
+        .targets
+        .iter()
+        .filter(|t| closure.contains(&t.name))
+        .map(TargetInfo::from_target)
+        .collect();
+    r.bus.emit(Event::RunStarted {
+        run_id: r.run.id.clone(),
+        targets: infos,
+        planned,
+        jobs: opts.jobs,
+        at_ms: now_ms(),
+    });
+    r.main_loop(&interrupt);
+    r.finish(targets)
+}
+
+struct Runner<'a> {
+    ws: &'a Workspace,
+    graph: Graph,
+    opts: &'a RunOptions,
+    bus: Arc<Bus>,
+    state: StateDb,
+    run: RunDir,
+    cache: HashCache,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    nodes: HashMap<String, Node>,
+    /// (優先度の高い順, 記述順, 名前)
+    ready: BTreeSet<(Reverse<i64>, usize, String)>,
+    running: HashMap<String, Running>,
+    pool_use: HashMap<String, usize>,
+    exclusive: bool,
+    stopping: bool,
+    /// 停止の理由がジョブの失敗か(利用者の停止なら false)。
+    stop_on_failure: bool,
+    counts: Counts,
+    failed: Vec<String>,
+    started_ms: u64,
+}
+
+impl Runner<'_> {
+    fn target(&self, name: &str) -> &Target {
+        self.graph.target(name).expect("node has a target")
+    }
+
+    /// `names` を実行対象に加える(依存関係を張り、着手できるものを ready にする)。
+    fn add_nodes(&mut self, names: &BTreeSet<String>) {
+        let deps = self.graph.effective_deps();
+        for n in names {
+            self.nodes.entry(n.clone()).or_default();
+        }
+        for n in names {
+            let ds: Vec<String> = deps
+                .get(n)
+                .into_iter()
+                .flatten()
+                .filter(|d| self.nodes.contains_key(*d))
+                .cloned()
+                .collect();
+            let mut remaining = 0;
+            for d in &ds {
+                let dn = self.nodes.get_mut(d).expect("dep node");
+                match dn.status {
+                    Some(s) if s.is_success() => {}
+                    Some(_) => remaining += 1, // 失敗済みの依存(ManagedTarget の子の追加時)
+                    None => {
+                        dn.dependents.push(n.clone());
+                        remaining += 1;
+                    }
+                }
+            }
+            self.nodes.get_mut(n).expect("node").remaining = remaining;
+        }
+        for n in names {
+            if self.nodes[n].remaining == 0 && self.nodes[n].status.is_none() {
+                self.push_ready(n);
+            }
+        }
+    }
+
+    fn push_ready(&mut self, name: &str) {
+        let t = self.target(name);
+        self.ready
+            .insert((Reverse(t.priority), t.order, name.to_string()));
+    }
+
+    fn main_loop(&mut self, interrupt: &AtomicBool) {
+        loop {
+            if interrupt.load(Ordering::SeqCst) && !self.stopping {
+                self.message("warning", "interrupted; stopping running jobs");
+                self.stop_all();
+            }
+            if !self.stopping || self.stop_on_failure {
+                self.start_ready();
+            }
+            let blocked = self.stopping
+                && !(self.stop_on_failure
+                    && self.ready.iter().any(|(_, _, n)| self.nodes[n].handler));
+            if self.running.is_empty() && (self.ready.is_empty() || blocked) {
+                break;
+            }
+            match self.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(msg) => self.handle(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.watch_running();
+        }
+    }
+
+    fn start_ready(&mut self) {
+        loop {
+            if self.exclusive || self.running.len() >= self.opts.jobs.max(1) {
+                return;
+            }
+            let pick = self.ready.iter().find(|(_, _, n)| {
+                if self.stopping && !self.nodes[n.as_str()].handler {
+                    return false;
+                }
+                let t = self.target(n);
+                if t.interactive && !self.running.is_empty() {
+                    return false;
+                }
+                match &t.pool {
+                    Some(p) => {
+                        self.pool_use.get(p).copied().unwrap_or(0)
+                            < self.graph.pools.get(p).copied().unwrap_or(usize::MAX)
+                    }
+                    None => true,
+                }
+            });
+            let Some(key) = pick.cloned() else { return };
+            self.ready.remove(&key);
+            self.start(&key.2);
+        }
+    }
+
+    fn start(&mut self, name: &str) {
+        let t = self.target(name).clone();
+        let node = &self.nodes[name];
+        if node.own_done || t.run.is_empty() {
+            // 親(子が全部終わった)・ManagedTarget(子が全部終わった)の完了。
+            // 親と ManagedTarget は、子のどれかが実行されたときだけ「実行された」とみなす
+            // (ManagedTarget の判定スクリプトは毎回動くので、それだけで下流を動かさない)。
+            let ran = self
+                .graph
+                .targets
+                .iter()
+                .filter(|c| c.parent.as_deref() == Some(name))
+                .any(|c| self.nodes.get(&c.name).is_some_and(|n| n.ran));
+            self.nodes.get_mut(name).expect("node").ran = ran;
+            let node = &self.nodes[name];
+            let status = match &node.child_failed {
+                Some(_) => JobStatus::Failed,
+                None if node.own_done || ran => JobStatus::Ok,
+                None => JobStatus::UpToDate,
+            };
+            let reason = node.child_failed.clone();
+            self.complete(name, status, 0, None, reason, None);
+            return;
+        }
+        if let Some(why) = node.child_failed.clone() {
+            // 子が失敗した親は、自分の Run を実行しない。
+            self.skip(name, why);
+            return;
+        }
+        let reason = if let Some(f) = node.forced.clone() {
+            Some(f)
+        } else if self.opts.always {
+            Some("forced by --always".into())
+        } else if t.kind == Kind::Managed {
+            Some("managed target".into())
+        } else {
+            match decide(&self.ws.root, &t, self.state.get(name), &self.cache) {
+                Decision::UpToDate => None,
+                Decision::Run(r) => Some(r),
+            }
+        };
+        let Some(reason) = reason else {
+            self.complete(name, JobStatus::UpToDate, 0, None, None, None);
+            return;
+        };
+        self.launch(&t, reason);
+    }
+
+    fn launch(&mut self, t: &Target, reason: String) {
+        let name = t.name.clone();
+        let mut env = t.env.clone();
+        env.push(("FM_TARGET".into(), name.clone()));
+        env.push(("FM_RUN_ID".into(), self.run.id.clone()));
+        env.push((
+            "FM_WORKDIR".into(),
+            self.ws.root.to_string_lossy().into_owned(),
+        ));
+        if t.kind == Kind::Managed {
+            match self.enable_env(&name) {
+                Ok(mut e) => env.append(&mut e),
+                Err(e) => {
+                    let msg = format!("cannot prepare Enable for {name}: {e:#}");
+                    self.complete(&name, JobStatus::Failed, 0, None, Some(msg), None);
+                    return;
+                }
+            }
+        }
+        // 宣言された出力のディレクトリは fm が用意する。
+        for (_, o) in &t.outputs {
+            if let Some(dir) = self.ws.abs(o).parent()
+                && let Err(e) = std::fs::create_dir_all(dir)
+            {
+                let msg = format!("cannot create directory for output {o}: {e}");
+                self.complete(&name, JobStatus::Failed, 0, None, Some(msg), None);
+                return;
+            }
+        }
+        let wrapper = self.opts.wrapper.as_ref().and_then(|w| w(t, &self.run));
+        let spec = JobSpec {
+            name: &name,
+            script: t.run.join("\n"),
+            root: &self.ws.root,
+            env,
+            log_path: self.run.log_path(&name),
+            interactive: t.interactive,
+            wrapper,
+        };
+        if t.interactive {
+            self.bus
+                .emit(Event::InteractiveStarted { name: name.clone() });
+        }
+        let start_ms = now_ms();
+        self.bus.emit(Event::JobStarted {
+            name: name.clone(),
+            at_ms: start_ms,
+        });
+        self.bus.emit(Event::Message {
+            level: "debug".into(),
+            text: format!("{name}: {reason}"),
+        });
+        match exec::spawn(spec, self.tx.clone()) {
+            Ok(spawned) => {
+                if let Some(p) = &t.pool {
+                    *self.pool_use.entry(p.clone()).or_default() += 1;
+                }
+                if t.interactive {
+                    self.exclusive = true;
+                }
+                self.nodes.get_mut(&name).expect("node").status = Some(JobStatus::Running);
+                self.running.insert(
+                    name,
+                    Running {
+                        spawned,
+                        start: Instant::now(),
+                        start_ms,
+                        interactive: t.interactive,
+                        cancel_at: None,
+                        last_output: Instant::now(),
+                        last_line: String::new(),
+                        warned_wait: false,
+                    },
+                );
+            }
+            Err(e) => {
+                let msg = format!("cannot start: {e}");
+                self.complete(&name, JobStatus::Failed, 0, None, Some(msg), Some(start_ms));
+            }
+        }
+    }
+
+    /// ManagedTarget の Run の中でだけ使える `Enable` コマンドを用意する。
+    fn enable_env(&self, name: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let bin = self.run.path.join("managed").join(format!("{name}.bin"));
+        std::fs::create_dir_all(&bin)?;
+        let exe = std::env::current_exe().context("cannot locate the fm executable")?;
+        let link = bin.join("Enable");
+        if !link.exists() {
+            std::os::unix::fs::symlink(&exe, &link)?;
+        }
+        let file = self.run.enable_path(name);
+        std::fs::write(&file, "")?;
+        let path = match std::env::var_os("PATH") {
+            Some(p) => format!("{}:{}", bin.display(), p.to_string_lossy()),
+            None => bin.display().to_string(),
+        };
+        Ok(vec![
+            ("PATH".into(), path),
+            ("FM_ENABLE_FILE".into(), file.to_string_lossy().into_owned()),
+        ])
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Output { name, line } => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    r.last_output = Instant::now();
+                    r.last_line.clone_from(&line);
+                    if r.warned_wait {
+                        r.warned_wait = false;
+                        self.bus.emit(Event::InputWait {
+                            name: name.clone(),
+                            waiting: false,
+                            detail: String::new(),
+                        });
+                    }
+                }
+                self.bus.emit(Event::JobOutput { name, line });
+            }
+            Msg::Partial { name, text } => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    r.last_output = Instant::now();
+                    r.last_line = text;
+                }
+            }
+            Msg::Exited {
+                name,
+                code,
+                signal,
+                error,
+            } => self.exited(&name, code, signal, error),
+            Msg::Stop => {
+                if !self.stopping {
+                    self.message("warning", "stop requested; stopping running jobs");
+                    self.stop_all();
+                }
+            }
+            Msg::StopJob(name) => {
+                if let Some(r) = self.running.get_mut(&name) {
+                    exec::kill(&r.spawned, false);
+                    r.cancel_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn stop_all(&mut self) {
+        self.stopping = true;
+        self.stop_on_failure = false;
+        for r in self.running.values_mut() {
+            exec::kill(&r.spawned, false);
+            r.cancel_at = Some(Instant::now());
+        }
+    }
+
+    fn watch_running(&mut self) {
+        let now = Instant::now();
+        let mut waits = Vec::new();
+        for (name, r) in &mut self.running {
+            if let Some(at) = r.cancel_at
+                && now.duration_since(at) > KILL_GRACE
+            {
+                exec::kill(&r.spawned, true);
+            }
+            if !r.interactive
+                && !r.warned_wait
+                && now.duration_since(r.last_output) > INPUT_WAIT_AFTER
+                && exec::looks_like_prompt(&r.last_line)
+            {
+                r.warned_wait = true;
+                waits.push((name.clone(), r.last_line.clone()));
+            }
+        }
+        for (name, line) in waits {
+            self.bus.emit(Event::InputWait {
+                name: name.clone(),
+                waiting: true,
+                detail: line.clone(),
+            });
+            self.message(
+                "warning",
+                &format!(
+                    "{name} may be waiting for input: \"{}\" (jobs cannot read from the terminal; \
+                     mark the target Interactive if it needs input)",
+                    line.trim()
+                ),
+            );
+        }
+    }
+
+    fn exited(
+        &mut self,
+        name: &str,
+        code: Option<i32>,
+        signal: Option<i32>,
+        error: Option<String>,
+    ) {
+        let Some(r) = self.running.remove(name) else {
+            return;
+        };
+        let t = self.target(name).clone();
+        if let Some(p) = &t.pool
+            && let Some(n) = self.pool_use.get_mut(p)
+        {
+            *n -= 1;
+        }
+        if r.interactive {
+            self.exclusive = false;
+            self.bus.emit(Event::InteractiveFinished {
+                name: name.to_string(),
+            });
+        }
+        let duration = u64::try_from(r.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let discovered = match &self.opts.after_job {
+            Some(f) => f(&t, &self.run),
+            None => Vec::new(),
+        };
+        if r.cancel_at.is_some() {
+            let _ = self.state.remove(name);
+            self.complete(
+                name,
+                JobStatus::Cancelled,
+                duration,
+                code,
+                Some("stopped".into()),
+                Some(r.start_ms),
+            );
+            return;
+        }
+        if code != Some(0) {
+            let why = match (code, signal, error) {
+                (_, _, Some(e)) => e,
+                (Some(c), _, _) => format!("exit code {c}"),
+                (None, Some(s), _) => format!("terminated by signal {s}"),
+                _ => "failed".into(),
+            };
+            let _ = self.state.remove(name);
+            self.complete(
+                name,
+                JobStatus::Failed,
+                duration,
+                code,
+                Some(why),
+                Some(r.start_ms),
+            );
+            return;
+        }
+        for (_, o) in &t.outputs {
+            if !self.ws.abs(o).exists() {
+                self.message(
+                    "warning",
+                    &format!("{name} succeeded but did not produce its output {o}"),
+                );
+            }
+        }
+        if t.kind != Kind::Managed {
+            let rec = make_record(&self.ws.root, &t, &self.cache, &discovered, duration);
+            if let Err(e) = self.state.put(name, rec) {
+                self.message("error", &format!("cannot write state: {e:#}"));
+            }
+        }
+        if t.kind != Kind::Managed {
+            self.nodes.get_mut(name).expect("node").ran = true;
+        }
+        if t.kind == Kind::Managed {
+            self.record_job(name, JobStatus::Ok, duration, code, None, Some(r.start_ms));
+            self.expand_managed(name, duration, r.start_ms);
+            return;
+        }
+        self.complete(name, JobStatus::Ok, duration, code, None, Some(r.start_ms));
+    }
+
+    /// ManagedTarget の Run が成功した: Enable 要求から子を作り、完了を子に委ねる。
+    fn expand_managed(&mut self, name: &str, duration: u64, start_ms: u64) {
+        let file = self.run.enable_path(name);
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut requests = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let words: Vec<String> = line.split('\t').map(String::from).collect();
+            match fm_lang::parse_enable_args(&words) {
+                Ok(r) => requests.push(r),
+                Err(e) => {
+                    let msg = format!("invalid Enable request '{line}': {e}");
+                    self.complete(
+                        name,
+                        JobStatus::Failed,
+                        duration,
+                        Some(0),
+                        Some(msg),
+                        Some(start_ms),
+                    );
+                    return;
+                }
+            }
+        }
+        if requests.is_empty() {
+            // Run の結果は記録済みなので、履歴を重複させない。
+            self.nodes.get_mut(name).expect("node").own_done = true;
+            self.complete(
+                name,
+                JobStatus::Ok,
+                duration,
+                Some(0),
+                Some("enabled nothing".into()),
+                Some(start_ms),
+            );
+            return;
+        }
+        let result = fm_lang::instantiate(&self.graph, name, &requests, &self.ws.root);
+        let inst = match result {
+            Ok(i) => i,
+            Err(diags) => {
+                let msg = diags
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.complete(
+                    name,
+                    JobStatus::Failed,
+                    duration,
+                    Some(0),
+                    Some(msg),
+                    Some(start_ms),
+                );
+                return;
+            }
+        };
+        // 生成した子を履歴に残す(テキスト)。
+        let mut record = format!("# children generated by {name} in run {}\n", self.run.id);
+        for t in &inst.targets {
+            record.push_str(&format!("{}\n", t.name));
+            for r in &t.run {
+                record.push_str(&format!("    {r}\n"));
+            }
+        }
+        let _ = std::fs::write(self.run.managed_path(name), record);
+
+        let names: BTreeSet<String> = inst.targets.iter().map(|t| t.name.clone()).collect();
+        let infos = inst.targets.iter().map(TargetInfo::from_target).collect();
+        self.graph.targets.extend(inst.targets);
+        self.graph.symbols.extend(inst.symbols);
+        // 子が参照する、まだ対象になっていないターゲットも加える。
+        let mut extra = self
+            .graph
+            .closure(&names.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        extra.retain(|n| !self.nodes.contains_key(n));
+        self.bus.emit(Event::TargetsAdded {
+            parent: name.to_string(),
+            targets: infos,
+        });
+        let node = self.nodes.get_mut(name).expect("node");
+        node.own_done = true;
+        node.status = None;
+        node.remaining = names.len();
+        node.dependents.retain(|d| !names.contains(d));
+        self.add_nodes(&extra);
+        let handler = self.nodes[name].handler;
+        for c in &names {
+            let cn = self.nodes.get_mut(c).expect("child");
+            cn.dependents.push(name.to_string());
+            cn.handler |= handler;
+        }
+        if handler {
+            // 子の依存(ManagedTarget の外のもの)も、失敗の処理に必要なので着手を許す。
+            for n in &extra {
+                self.nodes.get_mut(n).expect("node").handler = true;
+            }
+        }
+    }
+
+    fn record_job(
+        &self,
+        name: &str,
+        status: JobStatus,
+        duration: u64,
+        code: Option<i32>,
+        reason: Option<String>,
+        start_ms: Option<u64>,
+    ) {
+        let end = now_ms();
+        self.run.record(&JobRecord {
+            name: name.to_string(),
+            status,
+            start_ms: start_ms.unwrap_or(end),
+            end_ms: end,
+            duration_ms: duration,
+            exit_code: code,
+            reason,
+        });
+    }
+
+    fn complete(
+        &mut self,
+        name: &str,
+        status: JobStatus,
+        duration: u64,
+        code: Option<i32>,
+        reason: Option<String>,
+        start_ms: Option<u64>,
+    ) {
+        let t = self.target(name).clone();
+        let aggregate = t.run.is_empty();
+        let managed_done = self.nodes[name].own_done;
+        // 子をまとめるだけの親と、Run の結果を記録済みの ManagedTarget は、履歴を重複させない。
+        let quiet = (aggregate && status.is_success()) || (managed_done && status == JobStatus::Ok);
+        if !quiet {
+            self.record_job(name, status, duration, code, reason.clone(), start_ms);
+        }
+        self.nodes.get_mut(name).expect("node").status = Some(status);
+        if !aggregate {
+            self.counts.add(status);
+        }
+        if status == JobStatus::Failed || status == JobStatus::Cancelled {
+            self.failed.push(name.to_string());
+            if !self.opts.keep_going && !self.stopping {
+                self.stopping = true;
+                self.stop_on_failure = true;
+            }
+        }
+        self.bus.emit(Event::JobFinished {
+            name: name.to_string(),
+            status,
+            at_ms: now_ms(),
+            duration_ms: duration,
+            exit_code: code,
+            reason,
+        });
+        self.release(name, status);
+    }
+
+    fn release(&mut self, name: &str, status: JobStatus) {
+        let dependents = std::mem::take(&mut self.nodes.get_mut(name).expect("node").dependents);
+        let t = self.target(name).clone();
+        let ran = self.nodes[name].ran;
+        for d in dependents {
+            let parent_of_me = t.parent.as_deref() == Some(d.as_str());
+            let dt = self.target(&d).clone();
+            let dn = self.nodes.get_mut(&d).expect("dependent");
+            if dn.status.is_some_and(JobStatus::is_done) {
+                continue;
+            }
+            if status.is_success() {
+                if t.outputs.is_empty() && ran && !t.run.is_empty() && !parent_of_me {
+                    dn.forced
+                        .get_or_insert_with(|| format!("dependency {name} ran"));
+                }
+            } else if parent_of_me || dn.own_done {
+                dn.child_failed
+                    .get_or_insert_with(|| format!("child {name} {}", status.as_str()));
+            } else if dt.kind != Kind::Managed {
+                dn.remaining = dn.remaining.saturating_sub(1);
+                let reason = format!("dependency {name} {}", status.as_str());
+                self.skip(&d, reason);
+                continue;
+            } else {
+                dn.handler = true;
+            }
+            dn.remaining = dn.remaining.saturating_sub(1);
+            if dn.remaining == 0 {
+                self.push_ready(&d);
+            }
+        }
+    }
+
+    fn skip(&mut self, name: &str, reason: String) {
+        if self.nodes[name].status.is_some_and(JobStatus::is_done) {
+            return;
+        }
+        self.nodes.get_mut(name).expect("node").status = Some(JobStatus::Skipped);
+        if !self.target(name).run.is_empty() {
+            self.counts.add(JobStatus::Skipped);
+        }
+        self.record_job(
+            name,
+            JobStatus::Skipped,
+            0,
+            None,
+            Some(reason.clone()),
+            None,
+        );
+        self.bus.emit(Event::JobFinished {
+            name: name.to_string(),
+            status: JobStatus::Skipped,
+            at_ms: now_ms(),
+            duration_ms: 0,
+            exit_code: None,
+            reason: Some(reason),
+        });
+        self.release(name, JobStatus::Skipped);
+    }
+
+    fn message(&self, level: &str, text: &str) {
+        self.bus.emit(Event::Message {
+            level: level.into(),
+            text: text.into(),
+        });
+    }
+
+    fn finish(mut self, targets: &[String]) -> anyhow::Result<Outcome> {
+        // 停止などで着手しなかったもの。
+        let pending: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| !n.status.is_some_and(JobStatus::is_done))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut pending = pending;
+        pending.sort_by_key(|n| self.target(n).order);
+        for n in pending {
+            self.skip(&n, "not started".into());
+        }
+        let ok = self.failed.is_empty();
+        let finished_ms = now_ms();
+        self.bus.emit(Event::RunFinished {
+            ok,
+            at_ms: finished_ms,
+            counts: self.counts,
+        });
+        self.run.finish(&Summary {
+            id: self.run.id.clone(),
+            targets: targets.to_vec(),
+            started_ms: self.started_ms,
+            finished_ms,
+            ok,
+            counts: self.counts,
+        })?;
+        Ok(Outcome {
+            run_id: self.run.id.clone(),
+            ok,
+            counts: self.counts,
+            failed: self.failed,
+            log_dir: self.run.path.join("logs"),
+        })
+    }
+}
+
+/// 中間表現を読み、なければコンパイルする。(グラフ, 新たにコンパイルしたか)
+pub fn load_or_compile(ws: &Workspace) -> Result<(Graph, bool), Vec<fm_lang::Diag>> {
+    match crate::workspace::load_graph(ws) {
+        Ok(Some(g)) => Ok((g, false)),
+        Ok(None) => crate::workspace::compile(ws).map(|c| (c.graph, true)),
+        Err(e) => Err(vec![fm_lang::Diag::error(None, format!("{e:#}"))]),
+    }
+}

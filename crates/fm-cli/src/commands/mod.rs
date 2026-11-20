@@ -1,12 +1,18 @@
 //! サブコマンドの実装。
 
 mod build;
+mod log;
+mod run;
+mod stats;
+mod status;
+pub mod ui;
+mod util;
 
 use std::process::ExitCode;
 
 use fm_engine::Workspace;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, RunArgs};
 use crate::error;
 
 /// コマンドが共通で使う情報。
@@ -22,12 +28,28 @@ impl Ctx<'_> {
         };
         Workspace::find(&start, None)
     }
+
+    pub fn run_options(&self, args: &RunArgs) -> anyhow::Result<fm_engine::RunOptions> {
+        let mut opts = fm_engine::RunOptions {
+            keep_going: args.keep_going,
+            always: args.always,
+            ..fm_engine::RunOptions::default()
+        };
+        if let Some(j) = args.jobs {
+            opts.jobs = j.max(1);
+        }
+        Ok(opts)
+    }
 }
 
 pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
     let ctx = Ctx { cli };
     match &cli.command {
         Command::Build => build::run(&ctx),
+        Command::Run(args) => run::run(&ctx, args),
+        Command::Status { targets } => status::run(&ctx, targets),
+        Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
+        Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         other => {
             let name = format!("{other:?}").to_lowercase();
             let name = name
