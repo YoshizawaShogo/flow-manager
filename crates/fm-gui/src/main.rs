@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut dir = std::env::current_dir().unwrap_or_default();
+    let mut variant = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -22,8 +23,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            "--variant" => variant = args.next(),
             "-h" | "--help" => {
-                println!("usage: fm-gui [-C DIR]");
+                println!("usage: fm-gui [-C DIR] [--variant NAME]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -32,14 +34,17 @@ fn main() -> ExitCode {
             }
         }
     }
-    let ws = match fm_engine::Workspace::find(&dir, None) {
+    let ws = match fm_engine::Workspace::find(&dir, variant) {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("fm-gui: {e:#}");
             return ExitCode::FAILURE;
         }
     };
-    let title = format!("fm — {}", ws.root.display());
+    let title = match &ws.variant {
+        Some(v) => format!("fm — {} (variant {v})", ws.root.display()),
+        None => format!("fm — {}", ws.root.display()),
+    };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])

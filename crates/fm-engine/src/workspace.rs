@@ -85,6 +85,52 @@ impl Workspace {
         self.state_dir().join("suggestions.jsonl")
     }
 
+    /// 条件(バリアント)の overlayfs の上位層と作業用ディレクトリ。
+    ///
+    /// overlayfs は層が重なることを許さないので、ワークディレクトリの外
+    /// (`$XDG_DATA_HOME/fm/variants/<ワークディレクトリごとの ID>/<条件>/`)に置く。
+    pub fn variant_dirs(&self) -> Option<(PathBuf, PathBuf)> {
+        let v = self.variant.as_ref()?;
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(|| self.fm_dir().join("data"));
+        let id = fm_lang::hash_hex(self.root.as_os_str().as_encoded_bytes());
+        let dir = base.join("fm").join("variants").join(&id[..16]).join(v);
+        Some((dir.join("upper"), dir.join("work")))
+    }
+
+    /// ジョブから見えるパス。条件の実行では、上位層にあればそちらを指す
+    /// (削除の印が付いていれば、存在しないパスを返す)。
+    pub fn view(&self, rel: &str) -> PathBuf {
+        let base = self.abs(rel);
+        if let Some((upper, _)) = self.variant_dirs()
+            && let Ok(r) = base.strip_prefix(&self.root)
+        {
+            let u = upper.join(r);
+            if let Ok(m) = std::fs::symlink_metadata(&u) {
+                use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+                if m.file_type().is_char_device() && m.rdev() == 0 {
+                    return PathBuf::from("/nonexistent/fm-whiteout");
+                }
+                return u;
+            }
+        }
+        base
+    }
+
+    /// ジョブが書き込む先として用意するパス(条件の実行では上位層)。
+    pub fn write_target(&self, rel: &str) -> PathBuf {
+        let base = self.abs(rel);
+        if let Some((upper, _)) = self.variant_dirs()
+            && let Ok(r) = base.strip_prefix(&self.root)
+        {
+            return upper.join(r);
+        }
+        base
+    }
+
     /// ワークディレクトリからの相対パスを絶対パスにする。
     pub fn abs(&self, rel: &str) -> PathBuf {
         if rel.starts_with('/') {
@@ -104,7 +150,7 @@ pub struct Compiled {
 
 /// Flowfile を評価して中間表現を書き出す。
 pub fn compile(ws: &Workspace) -> Result<Compiled, Vec<fm_lang::Diag>> {
-    let out = fm_lang::build(&ws.root)?;
+    let out = fm_lang::build(&ws.root, ws.variant.as_deref())?;
     let mut graph = out.graph;
     if let Some(v) = &ws.variant {
         graph.variant = Some(v.clone());

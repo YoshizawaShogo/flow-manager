@@ -23,6 +23,10 @@ pub struct GlobalArgs {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub directory: Option<std::path::PathBuf>,
 
+    /// Use the variant NAME (its own graph, state, history and file view)
+    #[arg(long, global = true, value_name = "NAME")]
+    pub variant: Option<String>,
+
     /// Show only errors and warnings
     #[arg(short, long, global = true)]
     pub quiet: bool,
@@ -87,6 +91,8 @@ pub enum Command {
     },
     /// Open the GUI
     Gui,
+    /// List the variants and their last runs
+    Variants,
 }
 
 #[derive(Debug, Args)]

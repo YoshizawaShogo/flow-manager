@@ -50,7 +50,7 @@ pub fn print_def(def: &Def, indent: usize, out: &mut Vec<String>) {
                 line.push_str(&format!(" As {}", e.name));
                 out.push(line);
             }
-            Stmt::Namespace { .. } | Stmt::Pool { .. } => {}
+            Stmt::Namespace { .. } | Stmt::Pool { .. } | Stmt::Variant { .. } => {}
         }
     }
     if def.block_loc(BlockKind::Run).is_some() {

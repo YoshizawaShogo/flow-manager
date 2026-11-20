@@ -67,6 +67,9 @@ impl GuiApp {
 
     fn start_run(&mut self, targets: &[String]) {
         let mut c = self.fm_command();
+        if let Some(v) = &self.model.ws.variant {
+            c.args(["--variant", v]);
+        }
         c.args(["run", "-y", "--plain"]).args(targets);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())

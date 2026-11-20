@@ -9,7 +9,7 @@ use crate::{error, info};
 /// Flowfile を評価して、エラー・警告・書き方の指摘を表示する(中間表現は書かない)。
 pub fn lint(ctx: &Ctx<'_>, strict: bool) -> anyhow::Result<ExitCode> {
     let ws = ctx.workspace()?;
-    match fm_lang::build(&ws.root) {
+    match fm_lang::build(&ws.root, ws.variant.as_deref()) {
         Ok(out) => {
             let mut all = out.warnings;
             all.extend(out.lints);

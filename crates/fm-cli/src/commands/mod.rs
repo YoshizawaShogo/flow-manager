@@ -10,6 +10,7 @@ mod stats;
 mod status;
 pub mod ui;
 pub mod util;
+mod variants;
 
 use std::process::ExitCode;
 
@@ -28,7 +29,7 @@ impl Ctx<'_> {
             Some(d) => d.clone(),
             None => std::env::current_dir()?,
         };
-        Workspace::find(&start, None)
+        Workspace::find(&start, self.cli.global.variant.clone())
     }
 
     pub fn run_options(&self, args: &RunArgs) -> anyhow::Result<fm_engine::RunOptions> {
@@ -40,15 +41,23 @@ impl Ctx<'_> {
         if let Some(j) = args.jobs {
             opts.jobs = j.max(1);
         }
+        let ws = self.workspace()?;
+        if ws.variant.is_some() && args.no_sandbox {
+            anyhow::bail!(
+                "variants need the sandbox (they run on an overlay of the work directory)"
+            );
+        }
         if !args.no_sandbox {
-            let ws = self.workspace()?;
             match fm_engine::sandbox::probe(&ws) {
                 Ok(()) => {
                     let settings = fm_engine::sandbox::Settings {
                         trace: !args.no_trace,
-                        overlay: None,
+                        overlay: ws.variant_dirs(),
                     };
                     fm_engine::sandbox::configure(&ws, &mut opts, &settings)?;
+                }
+                Err(e) if ws.variant.is_some() => {
+                    anyhow::bail!("variants need the sandbox, which is unavailable here: {e}")
                 }
                 Err(e) => crate::warning!(
                     "sandbox is unavailable ({e}); running jobs without isolation or tracing"
@@ -69,6 +78,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
         Command::Gui => gui::run(&ctx),
+        Command::Variants => variants::run(&ctx),
         Command::Lint { strict } => lint::lint(&ctx, *strict),
         Command::Fmt { check } => lint::fmt(&ctx, *check),
     }

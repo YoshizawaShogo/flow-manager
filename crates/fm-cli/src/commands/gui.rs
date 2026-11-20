@@ -22,9 +22,12 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     std::fs::create_dir_all(ws.fm_dir())?;
     let log_path = ws.fm_dir().join("gui.log");
     let log = std::fs::File::create(&log_path)?;
-    let mut child = Command::new(&gui)
-        .arg("-C")
-        .arg(&ws.root)
+    let mut cmd = Command::new(&gui);
+    cmd.arg("-C").arg(&ws.root);
+    if let Some(v) = &ws.variant {
+        cmd.arg("--variant").arg(v);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)

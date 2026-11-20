@@ -12,6 +12,7 @@ use fm_graph::Target;
 use serde::{Deserialize, Serialize};
 
 use crate::hash::{FileSig, HashCache};
+use crate::workspace::Workspace;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -183,7 +184,7 @@ pub enum Decision {
 }
 
 /// 前回の記録と比べて、実行が必要かを判定する。
-pub fn decide(root: &Path, t: &Target, rec: Option<&Record>, cache: &HashCache) -> Decision {
+pub fn decide(ws: &Workspace, t: &Target, rec: Option<&Record>, cache: &HashCache) -> Decision {
     let Some(rec) = rec else {
         return Decision::Run("never run successfully".into());
     };
@@ -191,7 +192,7 @@ pub fn decide(root: &Path, t: &Target, rec: Option<&Record>, cache: &HashCache) 
         return Decision::Run("command or declarations changed".into());
     }
     for (_, o) in &t.outputs {
-        match cache.sig(&abs(root, o)) {
+        match cache.sig(&ws.view(o)) {
             Ok(Some(sig)) => match rec.outputs.iter().find(|(p, _)| p == o) {
                 Some((_, prev)) if prev.hash == sig.hash => {}
                 Some(_) => return Decision::Run(format!("output {o} was modified outside of fm")),
@@ -207,7 +208,7 @@ pub fn decide(root: &Path, t: &Target, rec: Option<&Record>, cache: &HashCache) 
         }
     }
     for (p, prev) in &rec.inputs {
-        match cache.sig(&abs(root, p)) {
+        match cache.sig(&ws.view(p)) {
             Ok(Some(sig)) if sig.hash == prev.hash => {}
             Ok(Some(_)) => return Decision::Run(format!("input {p} changed")),
             Ok(None) => return Decision::Run(format!("input {p} does not exist")),
@@ -219,7 +220,7 @@ pub fn decide(root: &Path, t: &Target, rec: Option<&Record>, cache: &HashCache) 
 
 /// 成功したジョブの記録を作る。`discovered` は実行時の監視で見つけた入力。
 pub fn make_record(
-    root: &Path,
+    ws: &Workspace,
     t: &Target,
     cache: &HashCache,
     discovered: &[String],
@@ -228,7 +229,7 @@ pub fn make_record(
     let mut inputs = Vec::new();
     let mut found = Vec::new();
     for (_, p) in &t.inputs {
-        if let Ok(Some(sig)) = cache.sig(&abs(root, p)) {
+        if let Ok(Some(sig)) = cache.sig(&ws.view(p)) {
             inputs.push((p.clone(), sig));
         }
     }
@@ -236,14 +237,14 @@ pub fn make_record(
         if inputs.iter().any(|(q, _)| q == p) {
             continue;
         }
-        if let Ok(Some(sig)) = cache.sig(&abs(root, p)) {
+        if let Ok(Some(sig)) = cache.sig(&ws.view(p)) {
             inputs.push((p.clone(), sig));
             found.push(p.clone());
         }
     }
     let mut outputs = Vec::new();
     for (_, o) in &t.outputs {
-        if let Ok(Some(sig)) = cache.sig(&abs(root, o)) {
+        if let Ok(Some(sig)) = cache.sig(&ws.view(o)) {
             outputs.push((o.clone(), sig));
         }
     }
@@ -273,29 +274,33 @@ mod tests {
     fn decision_follows_content() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let ws = Workspace {
+            root: root.to_path_buf(),
+            variant: None,
+        };
         let t = target();
         let cache = HashCache::default();
-        assert!(matches!(decide(root, &t, None, &cache), Decision::Run(_)));
+        assert!(matches!(decide(&ws, &t, None, &cache), Decision::Run(_)));
 
         fs::write(root.join("in.txt"), "a").unwrap();
         fs::write(root.join("out.txt"), "a").unwrap();
-        let rec = make_record(root, &t, &cache, &[], 5);
-        assert_eq!(decide(root, &t, Some(&rec), &cache), Decision::UpToDate);
+        let rec = make_record(&ws, &t, &cache, &[], 5);
+        assert_eq!(decide(&ws, &t, Some(&rec), &cache), Decision::UpToDate);
 
         // 同じ内容で書き直しても(mtime が変わっても)最新のまま。
         fs::write(root.join("in.txt"), "a").unwrap();
-        assert_eq!(decide(root, &t, Some(&rec), &cache), Decision::UpToDate);
+        assert_eq!(decide(&ws, &t, Some(&rec), &cache), Decision::UpToDate);
 
         fs::write(root.join("in.txt"), "b").unwrap();
         assert_eq!(
-            decide(root, &t, Some(&rec), &cache),
+            decide(&ws, &t, Some(&rec), &cache),
             Decision::Run("input in.txt changed".into())
         );
 
         let mut t2 = target();
         t2.run[0].push_str(" -v");
         assert!(matches!(
-            decide(root, &t2, Some(&rec), &cache),
+            decide(&ws, &t2, Some(&rec), &cache),
             Decision::Run(_)
         ));
     }

@@ -174,6 +174,12 @@ pub enum Stmt {
         size: usize,
         loc: Loc,
     },
+    /// 条件(バリアント): 既存の変数の値を完全修飾名で差し替える。
+    Variant {
+        name: String,
+        loc: Loc,
+        overrides: Vec<(Vec<String>, Value)>,
+    },
 }
 
 /// 文を書ける場所。
@@ -312,6 +318,33 @@ impl<'a> Parser<'a> {
                 };
                 let path = normalize_path(&base);
                 stmts.extend(self.parse_file(&path, Some(&loc), ctx)?);
+            } else if first == "Variant" {
+                if ctx != Ctx::Root {
+                    return Err(Diag::error(
+                        Some(&loc),
+                        "Variant can only be written at the top level",
+                    ));
+                }
+                let name = match (words.next(), words.next()) {
+                    (Some(n), None) => n,
+                    _ => return Err(Diag::error(Some(&loc), "expected 'Variant <name>'")),
+                };
+                check_ident(name, &loc)?;
+                let mut overrides = Vec::new();
+                for (l, lhs, rhs) in cur.simple_block(indent)? {
+                    let (Some(path), Some(raw)) = (parse_path(&lhs), rhs) else {
+                        return Err(Diag::error(
+                            Some(&l),
+                            "expected '<variable path> = <value>'",
+                        ));
+                    };
+                    overrides.push((path, Value { raw, loc: l }));
+                }
+                stmts.push(Stmt::Variant {
+                    name: name.to_string(),
+                    loc,
+                    overrides,
+                });
             } else if first == "Pool" {
                 if ctx == Ctx::Candidates {
                     return Err(Diag::error(

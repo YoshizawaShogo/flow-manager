@@ -286,6 +286,7 @@ impl<'r> Ev<'r> {
                     self.queue.push_back((scope, e.clone(), pos));
                     Ok(())
                 }
+                Stmt::Variant { .. } => Ok(()),
                 Stmt::Pool { name, size: _, loc } => {
                     if let Some(prev) = self.pools.get(name) {
                         let mut d =
@@ -947,15 +948,27 @@ pub struct BuildOutput {
 }
 
 /// `root_dir` の `Flowfile` を評価する。
-pub fn build(root_dir: &Path) -> Result<BuildOutput, Vec<Diag>> {
+pub fn build(root_dir: &Path, variant: Option<&str>) -> Result<BuildOutput, Vec<Diag>> {
     let loader = |p: &str| std::fs::read_to_string(root_dir.join(p)).ok();
-    build_from("Flowfile", &loader, root_dir)
+    build_from("Flowfile", &loader, root_dir, variant)
+}
+
+/// Flowfile に書かれた条件(バリアント)の名前。
+pub fn variants(stmts: &[Stmt]) -> Vec<String> {
+    stmts
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Variant { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn build_from(
     entry: &str,
     loader: Loader<'_>,
     root_dir: &Path,
+    variant: Option<&str>,
 ) -> Result<BuildOutput, Vec<Diag>> {
     let mut parser = Parser::new(loader);
     let stmts = parser.parse_root(entry).map_err(|d| vec![d])?;
@@ -965,6 +978,10 @@ pub fn build_from(
     let errors = ev.errors.take();
     if !errors.is_empty() {
         return Err(errors);
+    }
+    check_variants(&stmts).map_err(|d| vec![d])?;
+    if let Some(v) = variant {
+        ev.apply_variant(&stmts, v).map_err(|d| vec![d])?;
     }
 
     let mut ids = Vec::new();
@@ -1248,7 +1265,70 @@ pub fn instantiate(
     Ok(Instantiated { targets, symbols })
 }
 
+/// 条件の名前の重複を調べる。
+fn check_variants(stmts: &[Stmt]) -> Result<(), Diag> {
+    let mut seen: HashMap<&str, &Loc> = HashMap::new();
+    for s in stmts {
+        if let Stmt::Variant { name, loc, .. } = s
+            && let Some(prev) = seen.insert(name, loc)
+        {
+            return Err(
+                Diag::error(Some(loc), format!("variant '{name}' is already defined"))
+                    .with_hint(format!("previous definition at {prev}")),
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Ev<'_> {
+    /// 条件 `name` の差し替えを適用する。差し替えられるのは既存の変数だけ。
+    fn apply_variant(&mut self, stmts: &[Stmt], name: &str) -> Result<(), Diag> {
+        let Some(Stmt::Variant { overrides, .. }) = stmts
+            .iter()
+            .find(|s| matches!(s, Stmt::Variant { name: n, .. } if n == name))
+        else {
+            let known = variants(stmts);
+            return Err(
+                Diag::error(None, format!("variant '{name}' is not defined")).with_hint(
+                    if known.is_empty() {
+                        "define it with 'Variant <name>' in the Flowfile".to_string()
+                    } else {
+                        format!("defined variants: {}", known.join(", "))
+                    },
+                ),
+            );
+        };
+        for (path, value) in overrides {
+            let mut cur = ROOT;
+            for seg in path {
+                cur = *self.ents[cur].by_name.get(seg).ok_or_else(|| {
+                    Diag::error(
+                        Some(&value.loc),
+                        format!("'{}' is not defined", path.join(".")),
+                    )
+                    .with_hint("variants override existing variables by their full name")
+                })?;
+            }
+            match &mut self.ents[cur].kind {
+                EKind::Var(v) => {
+                    *v = value.clone();
+                    self.ents[cur].used.set(true);
+                }
+                _ => {
+                    return Err(Diag::error(
+                        Some(&value.loc),
+                        format!(
+                            "'{}' is not a variable; only variables can be overridden",
+                            path.join(".")
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 完全修飾名に対応する実体を、途中の階層も含めて(なければ作って)返す。
     fn ensure_frozen(&mut self, name: &str) -> Id {
         let mut cur = ROOT;

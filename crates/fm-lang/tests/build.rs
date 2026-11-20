@@ -10,7 +10,7 @@ fn build_files(files: &[(&str, &str)]) -> Result<BuildOutput, Vec<Diag>> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     let loader = move |p: &str| map.get(p).cloned();
-    build_from("Flowfile", &loader, Path::new("/nonexistent"))
+    build_from("Flowfile", &loader, Path::new("/nonexistent"), None)
 }
 
 fn build(src: &str) -> Graph {
@@ -363,4 +363,43 @@ Target t
 
     let e = build_err("Target t\n    Run\n        echo $Env{FM_SURELY_UNSET_VARIABLE_42}\n");
     assert!(e.contains("is not set"), "{e}");
+}
+
+#[test]
+fn variants_override_variables() {
+    let src = "\
+Namespace chip:
+    freq = 500
+    Target synth
+        Run
+            synth --freq ${freq}
+Variant slow
+    chip.freq = 300
+Variant bad
+    chip.synth = 1
+";
+    let map: HashMap<String, String> = [("Flowfile".to_string(), src.to_string())].into();
+    let loader = move |p: &str| map.get(p).cloned();
+    let base = build_from("Flowfile", &loader, Path::new("/x"), None)
+        .unwrap()
+        .graph;
+    assert_eq!(
+        base.target("chip.synth").unwrap().run,
+        vec!["synth --freq 500"]
+    );
+    let slow = build_from("Flowfile", &loader, Path::new("/x"), Some("slow"))
+        .unwrap()
+        .graph;
+    assert_eq!(
+        slow.target("chip.synth").unwrap().run,
+        vec!["synth --freq 300"]
+    );
+    let e = build_from("Flowfile", &loader, Path::new("/x"), Some("bad")).unwrap_err();
+    assert!(e[0].message.contains("not a variable"), "{:?}", e);
+    let e = build_from("Flowfile", &loader, Path::new("/x"), Some("nope")).unwrap_err();
+    assert!(
+        e[0].hint.as_deref().unwrap_or("").contains("slow, bad"),
+        "{:?}",
+        e
+    );
 }

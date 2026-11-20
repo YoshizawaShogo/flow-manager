@@ -84,7 +84,7 @@ pub fn run(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
             };
             (paint(Style::Blue, "◆"), paint(Style::Dim, &d))
         } else {
-            match decide(&ws.root, t, state.get(&node.path), &cache) {
+            match decide(&ws, t, state.get(&node.path), &cache) {
                 Decision::UpToDate => {
                     let d = match state.get(&node.path) {
                         Some(r) => format!(

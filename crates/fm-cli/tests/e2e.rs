@@ -187,3 +187,57 @@ Target outside
         .unwrap();
     assert!(!o.status.success());
 }
+
+#[test]
+fn variants_see_their_own_files_at_the_same_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    if !sandbox_available(d) {
+        eprintln!("skipping: unprivileged user namespaces are not available here");
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.join("Flowfile"),
+        "\
+freq = 500
+Target synth
+    Output
+        rpt = out/rpt.txt
+    Run
+        echo ${freq} > ${rpt}
+Variant slow
+    freq = 300
+",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fm"))
+            .args(args)
+            .current_dir(d)
+            .env("NO_COLOR", "1")
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .unwrap()
+    };
+    let o = run(&["run", "-y", "--plain"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = run(&["--variant", "slow", "run", "-y", "--plain"]);
+    assert!(o.status.success(), "{}", text(&o));
+    // 既定の実行の結果は変わらず、条件の結果は別の層にある。
+    assert_eq!(
+        std::fs::read_to_string(d.join("out/rpt.txt")).unwrap(),
+        "500\n"
+    );
+    let o = run(&["--variant", "slow", "run", "-y", "--plain"]);
+    assert!(
+        text(&o).contains("everything is up to date"),
+        "{}",
+        text(&o)
+    );
+    let o = run(&["variants"]);
+    assert!(text(&o).contains("slow"), "{}", text(&o));
+    let o = run(&["--variant", "nope", "build"]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("defined variants: slow"), "{}", text(&o));
+}

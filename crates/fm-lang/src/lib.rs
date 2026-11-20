@@ -13,7 +13,9 @@ pub mod print;
 pub mod value;
 
 pub use diag::{Diag, Loc, Severity};
-pub use eval::{BuildOutput, EnableRequest, Instantiated, build, build_from, instantiate};
+pub use eval::{
+    BuildOutput, EnableRequest, Instantiated, build, build_from, instantiate, variants,
+};
 
 /// 内容のハッシュ(BLAKE3、16 進)。中間表現の `source` 行などに使う。
 pub fn hash_hex(bytes: &[u8]) -> String {

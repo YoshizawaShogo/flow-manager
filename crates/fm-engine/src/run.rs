@@ -111,7 +111,7 @@ pub fn plan(
     for name in &order {
         let t = graph.target(name).expect("target in graph");
         for (_, path) in &t.inputs {
-            if !producers.contains_key(path.as_str()) && !ws.abs(path).exists() {
+            if !producers.contains_key(path.as_str()) && !ws.view(path).exists() {
                 p.missing.push((name.clone(), path.clone()));
             }
         }
@@ -133,7 +133,7 @@ pub fn plan(
         } else if let Some(d) = upstream {
             Some(format!("dependency {d} will run"))
         } else {
-            match decide(&ws.root, t, state.get(name), &cache) {
+            match decide(ws, t, state.get(name), &cache) {
                 Decision::UpToDate => None,
                 Decision::Run(r) => Some(r),
             }
@@ -486,7 +486,7 @@ impl Runner<'_> {
         } else if t.kind == Kind::Managed {
             Some("managed target".into())
         } else {
-            match decide(&self.ws.root, &t, self.state.get(name), &self.cache) {
+            match decide(self.ws, &t, self.state.get(name), &self.cache) {
                 Decision::UpToDate => None,
                 Decision::Run(r) => Some(r),
             }
@@ -519,7 +519,7 @@ impl Runner<'_> {
         }
         // 宣言された出力のディレクトリは fm が用意する。
         for (_, o) in &t.outputs {
-            if let Some(dir) = self.ws.abs(o).parent()
+            if let Some(dir) = self.ws.write_target(o).parent()
                 && let Err(e) = std::fs::create_dir_all(dir)
             {
                 let msg = format!("cannot create directory for output {o}: {e}");
@@ -747,7 +747,7 @@ impl Runner<'_> {
             return;
         }
         for (_, o) in &t.outputs {
-            if !self.ws.abs(o).exists() {
+            if !self.ws.view(o).exists() {
                 self.message(
                     "warning",
                     &format!("{name} succeeded but did not produce its output {o}"),
@@ -755,7 +755,7 @@ impl Runner<'_> {
             }
         }
         if t.kind != Kind::Managed {
-            let rec = make_record(&self.ws.root, &t, &self.cache, &discovered, duration);
+            let rec = make_record(self.ws, &t, &self.cache, &discovered, duration);
             if let Err(e) = self.state.put(name, rec) {
                 self.message("error", &format!("cannot write state: {e:#}"));
             }

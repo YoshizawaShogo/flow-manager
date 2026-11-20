@@ -77,6 +77,7 @@ pub fn configure(ws: &Workspace, opts: &mut RunOptions, settings: &Settings) -> 
                 .collect(),
         })
     }));
+    let view_ws = ws.clone();
     let root = ws.root.clone();
     let suggestions = ws.suggestions_path();
     opts.after_job = Some(Arc::new(move |t: &Target, run: &RunDir| {
@@ -87,7 +88,8 @@ pub fn configure(ws: &Workspace, opts: &mut RunOptions, settings: &Settings) -> 
         let Ok(result) = serde_json::from_str::<fm_sandbox::TraceResult>(&text) else {
             return Vec::new();
         };
-        let (reads, writes) = undeclared(&root, t, &result);
+        let is_file = |rel: &str| view_ws.view(rel).is_file();
+        let (reads, writes) = undeclared(&root, t, &result, &is_file);
         if !reads.is_empty() || !writes.is_empty() {
             let s = Suggestion {
                 target: t.name.clone(),
@@ -116,6 +118,7 @@ pub fn undeclared(
     root: &Path,
     t: &Target,
     r: &fm_sandbox::TraceResult,
+    is_file: &dyn Fn(&str) -> bool,
 ) -> (Vec<String>, Vec<String>) {
     let declared: BTreeSet<&str> = t.input_paths().chain(t.output_paths()).collect();
     let rel = |p: &str| -> Option<String> {
@@ -131,13 +134,11 @@ pub fn undeclared(
         .reads
         .iter()
         .filter_map(|p| rel(p))
-        .filter(|p| {
-            !declared.contains(p.as_str()) && !written.contains(p) && root.join(p).is_file()
-        })
+        .filter(|p| !declared.contains(p.as_str()) && !written.contains(p) && is_file(p))
         .collect();
     let writes = written
         .iter()
-        .filter(|p| !declared.contains(p.as_str()) && root.join(p).is_file())
+        .filter(|p| !declared.contains(p.as_str()) && is_file(p))
         .cloned()
         .collect();
     (reads, writes)
@@ -197,7 +198,8 @@ mod tests {
             writes: [abs("out.v"), abs("extra.log"), abs("gone.tmp")].into(),
             ..Default::default()
         };
-        let (reads, writes) = undeclared(root, &t, &r);
+        let is_file = |p: &str| root.join(p).is_file();
+        let (reads, writes) = undeclared(root, &t, &r, &is_file);
         assert_eq!(reads, vec!["inc.vh"]);
         assert_eq!(writes, vec!["extra.log"]);
     }
