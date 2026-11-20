@@ -6,7 +6,7 @@ mod run;
 mod stats;
 mod status;
 pub mod ui;
-mod util;
+pub mod util;
 
 use std::process::ExitCode;
 

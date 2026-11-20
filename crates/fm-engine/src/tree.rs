@@ -105,6 +105,27 @@ pub fn flatten<'a>(
     out
 }
 
+/// 実行時の情報から、表示順(トポロジカル順、同順位は記述順)を求める。
+pub fn display_order(infos: &[crate::events::TargetInfo]) -> Vec<(String, usize)> {
+    let graph = fm_graph::Graph {
+        targets: infos
+            .iter()
+            .map(|i| {
+                let mut t = fm_graph::Target::new(i.name.clone());
+                t.deps.clone_from(&i.deps);
+                t.parent.clone_from(&i.parent);
+                t.order = i.order;
+                t
+            })
+            .collect(),
+        ..fm_graph::Graph::default()
+    };
+    let order = graph
+        .topo_order()
+        .unwrap_or_else(|_| infos.iter().map(|i| i.name.clone()).collect());
+    order.into_iter().enumerate().map(|(k, n)| (n, k)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -55,6 +55,8 @@ allow = [
     "Apache-2.0",
     # unicode-ident(clap の derive マクロ経由)が使う。Unicode のデータ表のための寛容なライセンス。
     "Unicode-3.0",
+    # foldhash(rust-lang の hashbrown 経由、ratatui が使う)。zlib 由来の寛容なライセンス。
+    "Zlib",
 ]
 exceptions = []
 
