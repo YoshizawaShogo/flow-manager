@@ -18,6 +18,8 @@ mod view;
 
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
-use self::app::{App, Confirm, Effect, Level};
+use self::app::{App, Confirm, Effect, Level, Open};
 use crate::commands::{Ctx, report_diags};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -77,7 +79,9 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     }
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
-    spawn_input(tx.clone());
+    // 外のプログラム(エディタ・ページャ)に端末を渡している間は、キー入力を読まない。
+    let paused = Arc::new(AtomicBool::new(false));
+    spawn_input(tx.clone(), Arc::clone(&paused));
     spawn_subscriber(&ws, tx.clone());
     {
         let tx = tx.clone();
@@ -92,7 +96,7 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let size = terminal.size()?;
     app.size = (size.width, size.height);
-    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws);
+    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws, &paused);
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
@@ -113,6 +117,7 @@ fn event_loop(
     rx: &Receiver<AppEvent>,
     tx: &Sender<AppEvent>,
     ws: &Workspace,
+    paused: &AtomicBool,
 ) -> anyhow::Result<()> {
     // 動作確認用: FM_TUI_DUMP=path なら、終了時に最後の画面を文字で書き出す。
     let dump = std::env::var_os("FM_TUI_DUMP");
@@ -150,6 +155,10 @@ fn event_loop(
         }
         let mut done = app.quit;
         for e in effects {
+            if let Effect::Open(o) = e {
+                open_external(terminal, paused, app, ws, &o);
+                continue;
+            }
             if execute_effect(e, app, tx, ws, &mut link) {
                 done = true;
             }
@@ -174,6 +183,8 @@ fn execute_effect(
 ) -> bool {
     match e {
         Effect::Quit => return true,
+        // 端末を渡す必要があるので、event_loop で扱う。
+        Effect::Open(_) => {}
         Effect::Plan(req) => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
@@ -243,24 +254,8 @@ fn execute_effect(
                 return false;
             }
             // 値を変えたら、そのまま中間表現も作り直す(利用者が明示的に変えたので)。
-            match fm_engine::compile(ws) {
-                Ok(c) => {
-                    apply_graph(app, &c.graph);
-                    app.message = Some(format!("{} = {value}; rebuilt", param.label));
-                }
-                Err(diags) => {
-                    let text = diags
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    app.notify(
-                        Level::Error,
-                        None,
-                        format!("fm build failed after setting {}: {text}", param.label),
-                    );
-                    app.message = Some("the Flowfile has errors; see notices".into());
-                }
+            if rebuild(app, ws, &format!("setting {}", param.label)) {
+                app.message = Some(format!("{} = {value}; rebuilt", param.label));
             }
             if let Ok(ps) = fm_lang::params::collect(&ws.root) {
                 app.params = ps;
@@ -397,14 +392,116 @@ fn load_history(ws: &Workspace, app: &mut App) {
     }
 }
 
-fn spawn_input(tx: Sender<AppEvent>) {
+fn spawn_input(tx: Sender<AppEvent>, paused: Arc<AtomicBool>) {
     std::thread::spawn(move || {
-        while let Ok(e) = event::read() {
+        loop {
+            if paused.load(Ordering::SeqCst) {
+                std::thread::sleep(INPUT_POLL);
+                continue;
+            }
+            match event::poll(INPUT_POLL) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return,
+            }
+            let Ok(e) = event::read() else { return };
             if tx.send(AppEvent::Term(e)).is_err() {
                 return;
             }
         }
     });
+}
+
+/// 入力を待つ間隔。外のプログラムに端末を渡すとき、この間に読み取りが止まる。
+const INPUT_POLL: Duration = Duration::from_millis(50);
+
+/// 端末をいったん外のプログラムに渡してファイルを開き、戻ったら画面を描き直す。
+///
+/// 編集は `$VISUAL`、`$EDITOR`、`vi` の順、読むのは `$PAGER`、`less` の順に使う。
+/// 定義を編集したら、`fm build` をやり直す。
+fn open_external(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    app: &mut App,
+    ws: &Workspace,
+    open: &Open,
+) {
+    let env = |names: &[&str], fallback: &str| {
+        names
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|v| v.to_string_lossy().into_owned())
+            .find(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let (program, file, line) = match open {
+        Open::Edit { file, line } => (env(&["VISUAL", "EDITOR"], "vi"), file, *line),
+        Open::View { file } => (env(&["PAGER"], "less"), file, None),
+    };
+    if matches!(open, Open::View { .. }) && !ws.root.join(file).exists() {
+        app.message = Some(format!("{file} has not been made yet"));
+        return;
+    }
+    paused.store(true, Ordering::SeqCst);
+    std::thread::sleep(INPUT_POLL * 2);
+    let mut out = std::io::stdout();
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    // 変数には引数を含めてよい(`code -w` など)ので、シェルに分けてもらう。
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("{program} \"$@\""))
+        .arg("fm")
+        .current_dir(&ws.root);
+    if let Some(n) = line {
+        cmd.arg(format!("+{n}"));
+    }
+    cmd.arg(file);
+    let status = cmd.status();
+    let _ = ratatui::crossterm::terminal::enable_raw_mode();
+    let _ = execute!(
+        out,
+        ratatui::crossterm::terminal::EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    );
+    let _ = terminal.clear();
+    paused.store(false, Ordering::SeqCst);
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => app.message = Some(format!("{program} exited with {s}")),
+        Err(e) => {
+            app.message = Some(format!("cannot run {program}: {e}"));
+            return;
+        }
+    }
+    if line.is_some() {
+        rebuild(app, ws, "editing the definition");
+    }
+}
+
+/// `fm build` をやり直し、結果を画面に反映する。
+fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
+    match fm_engine::compile(ws) {
+        Ok(c) => {
+            apply_graph(app, &c.graph);
+            true
+        }
+        Err(diags) => {
+            let text = diags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            app.notify(
+                Level::Error,
+                None,
+                format!("fm build failed after {after}: {text}"),
+            );
+            app.message = Some("the Flowfile has errors; see notices".into());
+            false
+        }
+    }
 }
 
 /// 動いているセッションがあれば購読する。終わったら待ち直す(次の実行で立ち上がる)。

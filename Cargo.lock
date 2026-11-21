@@ -1111,6 +1111,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "unicode-width",
  "vt100",
 ]
 

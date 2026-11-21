@@ -42,6 +42,7 @@ serde_json = "1"
 # Rust の TUI の定番(開発停止した tui-rs をコミュニティが引き継ぎ、活発に開発中)。
 # 端末操作の crossterm は ratatui の再エクスポートを使い、版のずれを防ぐ。
 ratatui = "0.30"
+unicode-width = "0.2"
 # 端末の出力(エスケープシーケンス)を解釈して画面の内容にする。TUI の中のシェルに使う。
 # Jesse Luehrs 氏が 2014 年から開発を続けており、解析部は Alacritty の vte。
 vt100 = "0.18"

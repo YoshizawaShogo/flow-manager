@@ -20,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
-use super::app::{App, Focus, Level, Right};
+use super::app::{App, Focus, Level, Open, Right};
 
 pub const MIN_LEFT: u16 = 24;
 pub const MIN_RIGHT: u16 = 20;
@@ -335,6 +335,14 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         ),
         key("F", "rerun the selection even if it is up to date"),
         key("+ / -", "before a run: jobs at a time (-j)"),
+        key(
+            "e",
+            "edit the selected job's definition in $VISUAL / $EDITOR (rebuilds after)",
+        ),
+        key(
+            "",
+            "Job detail: click an input to edit it, an output to read it in $PAGER",
+        ),
         key("f", "rerun what failed"),
         key("s / S", "stop the selected job / the whole run"),
         key("q", "close (the run continues in the background)"),
@@ -553,7 +561,7 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 draw_screen(f, sh.parser.screen(), inner, focused);
             }
         }
-        Right::Help => draw_page(f, app, area, " help ".into(), help_lines()),
+        Right::Help => draw_page(f, app, area, " help ".into()),
         Right::Params => {
             let shown = app.visible_params().len();
             let scope = match (&app.selected, app.params_all) {
@@ -575,8 +583,7 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
         }
         Right::Target => {
             let name = app.selected.clone().unwrap_or_default();
-            let lines = target_lines(app, &name);
-            draw_page(f, app, area, format!(" job detail: {name} "), lines);
+            draw_page(f, app, area, format!(" job detail: {name} "));
         }
         Right::Console => {
             let target = app.log_target();
@@ -705,9 +712,66 @@ fn draw_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 /// Target タブの中身: 種類・位置・依存・入出力・環境変数・展開済みの Run。
+/// 画面の 1 行と、クリックしたときに開くもの。
+pub(super) type Row = (Line<'static>, Option<Open>);
+
+/// 上から読むペイン(Job detail・Help)の行。幅に合わせて自分で折り返すので、
+/// 画面の行とクリックの位置がそのまま対応する。
+pub(super) fn page_rows(app: &App) -> Vec<Row> {
+    let lines: Vec<Row> = match app.right {
+        Right::Help => help_lines().into_iter().map(|l| (l, None)).collect(),
+        _ => target_lines(app, app.selected.as_deref().unwrap_or("")),
+    };
+    let width = usize::from(areas(app).right.width.saturating_sub(2)).max(10);
+    lines
+        .into_iter()
+        .flat_map(|(line, open)| {
+            wrap(line, width)
+                .into_iter()
+                .map(move |l| (l, open.clone()))
+        })
+        .collect()
+}
+
+/// 表示の幅(全角は 2)で折り返す。続きの行は 4 文字下げる。
+fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthChar;
+    if line.width() <= width {
+        return vec![line];
+    }
+    let indent = "    ";
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for span in line.spans {
+        let mut text = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width {
+                if !text.is_empty() {
+                    cur.push(Span::styled(std::mem::take(&mut text), span.style));
+                }
+                out.push(Line::from(std::mem::take(&mut cur)).style(line.style));
+                cur.push(Span::raw(indent));
+                used = indent.len();
+            }
+            text.push(c);
+            used += w;
+        }
+        if !text.is_empty() {
+            cur.push(Span::styled(text, span.style));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(Line::from(cur).style(line.style));
+    }
+    out
+}
+
 /// 上から読む文章(Job detail・Help)。入りきらなければ、題に位置とスクロールの方法を出す。
-fn draw_page(f: &mut Frame<'_>, app: &App, area: Rect, title: String, lines: Vec<Line<'static>>) {
-    let total = lines.len();
+fn draw_page(f: &mut Frame<'_>, app: &App, area: Rect, title: String) {
+    let rows = page_rows(app);
+    let total = rows.len();
     let skip = app.page_scroll.min(total.saturating_sub(1));
     let height = usize::from(area.height.saturating_sub(2));
     let title = if total > height || skip > 0 {
@@ -722,11 +786,11 @@ fn draw_page(f: &mut Frame<'_>, app: &App, area: Rect, title: String, lines: Vec
     let blk = block(title, false);
     let inner = blk.inner(area);
     f.render_widget(blk, area);
-    let lines: Vec<Line<'_>> = lines.into_iter().skip(skip).collect();
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let lines: Vec<Line<'_>> = rows.into_iter().skip(skip).map(|(l, _)| l).collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
+pub(super) fn target_lines(app: &App, name: &str) -> Vec<Row> {
     let head = |s: &str| {
         Line::styled(
             s.to_string(),
@@ -735,54 +799,87 @@ pub(super) fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     };
     let dim = |s: String| Line::styled(s, Style::new().fg(Color::DarkGray));
     let Some(t) = app.targets.get(name) else {
-        return namespace_lines(app, name);
+        return namespace_lines(app, name)
+            .into_iter()
+            .map(|l| (l, None))
+            .collect();
     };
-    let mut out = Vec::new();
+    let link = Style::new().add_modifier(Modifier::UNDERLINED);
+    let mut out: Vec<Row> = Vec::new();
     let kind = match (t.kind == fm_graph::Kind::Managed, &t.template) {
         (true, _) => "ManagedTarget".to_string(),
         (false, Some(tp)) => format!("Target (instance of Template {tp})"),
         (false, None) => "Target".to_string(),
     };
-    out.push(Line::raw(kind));
+    out.push((Line::raw(kind), None));
     if let Some(l) = &t.location {
-        out.push(dim(format!("defined at {l}")));
+        out.push((
+            Line::from(vec![
+                Span::styled("defined at ", Style::new().fg(Color::DarkGray)),
+                Span::styled(l.to_string(), link),
+                Span::styled("  (e: edit)", Style::new().fg(Color::DarkGray)),
+            ]),
+            app.definition(),
+        ));
     }
     if t.priority != 0 || t.pool.is_some() {
-        out.push(dim(format!(
-            "priority {}{}",
-            t.priority,
-            t.pool
-                .as_ref()
-                .map(|p| format!(", pool {p}"))
-                .unwrap_or_default()
-        )));
+        out.push((
+            dim(format!(
+                "priority {}{}",
+                t.priority,
+                t.pool
+                    .as_ref()
+                    .map(|p| format!(", pool {p}"))
+                    .unwrap_or_default()
+            )),
+            None,
+        ));
     }
-    let mut section = |title: &str, items: Vec<String>| {
+    let mut section = |title: &str, items: Vec<Row>| {
         if !items.is_empty() {
-            out.push(Line::raw(""));
-            out.push(head(title));
-            out.extend(items.into_iter().map(|i| Line::raw(format!("  {i}"))));
+            out.push((Line::raw(""), None));
+            out.push((head(title), None));
+            out.extend(items);
         }
     };
-    section("Depends on", t.deps.clone());
-    section(
-        "Input",
-        t.inputs.iter().map(|(n, p)| format!("{n} = {p}")).collect(),
-    );
-    section(
-        "Output",
-        t.outputs
+    let plain = |items: &[String]| -> Vec<Row> {
+        items
             .iter()
-            .map(|(n, p)| format!("{n} = {p}"))
-            .collect(),
-    );
+            .map(|i| (Line::raw(format!("  {i}")), None))
+            .collect()
+    };
+    // ファイルの行: 名前と、下線つきのパス。クリックで開く。
+    let files = |items: &[(String, String)], open: fn(String) -> Open| -> Vec<Row> {
+        items
+            .iter()
+            .map(|(n, p)| {
+                (
+                    Line::from(vec![
+                        Span::raw(format!("  {n} = ")),
+                        Span::styled(p.clone(), link),
+                    ]),
+                    Some(open(p.clone())),
+                )
+            })
+            .collect()
+    };
+    section("Depends on", plain(&t.deps));
+    let edit = |file| Open::Edit { file, line: None };
+    let view = |file| Open::View { file };
+    section("Input (click: $EDITOR)", files(&t.inputs, edit));
+    section("Output (click: $PAGER)", files(&t.outputs, view));
     section(
         "Env",
-        t.env.iter().map(|(k, v)| format!("{k} = {v}")).collect(),
+        plain(
+            &t.env
+                .iter()
+                .map(|(k, v)| format!("{k} = {v}"))
+                .collect::<Vec<_>>(),
+        ),
     );
-    section("Run", t.run.clone());
+    section("Run", plain(&t.run));
     if !t.candidates.is_empty() {
-        section("Candidates", t.candidates.clone());
+        section("Candidates", plain(&t.candidates));
     }
     out
 }
@@ -1113,6 +1210,18 @@ mod tests {
     use fm_engine::session::RunRequest;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn wrapping_counts_wide_characters() {
+        let rows = wrap(Line::raw("echo 合成が終わりました done"), 12);
+        let texts: Vec<String> = rows.iter().map(ToString::to_string).collect();
+        assert!(rows.iter().all(|l| l.width() <= 12), "{texts:?}");
+        assert_eq!(
+            texts.concat().replace("    ", ""),
+            "echo 合成が終わりました done"
+        );
+        assert!(texts[1].starts_with("    "), "{texts:?}");
+    }
 
     #[test]
     fn long_names_keep_their_tail() {

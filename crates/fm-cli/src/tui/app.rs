@@ -68,6 +68,15 @@ pub struct Confirm {
     pub estimate_ms: u64,
 }
 
+/// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Open {
+    /// 編集する。`line` があれば、その行から(`+行` を渡す)。
+    Edit { file: String, line: Option<usize> },
+    /// 読むだけ。
+    View { file: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// 実行計画を立てる(結果は `AppEvent::Planned` で戻る)。
@@ -97,6 +106,8 @@ pub enum Effect {
         param: fm_lang::params::Param,
         value: String,
     },
+    /// 画面をいったん外のプログラムに渡してファイルを開く。定義を編集したら作り直す。
+    Open(Open),
     Quit,
 }
 
@@ -678,6 +689,10 @@ impl App {
                 self.notice_key(k);
             }
             KeyCode::Char('i') => self.start_typing(),
+            KeyCode::Char('e') => match self.definition() {
+                Some(o) => fx.push(Effect::Open(o)),
+                None => self.message = Some("select a job to edit its definition".into()),
+            },
             KeyCode::Char(c) if view::TABS.iter().any(|t| view::tab_key(*t) == c) => {
                 if let Some(t) = view::TABS.into_iter().find(|t| view::tab_key(*t) == c) {
                     self.select_tab(t, fx);
@@ -805,15 +820,19 @@ impl App {
         self.log_scroll = self.log_scroll.saturating_add_signed(delta).min(total);
     }
 
-    /// 上から読むペイン(Job detail と Help)なら、その行数。
+    /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
     pub fn page_len(&self) -> Option<usize> {
-        match self.right {
-            Right::Target => {
-                Some(view::target_lines(self, self.selected.as_deref().unwrap_or("")).len())
-            }
-            Right::Help => Some(view::help_lines().len()),
-            _ => None,
-        }
+        matches!(self.right, Right::Target | Right::Help).then(|| view::page_rows(self).len())
+    }
+
+    /// 選んでいるジョブを定義している場所(Flowfile などの行)。
+    pub fn definition(&self) -> Option<Open> {
+        let t = self.targets.get(self.selected.as_deref()?)?;
+        let l = t.location.as_ref()?;
+        Some(Open::Edit {
+            file: l.file.clone(),
+            line: Some(l.line),
+        })
     }
 
     fn button_for_key(&self, c: char) -> Option<Button> {
@@ -1072,7 +1091,15 @@ impl App {
                                 }
                             }
                         }
-                        Right::Target | Right::Help => {}
+                        Right::Target => {
+                            // Input・Output・定義の場所の行は、クリックで開く。
+                            let row =
+                                usize::from(y.saturating_sub(a.right.y + 1)) + self.page_scroll;
+                            if let Some((_, Some(o))) = view::page_rows(self).into_iter().nth(row) {
+                                fx.push(Effect::Open(o));
+                            }
+                        }
+                        Right::Help => {}
                     }
                 }
             }
@@ -1497,6 +1524,60 @@ mod tests {
         // 選び直すと先頭に戻る。
         a.jump_to("cpu.alu");
         assert_eq!(a.page_scroll, 0);
+    }
+
+    #[test]
+    fn job_detail_opens_inputs_outputs_and_the_definition() {
+        let mut a = app();
+        let mut t = fm_graph::Target::new("cpu.alu");
+        t.location = Some(fm_graph::Location {
+            file: "Flowfile".into(),
+            line: 12,
+        });
+        t.inputs = vec![("src".into(), "src/alu.c".into())];
+        t.outputs = vec![("bin".into(), "build/alu".into())];
+        a.targets.insert("cpu.alu".into(), t);
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Target;
+        let right = view::areas(&a).right;
+        let rows = view::page_rows(&a);
+        let row_of = |text: &str| {
+            rows.iter()
+                .position(|(l, _)| l.to_string().contains(text))
+                .unwrap_or_else(|| panic!("no row with {text}"))
+        };
+        let click = |row: usize| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 5,
+                row: right.y + 1 + u16::try_from(row).unwrap(),
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let edit_def = Effect::Open(Open::Edit {
+            file: "Flowfile".into(),
+            line: Some(12),
+        });
+        assert_eq!(
+            a.update(click(row_of("defined at"))),
+            vec![edit_def.clone()]
+        );
+        assert_eq!(
+            a.update(click(row_of("src/alu.c"))),
+            vec![Effect::Open(Open::Edit {
+                file: "src/alu.c".into(),
+                line: None
+            })]
+        );
+        assert_eq!(
+            a.update(click(row_of("build/alu"))),
+            vec![Effect::Open(Open::View {
+                file: "build/alu".into()
+            })]
+        );
+        // 見出しなど、開くものがない行は何もしない。
+        assert!(a.update(click(0)).is_empty());
+        assert_eq!(a.update(key(KeyCode::Char('e'))), vec![edit_def]);
     }
 
     #[test]
