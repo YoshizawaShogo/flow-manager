@@ -61,16 +61,16 @@ pub struct NoticeItem {
 }
 
 /// 実行の確認(TUI の中で出す)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Confirm {
     pub request: RunRequest,
     pub will_run: usize,
     pub up_to_date: usize,
     pub estimate_ms: u64,
+    /// 計画で調べたジョブと、そのうち動くものの理由(↻ の表示もこれで新しくする)。
+    pub checked: Vec<String>,
+    pub changed: BTreeMap<String, String>,
 }
-
-/// 最新でないジョブを確かめ直す間隔(Tick は 250ms なので 5 秒)。
-const CHECK_EVERY_TICKS: u64 = 20;
 
 /// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +114,8 @@ pub enum Effect {
     Open(Open),
     /// どのジョブが最新でないかを確かめる(結果は `AppEvent::Outdated`)。
     CheckOutdated,
+    /// 読み直す: Flowfile が変わっていれば `fm build` し、値の一覧と ↻ も新しくする。
+    Reload,
     Quit,
 }
 
@@ -410,13 +412,15 @@ impl App {
                 self.message = Some("the shell exited".into());
             }
             E::Planned(result) => match result {
-                Ok(c) if c.will_run == 0 => {
-                    self.message = Some(format!(
-                        "everything is up to date ({} target(s)); F to force a rerun",
-                        c.up_to_date
-                    ));
+                Ok(c) if !c.request.force && !self.running => {
+                    // 計画を立てたついでに、調べたジョブの ↻ を新しくする。
+                    for n in &c.checked {
+                        self.outdated.remove(n);
+                    }
+                    self.outdated.extend(c.changed.clone());
+                    self.planned(c);
                 }
-                Ok(c) => self.confirm = Some(c),
+                Ok(c) => self.planned(c),
                 Err(e) => self.notify(Level::Error, None, e),
             },
             E::LogLoaded { target, lines } => {
@@ -428,13 +432,7 @@ impl App {
                 }
             }
             E::Message(m) => self.message = Some(m),
-            E::Tick => {
-                self.tick += 1;
-                // 実行していない間は、ときどき確かめ直す(TUI の外でファイルを変えたときのため)。
-                if self.tick.is_multiple_of(CHECK_EVERY_TICKS) {
-                    self.check_outdated(&mut fx);
-                }
-            }
+            E::Tick => self.tick += 1,
             E::Outdated(result) => {
                 self.checking = false;
                 if let Ok(map) = result
@@ -867,6 +865,17 @@ impl App {
         matches!(self.right, Right::Target | Right::Help).then(|| view::page_rows(self).len())
     }
 
+    fn planned(&mut self, c: Confirm) {
+        if c.will_run == 0 {
+            self.message = Some(format!(
+                "everything is up to date ({} target(s)); F to force a rerun",
+                c.up_to_date
+            ));
+        } else {
+            self.confirm = Some(c);
+        }
+    }
+
     /// 最新でないジョブを確かめ直す(実行中と、確かめている最中は何もしない)。
     pub fn check_outdated(&mut self, fx: &mut Vec<Effect>) {
         if !self.running && !self.checking {
@@ -945,6 +954,10 @@ impl App {
                 fx.push(Effect::Session(Request::Stop));
             }
             Button::More => self.menu = true,
+            Button::Reload => {
+                self.message = Some("reloading…".into());
+                fx.push(Effect::Reload);
+            }
             Button::Quit => {
                 self.quit = true;
                 fx.push(Effect::Quit);
@@ -1394,7 +1407,7 @@ mod tests {
             request: RunRequest::default(),
             will_run: 2,
             up_to_date: 1,
-            estimate_ms: 0,
+            ..Confirm::default()
         };
         a.update(AppEvent::Planned(Ok(c)));
         // 確認の窓で、同時実行数を変えられる。
@@ -1708,6 +1721,22 @@ mod tests {
             counts: Default::default(),
         }));
         assert!(fx.contains(&Effect::CheckOutdated), "{fx:?}");
+        // 時間では確かめ直さない。R(Reload)で読み直す。
+        let mut a = app();
+        for _ in 0..100 {
+            assert!(a.update(AppEvent::Tick).is_empty());
+        }
+        assert_eq!(a.update(key(KeyCode::Char('R'))), vec![Effect::Reload]);
+        // 実行前の計画でも、調べたジョブの ↻ を新しくする。
+        a.outdated.insert("rtl.a".into(), "old".into());
+        a.update(AppEvent::Planned(Ok(Confirm {
+            will_run: 1,
+            checked: vec!["rtl.a".into(), "cpu.alu".into()],
+            changed: [("cpu.alu".to_string(), "input changed".to_string())].into(),
+            ..Confirm::default()
+        })));
+        assert_eq!(a.outdated_reason("rtl.a"), None);
+        assert_eq!(a.outdated_reason("cpu.alu"), Some("input changed"));
     }
 
     #[test]

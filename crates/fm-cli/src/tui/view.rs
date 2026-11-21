@@ -39,12 +39,13 @@ pub enum Button {
     StopJob,
     StopAll,
     Quit,
+    Reload,
     More,
 }
 
 impl Button {
     /// すべてのコマンド(キーを探すとき)。
-    pub const ALL: [Button; 8] = [
+    pub const ALL: [Button; 9] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
@@ -52,6 +53,7 @@ impl Button {
         Button::StopJob,
         Button::StopAll,
         Button::Quit,
+        Button::Reload,
         Button::More,
     ];
     /// 下の列に出すもの。
@@ -63,11 +65,12 @@ impl Button {
         Button::More,
     ];
     /// More のメニューに出すもの(下の列のものも含めて、全部)。
-    pub const MENU: [Button; 7] = [
+    pub const MENU: [Button; 8] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
         Button::RerunFailed,
+        Button::Reload,
         Button::StopJob,
         Button::StopAll,
         Button::Quit,
@@ -82,6 +85,7 @@ impl Button {
             Button::StopJob => 's',
             Button::StopAll => 'S',
             Button::Quit => 'q',
+            Button::Reload => 'R',
             Button::More => 'm',
         }
     }
@@ -96,6 +100,7 @@ impl Button {
             Button::StopJob => "stop the selected job",
             Button::StopAll => "stop the whole run",
             Button::Quit => "close (the run goes on in the background)",
+            Button::Reload => "re-read files and the Flowfile; mark what changed (↻)",
             Button::More => "",
         }
     }
@@ -109,6 +114,7 @@ impl Button {
             Button::StopJob => "Stop job",
             Button::StopAll => "Stop all",
             Button::Quit => "Quit",
+            Button::Reload => "Reload",
             Button::More => "More…",
         }
     }
@@ -370,7 +376,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             Style::new().fg(Color::Magenta),
             Style::new(),
             "changed",
-            "changed since its last result (or upstream will run); runs next time",
+            "changed since its last result (or upstream will run); R to recheck",
         ),
         state(
             "■",
@@ -1390,7 +1396,7 @@ mod tests {
             request: RunRequest::default(),
             will_run: 3,
             up_to_date: 2,
-            estimate_ms: 0,
+            ..Default::default()
         });
         let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
         t.draw(|f| draw(f, &app)).unwrap();

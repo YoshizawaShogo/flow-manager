@@ -203,6 +203,32 @@ fn execute_effect(
         Effect::Quit => return true,
         // 端末を渡す必要があるので、event_loop で扱う。
         Effect::Open(_) => {}
+        Effect::Reload => {
+            match fm_engine::load_or_compile(ws) {
+                Ok((g, _)) => {
+                    apply_graph(app, &g);
+                    app.message = Some("reloaded".into());
+                }
+                Err(diags) => {
+                    let text = diags
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    app.notify(Level::Error, None, format!("fm build failed: {text}"));
+                    app.message = Some("the Flowfile has errors; see notices".into());
+                    return false;
+                }
+            }
+            if let Ok(ps) = fm_lang::params::collect(&ws.root) {
+                app.params = ps;
+            }
+            let mut more = Vec::new();
+            app.check_outdated(&mut more);
+            for e in more {
+                execute_effect(e, app, tx, ws, link);
+            }
+        }
         Effect::CheckOutdated => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
@@ -339,6 +365,8 @@ fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, 
         will_run: p.will_run.len(),
         up_to_date: p.up_to_date.len(),
         estimate_ms: p.estimate_ms,
+        checked: p.order,
+        changed: p.will_run,
     })
 }
 
