@@ -73,9 +73,8 @@ cp target/release/fm target/release/fm-gui ~/.local/bin/
   - `.c` → `.o` を 1 ファイル 1 ジョブで並列に作り、`ar` でライブラリにまとめ、リンクする。
   - プロジェクトごとに `Namespace` で分ける(TUI でも段になる)。コンパイルの規則は `rules/c.flow` を
     `Namespace c:` に `Source` している。
-  - `#include` したヘッダーは書かなくてよい。監視がコンパイラの読んだファイルを記録して判定に使うので、
-    ヘッダーを変えると、それを読んだ `.o` だけを作り直す(`-MD` の依存ファイルは要らない。
-    `fm complete` はヘッダーを Input に足すよう提案するが、足さなくても判定には使われている)。
+  - `#include` するヘッダーも Input に書く(共通のヘッダーと、`headers=stats/*.h` で渡す自分のヘッダー)。
+    fm は書いてある入力だけで判定する。書き忘れは実行時に知らせ、`fm complete -n` で一覧できる。
 - `examples/chip`: 回路設計の流れ(合成 → タイミング違反の処理 → 結合)を、シェルの「ふり」で再現したもの。
   ManagedTarget(実行時にジョブを作る)、Pool、Variant の例。
 
@@ -95,7 +94,7 @@ fm tui
 | `fm status [TARGET…]` | 状態を階層で表示する(実行中ならその状況) |
 | `fm log TARGET` | ジョブのログ(`--run ID` で過去の実行) |
 | `fm stats` | 所要時間・失敗回数の集計、namespace ごとの合計 |
-| `fm complete` | 監視で見つけた宣言漏れを Flowfile に追加する(`-n` で表示だけ) |
+| `fm complete` | 監視で見つけた宣言漏れの提案を表示し(`-n`)、確認して Flowfile に追加する |
 | `fm lint` / `fm fmt` | 記述の検査 / 整形(`--check`) |
 | `fm variants` | 条件の一覧と最新の結果 |
 | `fm gui` | 依存グラフとタイムラインの表示(操作は TUI で行う) |
@@ -318,7 +317,8 @@ ManagedTarget timing
 - 書き込めるのはワークディレクトリ、ジョブ専用の /tmp、/dev/shm だけ。$HOME を含め、ほかはすべて
   読み取り専用になる。ネットワークは制限しない(ライセンスサーバーなど)。
 - 監視(x86_64)は、成功した `open`・`creat`・`rename`・`unlink`・`mkdir`・`link`・`truncate`・
-  `execve` などを記録する。ワークディレクトリ内で宣言されていない読み込みは、すぐに次回の判定に使う。
+  `execve` などを記録する。宣言されていない読み込み・書き込みは、判定には使わない。実行の終わりに知らせて、
+  提案として貯めるだけ(Flowfile に足すかどうかは利用者が決める)。
 - 宣言漏れは `.fm/suggestions.jsonl` に貯まり、`fm complete` が `Input` / `Output` に足す
   (Template の実体は、引数に依存しうるので手で直すよう案内する)。
 

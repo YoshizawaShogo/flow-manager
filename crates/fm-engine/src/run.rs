@@ -30,7 +30,8 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// ジョブごとの起動用ラッパー(サンドボックス)を作る関数。
 pub type WrapperFn = Arc<dyn Fn(&Target, &RunDir) -> Option<Wrapper> + Send + Sync>;
-/// ジョブ終了後に呼ぶ関数(実行時の監視の結果を読むなど)。見つけた入力を返す。
+/// ジョブ終了後に呼ぶ関数(実行時の監視の結果を読むなど)。宣言されていない読み込みを返す
+/// (知らせるだけで、判定には使わない)。
 pub type AfterJobFn = Arc<dyn Fn(&Target, &RunDir) -> Vec<String> + Send + Sync>;
 
 #[derive(Clone)]
@@ -281,7 +282,6 @@ struct Settling {
     running: Running,
     duration: u64,
     code: Option<i32>,
-    discovered: Vec<String>,
     deadline: Instant,
 }
 
@@ -810,7 +810,7 @@ impl Runner<'_> {
             let stale = self.stale_outputs(&self.settling[&name].running);
             if stale.is_empty() {
                 let s = self.settling.remove(&name).expect("settling");
-                self.succeed(&name, s.running, s.duration, s.code, &s.discovered);
+                self.succeed(&name, s.running, s.duration, s.code);
             } else if now >= self.settling[&name].deadline {
                 let s = self.settling.remove(&name).expect("settling");
                 let _ = self.state.remove(&name);
@@ -902,10 +902,20 @@ impl Runner<'_> {
             });
         }
         let duration = u64::try_from(r.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let discovered = match &self.opts.after_job {
+        // 監視で見つけた、宣言されていない読み込みは提案するだけ(判定には使わない)。
+        let undeclared = match &self.opts.after_job {
             Some(f) => f(&t, &self.run),
             None => Vec::new(),
         };
+        if !undeclared.is_empty() {
+            self.message(
+                "info",
+                &format!(
+                    "{name} read {} file(s) not declared as inputs; `fm complete -n` shows them",
+                    undeclared.len()
+                ),
+            );
+        }
         if r.cancel_at.is_some() {
             let _ = self.state.remove(name);
             self.complete(
@@ -950,27 +960,19 @@ impl Runner<'_> {
                     running: r,
                     duration,
                     code,
-                    discovered,
                     deadline,
                 },
             );
             return;
         }
-        self.succeed(name, r, duration, code, &discovered);
+        self.succeed(name, r, duration, code);
     }
 
     /// 終了コード 0 で終わり、出力もそろった: 記録を書いて完了にする。
-    fn succeed(
-        &mut self,
-        name: &str,
-        r: Running,
-        duration: u64,
-        code: Option<i32>,
-        discovered: &[String],
-    ) {
+    fn succeed(&mut self, name: &str, r: Running, duration: u64, code: Option<i32>) {
         let t = self.target(name).clone();
         if t.kind != Kind::Managed {
-            let rec = make_record(self.ws, &t, &self.cache, discovered, duration);
+            let rec = make_record(self.ws, &t, &self.cache, duration);
             if let Err(e) = self.state.put(name, rec) {
                 self.message("error", &format!("cannot write state: {e:#}"));
             }
@@ -998,7 +1000,7 @@ impl Runner<'_> {
         if self.apply_enables(name, &lines, duration, start_ms) {
             // 次回、入力が変わっていなければこの要求を使う。
             let t = self.target(name).clone();
-            let mut rec = make_record(self.ws, &t, &self.cache, &[], duration);
+            let mut rec = make_record(self.ws, &t, &self.cache, duration);
             rec.enables = lines;
             if let Err(e) = self.state.put(name, rec) {
                 self.message("error", &format!("cannot write state: {e:#}"));

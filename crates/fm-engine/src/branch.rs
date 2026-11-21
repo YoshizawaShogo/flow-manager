@@ -139,16 +139,12 @@ pub fn scope_targets(graph: &Graph, scope: &[String]) -> anyhow::Result<BTreeSet
     Ok(out)
 }
 
-/// ターゲットが読むファイル: 宣言した入力と、前回の監視で見つけた入力。
-fn reads(graph: &Graph, state: &StateDb, name: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    if let Some(t) = graph.target(name) {
-        out.extend(t.inputs.iter().map(|(_, p)| p.clone()));
-    }
-    if let Some(r) = state.get(name) {
-        out.extend(r.discovered.iter().cloned());
-    }
-    out
+/// ターゲットが読むファイル(宣言した入力だけ)。
+fn reads(graph: &Graph, _state: &StateDb, name: &str) -> BTreeSet<String> {
+    graph
+        .target(name)
+        .map(|t| t.inputs.iter().map(|(_, p)| p.clone()).collect())
+        .unwrap_or_default()
 }
 
 /// どのファイルを固め、どれを編集できるようにするかを決める。足りない入力があれば、

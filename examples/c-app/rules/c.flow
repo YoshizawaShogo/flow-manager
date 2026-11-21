@@ -9,16 +9,19 @@ includes: Str = -I common
 
 # 1 つのソースファイルを 1 つのオブジェクトファイルにする。
 #
-# Input には .c だけを書く。#include したヘッダーは、fm の監視がコンパイラの読んだファイルを
-# 記録して次回の判定に使うので、-MD の依存ファイルは要らない(ヘッダーを変えると、それを
-# 読んだオブジェクトだけを作り直す)。
+# #include するヘッダーも Input に書く(fm は書いてある入力だけで判定する)。共通のヘッダーと、
+# headers に渡した自分のプロジェクトのヘッダー(glob)。書き忘れたヘッダーは、実行すると fm が
+# 知らせ、`fm complete -n` で一覧できる。
 Template object
     Param
         src: Path
+        headers: Str = common/*.h
         # サンプル用: 本物のビルドのように時間がかかるふりをする秒数。
         delay: Int(0..10) = 2
     Input
         c = ${src}
+        common = common/*.h
+        own = ${headers}
     Output
         o = build/obj/${src}.o
     Run

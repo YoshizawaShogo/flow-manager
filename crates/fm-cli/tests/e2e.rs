@@ -114,21 +114,33 @@ Target escape
     .unwrap();
     let o = fm(d, &["run", "-y", "synth"]);
     assert!(o.status.success(), "{}", text(&o));
+    // 宣言していない読み込みは、知らせるだけ。
+    assert!(
+        text(&o).contains("read 1 file(s) not declared as inputs"),
+        "{}",
+        text(&o)
+    );
     let o = fm(d, &["run", "-y", "escape"]);
     assert!(!o.status.success(), "{}", text(&o));
     assert!(!target.exists());
 
-    // 宣言していない defs.vh を変えても再実行される(監視の結果で判定)。
+    // 宣言していない defs.vh を変えても、判定には使わない(fm は提案するだけ)。
     std::fs::write(d.join("defs.vh"), "`define W 16\n").unwrap();
     let o = fm(d, &["run", "-y", "synth"]);
-    assert!(text(&o).contains("✔ synth"), "{}", text(&o));
+    assert!(text(&o).contains("up to date"), "{}", text(&o));
 
+    // 提案を取り込むと、普通の入力として判定に入る。
     let o = fm(d, &["complete", "-y"]);
     assert!(o.status.success(), "{}", text(&o));
     let flow = std::fs::read_to_string(d.join("Flowfile")).unwrap();
     assert!(flow.contains("defs = defs.vh"), "{flow}");
     let o = fm(d, &["build"]);
     assert!(o.status.success(), "{}", text(&o));
+    let o = fm(d, &["run", "-y", "synth"]);
+    assert!(text(&o).contains("✔ synth"), "{}", text(&o));
+    std::fs::write(d.join("defs.vh"), "`define W 32\n").unwrap();
+    let o = fm(d, &["run", "-y", "synth"]);
+    assert!(text(&o).contains("✔ synth"), "{}", text(&o));
 }
 
 #[test]

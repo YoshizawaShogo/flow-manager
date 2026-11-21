@@ -18,11 +18,9 @@ use crate::workspace::Workspace;
 pub struct Record {
     /// Run・Env・入出力の宣言をまとめたハッシュ。
     pub cmd: String,
-    /// 静的な入力と、実行時の監視で見つけた入力の、記録時点の状態。
+    /// 宣言した入力の、記録時点の状態。監視で見つけた(宣言されていない)入力は含めない
+    /// (fm は提案するだけで、判定には使わない)。
     pub inputs: Vec<(String, FileSig)>,
-    /// 実行時の監視で見つけた(宣言されていない)入力。
-    #[serde(default)]
-    pub discovered: Vec<String>,
     pub outputs: Vec<(String, FileSig)>,
     pub duration_ms: u64,
     pub finished_ms: u64,
@@ -259,28 +257,12 @@ pub fn decide(ws: &Workspace, t: &Target, rec: Option<&Record>, cache: &HashCach
     Decision::UpToDate
 }
 
-/// 成功したジョブの記録を作る。`discovered` は実行時の監視で見つけた入力。
-pub fn make_record(
-    ws: &Workspace,
-    t: &Target,
-    cache: &HashCache,
-    discovered: &[String],
-    duration_ms: u64,
-) -> Record {
+/// 成功したジョブの記録を作る(宣言した入出力だけ)。
+pub fn make_record(ws: &Workspace, t: &Target, cache: &HashCache, duration_ms: u64) -> Record {
     let mut inputs = Vec::new();
-    let mut found = Vec::new();
     for (_, p) in &t.inputs {
         if let Ok(Some(sig)) = cache.sig(&ws.view(p)) {
             inputs.push((p.clone(), sig));
-        }
-    }
-    for p in discovered {
-        if inputs.iter().any(|(q, _)| q == p) {
-            continue;
-        }
-        if let Ok(Some(sig)) = cache.sig(&ws.view(p)) {
-            inputs.push((p.clone(), sig));
-            found.push(p.clone());
         }
     }
     let mut outputs = Vec::new();
@@ -292,7 +274,6 @@ pub fn make_record(
     Record {
         cmd: command_hash(t),
         inputs,
-        discovered: found,
         outputs,
         duration_ms,
         finished_ms: crate::hash::now_ms(),
@@ -326,7 +307,7 @@ mod tests {
 
         fs::write(root.join("in.txt"), "a").unwrap();
         fs::write(root.join("out.txt"), "a").unwrap();
-        let rec = make_record(&ws, &t, &cache, &[], 5);
+        let rec = make_record(&ws, &t, &cache, 5);
         assert_eq!(decide(&ws, &t, Some(&rec), &cache), Decision::UpToDate);
 
         // 同じ内容で書き直しても(mtime が変わっても)最新のまま。
@@ -353,7 +334,6 @@ mod tests {
         let rec = Record {
             cmd: "x".into(),
             inputs: vec![],
-            discovered: vec![],
             outputs: vec![],
             duration_ms: 1,
             finished_ms: 2,
