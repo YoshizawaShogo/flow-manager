@@ -28,7 +28,8 @@ pub const MIN_RIGHT: u16 = 20;
 const BAR_STATE_WIDTH: u16 = 11;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
-/// 下の列のコマンドのボタン(右ペインのタブとは別)。
+/// コマンド(右ペインのタブとは別)。よく使うものは下の列に並べ、残りは More のメニューに入れる。
+/// キーはどれも、メニューを開かずに直接使える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Run,
@@ -38,10 +39,31 @@ pub enum Button {
     StopJob,
     StopAll,
     Quit,
+    More,
 }
 
 impl Button {
-    pub const ALL: [Button; 7] = [
+    /// すべてのコマンド(キーを探すとき)。
+    pub const ALL: [Button; 8] = [
+        Button::Run,
+        Button::RunAll,
+        Button::ForceRerun,
+        Button::RerunFailed,
+        Button::StopJob,
+        Button::StopAll,
+        Button::Quit,
+        Button::More,
+    ];
+    /// 下の列に出すもの。
+    pub const BAR: [Button; 5] = [
+        Button::Run,
+        Button::StopJob,
+        Button::StopAll,
+        Button::Quit,
+        Button::More,
+    ];
+    /// More のメニューに出すもの(下の列のものも含めて、全部)。
+    pub const MENU: [Button; 7] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
@@ -60,6 +82,21 @@ impl Button {
             Button::StopJob => 's',
             Button::StopAll => 'S',
             Button::Quit => 'q',
+            Button::More => 'm',
+        }
+    }
+
+    /// メニューに出す説明。
+    fn help(self) -> &'static str {
+        match self {
+            Button::Run => "run the selection (skips what is up to date)",
+            Button::RunAll => "run everything (skips what is up to date)",
+            Button::ForceRerun => "rerun the selection even if it is up to date",
+            Button::RerunFailed => "run the jobs that failed last time",
+            Button::StopJob => "stop the selected job",
+            Button::StopAll => "stop the whole run",
+            Button::Quit => "close (the run goes on in the background)",
+            Button::More => "",
         }
     }
 
@@ -72,6 +109,7 @@ impl Button {
             Button::StopJob => "Stop job",
             Button::StopAll => "Stop all",
             Button::Quit => "Quit",
+            Button::More => "More…",
         }
     }
 }
@@ -168,7 +206,7 @@ pub fn areas(app: &App) -> Areas {
 /// ボタンの列の、`x` の位置にあるボタン。
 pub fn button_at(app: &App, x: u16) -> Option<Button> {
     let mut pos = BAR_STATE_WIDTH;
-    for b in Button::ALL {
+    for b in Button::BAR {
         let w = button_width(b);
         if x >= pos && x < pos + w {
             return Some(b);
@@ -334,6 +372,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             "run the selection / everything (skips what is up to date)",
         ),
         key("F", "rerun the selection even if it is up to date"),
+        key("m", "more commands (run all, force rerun, rerun failed, …)"),
         key("+ / -", "before a run: jobs at a time (-j)"),
         key(
             "e",
@@ -411,9 +450,73 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     draw_tabs(f, app, a.tabs);
     draw_right(f, app, a.right);
     draw_bar(f, app, a.bar);
+    if app.menu {
+        draw_menu(f, app);
+    }
     if let Some(c) = &app.confirm {
         draw_confirm(f, app, c, f.area());
     }
+}
+
+/// More のメニューの位置(下の列の More ボタンの上)。描画とクリックの判定で共有する。
+pub fn menu_area(app: &App) -> Rect {
+    let a = areas(app);
+    let widest = |f: fn(Button) -> &'static str| {
+        Button::MENU
+            .iter()
+            .map(|b| f(*b).chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    // 枠 2・キーの欄 4・名前の後ろの空白 2。
+    let w = widest(Button::label) + widest(Button::help) + 8;
+    let w = u16::try_from(w).unwrap_or(u16::MAX).min(a.bar.width);
+    let h = u16::try_from(Button::MENU.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(a.bar.y);
+    let mut x = BAR_STATE_WIDTH;
+    for b in Button::BAR {
+        if b == Button::More {
+            break;
+        }
+        x += button_width(b) + 1;
+    }
+    let x = x.min(a.bar.width.saturating_sub(w));
+    Rect::new(x, a.bar.y - h, w, h)
+}
+
+/// メニューの `y` の行にあるコマンド。
+pub fn menu_item_at(app: &App, y: u16) -> Option<Button> {
+    let r = menu_area(app);
+    let row = usize::from(y.checked_sub(r.y + 1)?);
+    Button::MENU.get(row).copied()
+}
+
+fn draw_menu(f: &mut Frame<'_>, app: &App) {
+    let r = menu_area(app);
+    f.render_widget(Clear, r);
+    let blk = block(" commands ── key or click · Esc closes ".into(), true);
+    let inner = blk.inner(r);
+    f.render_widget(blk, r);
+    let label_w = Button::MENU
+        .iter()
+        .map(|b| b.label().chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line<'_>> = Button::MENU
+        .iter()
+        .map(|b| {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", b.key()),
+                    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(" {:<label_w$}  ", b.label())),
+                Span::styled(b.help(), Style::new().fg(Color::DarkGray)),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -1127,7 +1230,7 @@ fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
         Span::styled(" idle      ", Style::new().fg(Color::DarkGray))
     };
     let mut spans = vec![state];
-    for b in Button::ALL {
+    for b in Button::BAR {
         let style = Style::new().bg(Color::DarkGray).fg(Color::White);
         spans.push(Span::styled(
             format!(" {} ({}) ", b.label(), b.key()),

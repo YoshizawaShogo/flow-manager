@@ -158,6 +158,8 @@ pub struct App {
     pub tick: u64,
     pub message: Option<String>,
     pub confirm: Option<Confirm>,
+    /// More のメニューを開いている。
+    pub menu: bool,
     /// 時刻の表示に使う、UTC からのずれ(秒)。
     pub tz_offset: i64,
     pub quit: bool,
@@ -204,6 +206,7 @@ impl App {
             tick: 0,
             message: None,
             confirm: None,
+            menu: false,
             tz_offset,
             quit: false,
         };
@@ -631,6 +634,17 @@ impl App {
             }
             return;
         }
+        // More のメニュー: コマンドのキーで実行し、ほかのキーで閉じる。
+        if self.menu {
+            self.menu = false;
+            if let KeyCode::Char(c) = k.code
+                && let Some(b) = self.button_for_key(c)
+                && b != view::Button::More
+            {
+                self.press(b, fx);
+            }
+            return;
+        }
         // 右ペインにフォーカスがあるときは、Ctrl-O 以外のキーをすべて渡す。
         if self.focus == Focus::Terminal {
             if ctrl && k.code == KeyCode::Char('o') {
@@ -886,6 +900,7 @@ impl App {
                 self.message = Some("stopping the run".into());
                 fx.push(Effect::Session(Request::Stop));
             }
+            Button::More => self.menu = true,
             Button::Quit => {
                 self.quit = true;
                 fx.push(Effect::Quit);
@@ -1039,6 +1054,16 @@ impl App {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.confirm.is_some() {
+                    return;
+                }
+                if self.menu {
+                    // メニューの中ならそのコマンド、外なら閉じるだけ。
+                    self.menu = false;
+                    if inside(view::menu_area(self))
+                        && let Some(b) = view::menu_item_at(self, y)
+                    {
+                        self.press(b, fx);
+                    }
                     return;
                 }
                 if x == a.divider && y < a.bar.y {
@@ -1578,6 +1603,43 @@ mod tests {
         // 見出しなど、開くものがない行は何もしない。
         assert!(a.update(click(0)).is_empty());
         assert_eq!(a.update(key(KeyCode::Char('e'))), vec![edit_def]);
+    }
+
+    #[test]
+    fn more_menu_holds_the_other_commands() {
+        let mut a = app();
+        // 下の列には、よく使うものと More だけ。
+        assert!(!view::Button::BAR.contains(&view::Button::RunAll));
+        assert!(a.update(key(KeyCode::Char('m'))).is_empty());
+        assert!(a.menu);
+        // メニューの中でキーを押すと、閉じてそのコマンドを実行する。
+        let fx = a.update(key(KeyCode::Char('a')));
+        assert!(!a.menu);
+        assert_eq!(fx, vec![Effect::Plan(RunRequest::default())]);
+        // ほかのキーは閉じるだけ。
+        a.update(key(KeyCode::Char('m')));
+        assert!(a.update(key(KeyCode::Esc)).is_empty());
+        assert!(!a.menu);
+        // クリックでも選べる。
+        a.update(key(KeyCode::Char('m')));
+        let r = view::menu_area(&a);
+        let row = view::Button::MENU
+            .iter()
+            .position(|b| *b == view::Button::RunAll)
+            .unwrap();
+        let fx = a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 3,
+            row: r.y + 1 + u16::try_from(row).unwrap(),
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert_eq!(fx, vec![Effect::Plan(RunRequest::default())]);
+        // メニューを開かなくても、キーはそのまま効く。
+        a.confirm = None;
+        assert_eq!(
+            a.update(key(KeyCode::Char('a'))),
+            vec![Effect::Plan(RunRequest::default())]
+        );
     }
 
     #[test]
