@@ -1017,10 +1017,13 @@ impl App {
                         Right::Shell => self.focus = Focus::Terminal,
                         Right::Params => {
                             self.focus = Focus::Terminal;
-                            let row =
-                                usize::from(y.saturating_sub(a.right.y + 1)) + self.param_scroll;
-                            if row < self.params.len() && self.editing.is_none() {
-                                self.param_selected = row;
+                            // 枠(1 行)と表の見出し(2 行)の下が、見えている先頭の行。
+                            let first = a.right.y + 3;
+                            if y >= first && self.editing.is_none() {
+                                let row = usize::from(y - first) + self.param_scroll;
+                                if row < self.visible_params().len() {
+                                    self.param_selected = row;
+                                }
                             }
                         }
                         Right::Target | Right::Help => {}
@@ -1366,6 +1369,41 @@ mod tests {
         assert_eq!(labels(&a), vec!["rtl.width"]);
         a.params_all = true;
         assert_eq!(labels(&a).len(), 5);
+    }
+
+    #[test]
+    fn clicking_a_params_row_selects_that_row() {
+        use fm_lang::params::{Param, ParamKind};
+        let mut a = app();
+        a.params_all = true;
+        a.params = (0..5)
+            .map(|i| Param {
+                kind: ParamKind::Variable,
+                label: format!("v{i}"),
+                file: "Flowfile".into(),
+                line: i + 1,
+                key: format!("v{i}"),
+                value: "x".into(),
+            })
+            .collect();
+        a.right = Right::Params;
+        let right = view::areas(&a).right;
+        let click = |row: u16| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 5,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        // 描画では、枠の下に見出し 2 行があり、その下から各行が並ぶ。
+        a.update(click(right.y + 3 + 2));
+        assert_eq!(a.param_selected, 2);
+        a.update(click(right.y + 3));
+        assert_eq!(a.param_selected, 0);
+        // 見出しをクリックしても選び直さない。
+        a.update(click(right.y + 1));
+        assert_eq!(a.param_selected, 0);
     }
 
     #[test]
