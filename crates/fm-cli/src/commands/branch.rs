@@ -57,12 +57,18 @@ fn create(ws: &fm_engine::Workspace, name: &str, scope: &[String]) -> anyhow::Re
     };
     let state = fm_engine::StateDb::open(&ws.state_dir())?;
     let meta = branch::create(ws, &graph, &state, name, scope)?;
-    let editable = meta.base.len() - meta.frozen.len();
     info!(
-        "made branch {name}: {} target(s), {editable} file(s) to work on, {} frozen (read-only)",
-        meta.targets.len(),
-        meta.frozen.len()
+        "made branch {name}: copied {} file(s); {} target(s) run in it, the rest keep their results",
+        meta.base.len(),
+        meta.targets.len()
     );
+    if !meta.added.is_empty() {
+        info!(
+            "added {} to the scope: the branch needs their results, which are not built yet",
+            meta.added.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    info!("only the scope and what it depends on are visible in the branch");
     info!("enter it with `fm switch {name}` or `fm tui --branch {name}`");
     Ok(ExitCode::SUCCESS)
 }

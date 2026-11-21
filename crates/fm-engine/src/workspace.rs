@@ -163,6 +163,7 @@ pub fn compile(ws: &Workspace) -> Result<Compiled, Vec<fm_lang::Diag>> {
     if let Err(e) = write_graph(ws, &graph) {
         return Err(vec![fm_lang::Diag::error(None, format!("{e:#}"))]);
     }
+    crate::branch::restrict(ws, &mut graph);
     Ok(Compiled {
         graph,
         warnings: out.warnings,
@@ -183,9 +184,12 @@ pub fn write_graph(ws: &Workspace, graph: &Graph) -> anyhow::Result<()> {
 pub fn load_graph(ws: &Workspace) -> anyhow::Result<Option<Graph>> {
     let path = ws.graph_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(Some(
-            Graph::from_text(&text).with_context(|| format!("in {}", path.display()))?,
-        )),
+        Ok(text) => {
+            let mut g =
+                Graph::from_text(&text).with_context(|| format!("in {}", path.display()))?;
+            crate::branch::restrict(ws, &mut g);
+            Ok(Some(g))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }

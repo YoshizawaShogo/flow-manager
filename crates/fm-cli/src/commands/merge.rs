@@ -98,8 +98,8 @@ fn show(ws: &Workspace, name: &str) -> anyhow::Result<ExitCode> {
         if c.conflict {
             notes.push("CONFLICT: also changed in main");
         }
-        if c.frozen {
-            notes.push("frozen in the branch");
+        if c.outside_scope {
+            notes.push("outside the branch scope");
         }
         let notes = if notes.is_empty() {
             String::new()

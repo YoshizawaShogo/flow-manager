@@ -642,7 +642,7 @@ Target other
 }
 
 #[test]
-fn a_branch_freezes_what_its_scope_reads() {
+fn a_branch_is_a_full_copy_and_merges_what_changed() {
     let flow = "\
 Target lib
     Input
@@ -661,51 +661,31 @@ Namespace app:
         Output
             o = out/app.txt
         Run
-            echo built >> app.log
             cat ${c} ${lib} > ${o}
 ";
     let env = setup(flow);
     write(&env, "src/lib.c", "lib\n");
     write(&env, "src/app.c", "app\n");
     write(&env, "shared.h", "h\n");
-    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
-    let state = StateDb::open(&env.ws.state_dir()).unwrap();
-    // lib の出力がまだないので、固められない。作る側をスコープに入れるよう伝える。
-    let err = fm_engine::branch::create(&env.ws, &graph, &state, "dev", &["app".into()])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("out/lib.txt is not built yet (made by lib)"),
-        "{err}"
-    );
-    assert!(err.contains("add lib to the scope"), "{err}");
-    drop(state);
-
+    write(&env, "notes.txt", "untracked\n");
     let (ok, _) = run(&env, &[]);
     assert!(ok);
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
     let state = StateDb::open(&env.ws.state_dir()).unwrap();
     let meta = fm_engine::branch::create(&env.ws, &graph, &state, "dev", &["app".into()]).unwrap();
+    drop(state);
     assert_eq!(meta.targets.iter().collect::<Vec<_>>(), ["app.bin"]);
-    // 外が作るもの・外とも共有しているものは固める。スコープの中だけが使うものは編集できる。
-    assert_eq!(
-        meta.frozen.iter().collect::<Vec<_>>(),
-        ["out/lib.txt", "shared.h"]
-    );
+    // ワークディレクトリを丸ごとコピーする(宣言していないファイルも)。
     let dir = fm_engine::branch::branch_dir(&env.ws, "dev");
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().permissions().mode();
-    assert_eq!(mode("shared.h") & 0o222, 0, "frozen files are read-only");
-    assert_ne!(
-        mode("src/app.c") & 0o200,
-        0,
-        "the scope's own sources are editable"
-    );
+    for f in ["src/lib.c", "notes.txt", "out/lib.txt", "Flowfile"] {
+        assert!(dir.join(f).exists(), "{f} is copied");
+    }
     assert!(
-        !dir.join("src/lib.c").exists(),
-        "what the scope does not need is not copied"
+        !dir.join(".fm/branches").exists(),
+        "the branch does not copy itself"
     );
 
-    // ブランチの中: スコープのものは最新から始まり、外は動かさない。
+    // ブランチの中: 最新から始まり、スコープだけが動く。
     let branch = Env {
         _dir: tempfile::tempdir().unwrap(),
         ws: Workspace::find(&dir, None).unwrap(),
@@ -715,50 +695,56 @@ Namespace app:
     assert_eq!(status_of(&r, "app.bin"), JobStatus::UpToDate);
     assert_eq!(status_of(&r, "lib"), JobStatus::UpToDate);
     write(&branch, "src/app.c", "app v2\n");
+    write(&branch, "notes.txt", "edited in the branch\n");
     let (ok, r) = run(&branch, &[]);
     assert!(ok, "{r:?}");
     assert_eq!(status_of(&r, "app.bin"), JobStatus::Ok);
-    assert_eq!(read(&branch, "out/app.txt"), "app v2\nlib\nh\n");
-    // 本体は変わらない。
-    assert_eq!(read(&env, "out/app.txt"), "app\nlib\nh\n");
+    assert_eq!(
+        read(&env, "out/app.txt"),
+        "app\nlib\nh\n",
+        "main is untouched"
+    );
 
-    // マージ依頼 → 本体で変更を見る → 取り込む。
+    // マージ: ブランチで変わったファイルだけを運ぶ。スコープの外の変更には印が付く。
     use fm_engine::merge::{self, ChangeKind, Status};
-    assert_eq!(merge::status(&env.ws, "dev"), Status::None);
     merge::request(&branch.ws, "faster app").unwrap();
     assert_eq!(merge::status(&env.ws, "dev"), Status::Pending);
     let changes = merge::changes(&env.ws, "dev").unwrap();
-    let paths: Vec<(&str, ChangeKind, bool)> = changes
+    let got: Vec<(&str, ChangeKind, bool, bool)> = changes
         .iter()
-        .map(|c| (c.path.as_str(), c.kind, c.conflict))
+        .map(|c| (c.path.as_str(), c.kind, c.conflict, c.outside_scope))
         .collect();
     assert_eq!(
-        paths,
-        // app.log はブランチでも本体と同じ中身("built")になったので、変更ではない。
+        got,
         [
-            ("out/app.txt", ChangeKind::Modified, false),
-            ("src/app.c", ChangeKind::Modified, false),
+            ("notes.txt", ChangeKind::Modified, false, true),
+            ("out/app.txt", ChangeKind::Modified, false, false),
+            ("src/app.c", ChangeKind::Modified, false, false),
         ]
     );
     let merged = merge::accept(&env.ws, "dev", false).unwrap();
     assert_eq!(merged.kept, ["app.bin"]);
-    assert_eq!(merge::status(&env.ws, "dev"), Status::Accepted);
     assert_eq!(read(&env, "src/app.c"), "app v2\n");
-    // 記録も引き継いだので、本体で作り直さずに最新になる。
+    // 記録を運んだので本体で作り直さずに最新になり、ブランチでのログも本体の履歴に入る。
     let (ok, r) = run(&env, &[]);
     assert!(ok, "{r:?}");
     assert_eq!(status_of(&r, "app.bin"), JobStatus::UpToDate);
+    let imported = fm_engine::history::runs(&env.ws)
+        .into_iter()
+        .filter(|(id, _)| id.ends_with("-dev"))
+        .count();
+    assert_eq!(imported, 2);
     assert!(merge::changes(&env.ws, "dev").unwrap().is_empty());
 
     // 衝突: 同じファイルを本体でも別の中身に変えていたら、上書きを指定しないかぎり取り込まない。
-    write(&branch, "src/app.c", "app v3\n");
-    write(&env, "src/app.c", "app main\n");
+    write(&branch, "src/lib.c", "lib from branch\n");
+    write(&env, "src/lib.c", "lib from main\n");
     merge::request(&branch.ws, "").unwrap();
     let err = merge::accept(&env.ws, "dev", false)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("src/app.c"), "{err}");
-    assert_eq!(read(&env, "src/app.c"), "app main\n");
+    assert!(err.contains("src/lib.c"), "{err}");
+    assert_eq!(read(&env, "src/lib.c"), "lib from main\n");
     merge::reject(&env.ws, "dev").unwrap();
     assert_eq!(merge::status(&env.ws, "dev"), Status::Rejected);
 }
@@ -799,4 +785,64 @@ Target missing
     assert_eq!(status_of(&r, "missing"), JobStatus::Failed);
     assert_eq!(status_of(&r, "late"), JobStatus::Ok);
     assert_eq!(read(&env, "out/late.txt"), "late\n");
+}
+
+#[test]
+fn a_branch_shows_only_its_scope_and_what_it_depends_on() {
+    let flow = "\
+Target lib
+    Output
+        o = out/lib.txt
+    Run
+        echo lib > ${o}
+Target app
+    Input
+        lib = ${lib.o}
+    Output
+        o = out/app.txt
+    Run
+        cat ${lib} > ${o}
+Target after
+    Input
+        app = ${app.o}
+    Run
+        cat ${app}
+Target other
+    Run
+        echo unrelated
+";
+    let env = setup(flow);
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    // lib はまだ作られていないので、ブランチで作れるようにスコープに足す。
+    let meta = fm_engine::branch::create(&env.ws, &graph, &state, "dev", &["app".into()]).unwrap();
+    drop(state);
+    assert_eq!(meta.added.iter().collect::<Vec<_>>(), ["lib"]);
+    assert_eq!(meta.targets.iter().collect::<Vec<_>>(), ["app", "lib"]);
+    // ブランチの中では、スコープと上流だけが見える(下流と関係のないものは隠す)。
+    let branch = Env {
+        _dir: tempfile::tempdir().unwrap(),
+        ws: Workspace::find(&fm_engine::branch::branch_dir(&env.ws, "dev"), None).unwrap(),
+    };
+    let g = compile(&branch.ws)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .graph;
+    let names: Vec<&str> = g.targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["lib", "app"]);
+    let (ok, r) = run(&branch, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "lib"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "app"), JobStatus::Ok);
+    // 隠したものは名前を指定しても動かない。
+    let state = StateDb::open(&branch.ws.state_dir()).unwrap();
+    let err = plan(
+        &branch.ws,
+        &g,
+        &state,
+        &["other".into()],
+        &RunOptions::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown target 'other'"), "{err}");
 }

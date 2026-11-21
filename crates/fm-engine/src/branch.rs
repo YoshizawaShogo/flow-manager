@@ -1,19 +1,20 @@
 //! ブランチ: フローの一部(スコープ)を、本体から切り出して別のディレクトリで開発する。
 //!
 //! ```text
-//! <本体>/.fm/branches/<名前>/            ブランチの中身(本体と同じ並びの、必要なファイルだけ)
-//! <本体>/.fm/branches/<名前>/.fm/branch.json   スコープ・作ったときの本体のハッシュなど
+//! <本体>/.fm/branches/<名前>/                  ブランチの中身(本体のワークディレクトリの丸ごとのコピー)
+//! <本体>/.fm/branches/<名前>/.fm/branch.json   スコープ・作ったときの各ファイルの状態など
 //! ```
 //!
-//! 作るときに、スコープが必要とする入力をすべて「固める」(その時点の中身でコピーする)。
-//! 規則は 1 つ: **スコープの中だけが使うファイルは編集でき、スコープの外が作るファイルと、
-//! 外とも共有しているファイルは読み取り専用**。まだ作られていない入力があれば、作る側の
-//! ターゲットもスコープに入れるよう伝えて失敗する。ブランチの中では、スコープの
-//! ターゲットだけが動き、外のものは固めた結果をそのまま使う。
+//! 作るときは、ワークディレクトリを丸ごとコピーする(対応していれば中身を複製しない reflink)。
+//! どのファイルが要るかを入出力の宣言から求めることはしない(試行錯誤で変わるため)。代わりに
+//! 各ファイルの (mtime, サイズ) を「作ったときの状態」として覚えておき、取り込むときに、
+//! ブランチで実際に変わったファイルを運ぶ(`merge` を参照)。ワークディレクトリの外は、
+//! 本体とブランチが同じものを読むので、コピーも取り込みもしない。
 //!
+//! ブランチの中では、スコープのターゲットだけが動き、外のものは今の結果をそのまま使う。
 //! 書き込めるかどうかは Linux の権限そのもの(ブランチのディレクトリは作った人だけが書ける)。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -23,7 +24,7 @@ use anyhow::Context as _;
 use fm_graph::Graph;
 use serde::{Deserialize, Serialize};
 
-use crate::hash::{HashCache, now_ms};
+use crate::hash::now_ms;
 use crate::state::StateDb;
 use crate::workspace::Workspace;
 
@@ -37,22 +38,32 @@ pub struct BranchMeta {
     pub targets: BTreeSet<String>,
     pub created_ms: u64,
     pub owner_uid: u32,
-    /// コピーしたファイルの、作ったときの本体での中身のハッシュ(衝突を見つけるため)。
-    pub base: BTreeMap<String, String>,
-    /// 読み取り専用で固めたファイル。
-    pub frozen: BTreeSet<String>,
+    /// 作ったときの、各ファイルの (mtime ナノ秒, サイズ)。取り込むときに、どちらで変わったかを
+    /// これと比べて見つける。
+    pub base: BTreeMap<String, (i64, u64)>,
+    /// 指定したスコープの上流で、作るときにまだ結果がなかったので、スコープに足したターゲット。
+    #[serde(default)]
+    pub added: BTreeSet<String>,
 }
 
-/// ブランチを作る前の計画。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BranchPlan {
-    pub targets: BTreeSet<String>,
-    /// スコープの中だけが使うソースと、Flowfile などの記述(編集できる)。
-    pub editable: BTreeSet<String>,
-    /// スコープの外が作るファイルと、外とも共有しているファイル(読み取り専用)。
-    pub frozen: BTreeSet<String>,
-    /// スコープの出力(あればコピーする。最新の状態から始められるように)。
-    pub outputs: BTreeSet<String>,
+/// ブランチの中では、スコープとその上流(スコープが入力に使うものを作るターゲット)だけを見せる。
+/// 下流や関係のないターゲットは隠す(意図せず実行しないように)。上流は動かさず、今の結果を使う。
+pub fn restrict(ws: &Workspace, graph: &mut Graph) {
+    let Some(b) = current(ws) else {
+        return;
+    };
+    let names: Vec<String> = b
+        .targets
+        .iter()
+        .filter(|t| graph.target(t).is_some())
+        .cloned()
+        .collect();
+    let keep = if names.is_empty() {
+        BTreeSet::new()
+    } else {
+        graph.closure(&names).unwrap_or_default()
+    };
+    graph.targets.retain(|t| keep.contains(&t.name));
 }
 
 pub fn branches_dir(ws: &Workspace) -> PathBuf {
@@ -139,102 +150,8 @@ pub fn scope_targets(graph: &Graph, scope: &[String]) -> anyhow::Result<BTreeSet
     Ok(out)
 }
 
-/// ターゲットが読むファイル(宣言した入力だけ)。
-fn reads(graph: &Graph, _state: &StateDb, name: &str) -> BTreeSet<String> {
-    graph
-        .target(name)
-        .map(|t| t.inputs.iter().map(|(_, p)| p.clone()).collect())
-        .unwrap_or_default()
-}
-
-/// どのファイルを固め、どれを編集できるようにするかを決める。足りない入力があれば、
-/// 作る側のターゲットを挙げて失敗する。
-pub fn plan(
-    ws: &Workspace,
-    graph: &Graph,
-    state: &StateDb,
-    scope: &[String],
-) -> anyhow::Result<BranchPlan> {
-    let targets = scope_targets(graph, scope)?;
-    let mut producer: HashMap<&str, &str> = HashMap::new();
-    for t in &graph.targets {
-        for (_, o) in &t.outputs {
-            producer.insert(o.as_str(), t.name.as_str());
-        }
-    }
-    // ファイルごとの、読むターゲット(共有されているかを見る)。
-    let mut readers: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for t in &graph.targets {
-        for p in reads(graph, state, &t.name) {
-            readers.entry(p).or_default().insert(t.name.clone());
-        }
-    }
-    let mut p = BranchPlan {
-        targets: targets.clone(),
-        ..BranchPlan::default()
-    };
-    let mut not_built: BTreeMap<String, String> = BTreeMap::new();
-    let mut missing: BTreeSet<String> = BTreeSet::new();
-    for name in &targets {
-        for path in reads(graph, state, name) {
-            if path.starts_with('/') {
-                // ワークディレクトリの外(ツールなど)はそのまま見える。
-                continue;
-            }
-            match producer.get(path.as_str()) {
-                Some(by) if targets.contains(*by) => {}
-                Some(by) => {
-                    if ws.view(&path).exists() {
-                        p.frozen.insert(path);
-                    } else {
-                        not_built.insert(path, (*by).to_string());
-                    }
-                }
-                None => {
-                    if !ws.view(&path).exists() {
-                        missing.insert(path);
-                    } else if readers
-                        .get(&path)
-                        .is_some_and(|r| r.iter().all(|t| targets.contains(t)))
-                    {
-                        p.editable.insert(path);
-                    } else {
-                        p.frozen.insert(path);
-                    }
-                }
-            }
-        }
-        if let Some(t) = graph.target(name) {
-            p.outputs.extend(t.outputs.iter().map(|(_, o)| o.clone()));
-        }
-    }
-    for s in &graph.sources {
-        p.editable.insert(s.path.clone());
-    }
-    if !not_built.is_empty() || !missing.is_empty() {
-        let mut msg = String::from("cannot freeze the inputs of the branch:");
-        let mut add: BTreeSet<&str> = BTreeSet::new();
-        for (path, by) in &not_built {
-            msg.push_str(&format!("\n  {path} is not built yet (made by {by})"));
-            add.insert(by);
-        }
-        for path in &missing {
-            msg.push_str(&format!("\n  {path} does not exist and no target makes it"));
-        }
-        if !add.is_empty() {
-            msg.push_str(&format!(
-                "\nadd {} to the scope, or build {} first",
-                add.iter().copied().collect::<Vec<_>>().join(", "),
-                if add.len() == 1 { "it" } else { "them" }
-            ));
-        }
-        anyhow::bail!(msg);
-    }
-    Ok(p)
-}
-
-/// ブランチを作る。本体の必要なファイルを `.fm/branches/<名前>/` にコピーし、固めるものは
-/// 読み取り専用にする。スコープのターゲットの記録も引き継ぐので、最新の状態から始まる。
+/// ブランチを作る。ワークディレクトリを `.fm/branches/<名前>/` に丸ごとコピーし、ジョブの記録も
+/// 引き継ぐ(最新の状態から始まる)。
 pub fn create(
     ws: &Workspace,
     graph: &Graph,
@@ -253,7 +170,21 @@ pub fn create(
         current(ws).is_none(),
         "make branches from the main work directory"
     );
-    let plan = plan(ws, graph, state, scope)?;
+    let mut targets = scope_targets(graph, scope)?;
+    // 上流でまだ結果がない(作られていない・出力がない)ものは、ブランチで作れるようにスコープに足す。
+    let names: Vec<String> = targets.iter().cloned().collect();
+    let mut added = BTreeSet::new();
+    for up in graph.closure(&names).unwrap_or_default() {
+        let Some(t) = graph.target(&up) else { continue };
+        if targets.contains(&up) || t.run.is_empty() {
+            continue;
+        }
+        let built = state.get(&up).is_some() && t.outputs.iter().all(|(_, o)| ws.view(o).exists());
+        if !built {
+            added.insert(up);
+        }
+    }
+    targets.extend(added.iter().cloned());
     let dir = branch_dir(ws, name);
     anyhow::ensure!(!dir.exists(), "branch {name} already exists");
     // 作った人だけが書ける(ほかの人は読めるので、マージの確認はできる)。
@@ -262,50 +193,59 @@ pub fn create(
         .mode(0o755)
         .create(dir.join(".fm").join("main"))
         .with_context(|| format!("cannot create {}", dir.display()))?;
-    let cache = HashCache::new(state.known_sigs(&ws.root));
     let mut base = BTreeMap::new();
-    let copy = |rel: &str, read_only: bool, base: &mut BTreeMap<String, String>| {
-        let src = ws.view(rel);
-        let Ok(Some(sig)) = cache.sig(&src) else {
-            return Ok::<(), anyhow::Error>(());
-        };
-        copy_path(&src, &dir.join(rel), read_only)
-            .with_context(|| format!("cannot copy {rel} into the branch"))?;
-        base.insert(rel.to_string(), sig.hash);
-        Ok(())
-    };
-    for f in &plan.editable {
-        copy(f, false, &mut base)?;
-    }
-    for f in &plan.outputs {
-        copy(f, false, &mut base)?;
-    }
-    for f in &plan.frozen {
-        copy(f, true, &mut base)?;
-    }
-    // スコープのターゲットの記録を引き継ぐ。
+    copy_tree(&ws.root, &dir, Path::new(""), &mut base)
+        .with_context(|| format!("cannot copy the work directory into branch {name}"))?;
+    // 中間表現も引き継ぐ(すぐに使えるように。ブランチで Flowfile を変えれば作り直す)。
+    let _ = fs::copy(ws.graph_path(), dir.join(".fm").join("graph"));
     let mut bstate = StateDb::open(&dir.join(".fm"))?;
-    for t in &plan.targets {
-        if let Some(r) = state.get(t) {
-            bstate.put(t, r.clone())?;
-        }
+    for (t, r) in state.records() {
+        bstate.put(t, r.clone())?;
     }
     let meta = BranchMeta {
         name: name.to_string(),
         scope: scope.to_vec(),
-        targets: plan.targets,
+        targets,
         created_ms: now_ms(),
         owner_uid: rustix::process::getuid().as_raw(),
         base,
-        frozen: plan.frozen,
+        added,
     };
     fs::write(meta_path(&dir), serde_json::to_string_pretty(&meta)?)?;
     Ok(meta)
 }
 
+/// `src/rel` の中身を `dst/rel` にコピーし、各ファイルの (mtime, サイズ) を `base` に入れる。
+/// 先頭の `.fm`(fm の状態とブランチ自身)は飛ばす。
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    rel: &Path,
+    base: &mut BTreeMap<String, (i64, u64)>,
+) -> io::Result<()> {
+    for e in fs::read_dir(src.join(rel))? {
+        let e = e?;
+        let r = rel.join(e.file_name());
+        if r == Path::new(".fm") {
+            continue;
+        }
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            fs::create_dir_all(dst.join(&r))?;
+            copy_tree(src, dst, &r, base)?;
+        } else if ft.is_file() || ft.is_symlink() {
+            copy_path(&src.join(&r), &dst.join(&r))?;
+            if let Some((mtime, size, false)) = crate::hash::stat(&src.join(&r))? {
+                base.insert(r.to_string_lossy().into_owned(), (mtime, size));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ファイル(かディレクトリ)を、権限と更新時刻を保ったままコピーする。ファイルシステムが
 /// 対応していれば、中身を複製しない高速コピー(reflink)を使う。
-pub fn copy_path(src: &Path, dst: &Path, read_only: bool) -> io::Result<()> {
+pub fn copy_path(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -319,13 +259,13 @@ pub fn copy_path(src: &Path, dst: &Path, read_only: bool) -> io::Result<()> {
         fs::create_dir_all(dst)?;
         for e in fs::read_dir(src)? {
             let e = e?;
-            copy_path(&e.path(), &dst.join(e.file_name()), read_only)?;
+            copy_path(&e.path(), &dst.join(e.file_name()))?;
         }
         return Ok(());
     }
     let from = File::open(src)?;
     if dst.exists() {
-        // 読み取り専用で置いたものを上書きできるように。
+        // 読み取り専用のものも上書きできるように。
         let mut p = fs::metadata(dst)?.permissions();
         p.set_mode(p.mode() | 0o200);
         fs::set_permissions(dst, p)?;
@@ -335,10 +275,7 @@ pub fn copy_path(src: &Path, dst: &Path, read_only: bool) -> io::Result<()> {
         io::copy(&mut &from, &mut &to)?;
     }
     to.set_modified(meta.modified()?)?;
-    let mut mode = meta.permissions().mode() & 0o7777;
-    if read_only {
-        mode &= !0o222;
-    }
+    let mode = meta.permissions().mode() & 0o7777;
     fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
     Ok(())
 }

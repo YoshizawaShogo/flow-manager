@@ -2068,7 +2068,7 @@ mod tests {
                 path: "stats/main.c".into(),
                 kind: ChangeKind::Modified,
                 conflict,
-                frozen: false,
+                outside_scope: false,
             }],
         };
         a.branches = vec![row(false)];

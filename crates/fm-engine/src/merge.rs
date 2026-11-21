@@ -5,13 +5,16 @@
 //! <本体>/.fm/merges/<ブランチ>.json  本体の判断(取り込んだ・断った。本体の持ち主が書く)
 //! ```
 //!
-//! 変更は、その場で 3 つを比べて決める: 作ったときの本体(base)・ブランチ・今の本体。
-//! - ブランチと今の本体が同じ → 何もしない
+//! 変更は、その場で 3 つを比べて決める: 作ったときの状態(base)・ブランチ・今の本体。
+//! - ブランチで (mtime, サイズ) が base から変わっていなければ → 何もしない
+//! - ブランチと今の本体の中身が同じ → 何もしない
 //! - 今の本体が base のまま → ブランチの変更を取り込める
 //! - それ以外(両方が別々に変えた) → 衝突
 //!
-//! 取り込むときは、スコープのジョブの記録も引き継ぐ。ただし、記録にある入出力が取り込んだ後の
-//! 本体と全部一致するものだけ(本体で作り直さずに最新になる)。一致しなければ、本体で作り直す。
+//! スコープのジョブが宣言していないファイルの変更には「スコープの外」と印を付ける(取り込むかは
+//! 本体の側が決める)。取り込むときは、ブランチでの実行の履歴(ログ)と、スコープのジョブの記録も
+//! 運ぶ。記録は、その入出力が取り込んだ後の本体と全部一致するものだけ(本体で作り直さずに最新に
+//! なる)。一致しなければ、本体で作り直す。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -54,8 +57,8 @@ pub struct Change {
     pub kind: ChangeKind,
     /// 本体でも、作ったときから別の中身に変わっている。
     pub conflict: bool,
-    /// 固めた(読み取り専用の)ファイル。スコープの外のものなので、取り込むかは慎重に。
-    pub frozen: bool,
+    /// スコープのジョブが宣言していないファイル(取り込むかは慎重に)。
+    pub outside_scope: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,20 +146,41 @@ pub fn changes(ws: &Workspace, name: &str) -> anyhow::Result<Vec<Change>> {
     let Some(meta) = branch::read_meta(&dir) else {
         anyhow::bail!("no branch named {name}");
     };
-    let main_state = StateDb::open(&ws.state_dir())?;
-    let main_cache = HashCache::new(main_state.known_sigs(&ws.root));
+    // スコープのジョブが宣言している入出力(ブランチの中間表現から。なければ本体の)。
+    let graph = std::fs::read_to_string(dir.join(".fm").join("graph"))
+        .ok()
+        .and_then(|t| fm_graph::Graph::from_text(&t).ok())
+        .or_else(|| crate::workspace::load_graph(ws).ok().flatten());
+    let scope_files: BTreeSet<String> = graph
+        .iter()
+        .flat_map(|g| g.targets.iter())
+        .filter(|t| meta.targets.contains(&t.name))
+        .flat_map(|t| t.inputs.iter().chain(&t.outputs).map(|(_, p)| p.clone()))
+        .collect();
     // ブランチは他人のものかもしれないので、読むだけにする(ロックも作らない)。
-    let branch_cache = HashCache::new(Vec::new());
-    let hash = |cache: &HashCache, p: &Path| cache.sig(p).ok().flatten().map(|s| s.hash);
+    let cache = HashCache::new(Vec::new());
+    let stat = |p: &Path| match crate::hash::stat(p) {
+        Ok(Some((m, sz, false))) => Some((m, sz)),
+        _ => None,
+    };
+    let same_content = |a: &Path, b: &Path| match (cache.sig(a), cache.sig(b)) {
+        (Ok(Some(x)), Ok(Some(y))) => x.hash == y.hash,
+        (Ok(None), Ok(None)) => true,
+        _ => false,
+    };
     let mut paths = branch_files(&dir);
     paths.extend(meta.base.keys().cloned());
     let mut out = Vec::new();
     for path in paths {
-        let base = meta.base.get(&path).cloned();
-        let theirs = hash(&branch_cache, &dir.join(&path));
-        let ours = hash(&main_cache, &ws.root.join(&path));
-        if theirs == ours || theirs == base {
-            // 本体がすでに同じ中身か、ブランチでは変えていない。
+        let base = meta.base.get(&path).copied();
+        let (theirs_path, ours_path) = (dir.join(&path), ws.root.join(&path));
+        let theirs = stat(&theirs_path);
+        if theirs == base {
+            // ブランチでは変えていない。
+            continue;
+        }
+        if same_content(&theirs_path, &ours_path) {
+            // 本体がすでに同じ中身。
             continue;
         }
         let kind = match (&base, &theirs) {
@@ -165,8 +189,8 @@ pub fn changes(ws: &Workspace, name: &str) -> anyhow::Result<Vec<Change>> {
             (Some(_), Some(_)) => ChangeKind::Modified,
         };
         out.push(Change {
-            conflict: ours != base,
-            frozen: meta.frozen.contains(&path),
+            conflict: stat(&ours_path) != base,
+            outside_scope: !scope_files.contains(&path),
             path,
             kind,
         });
@@ -212,12 +236,7 @@ pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Mer
                 let _ = fs::remove_file(&dst);
             }
             ChangeKind::Added | ChangeKind::Modified => {
-                branch::copy_path(&dir.join(&c.path), &dst, false)?;
-                // 固めたものも、本体では普通のファイルに戻す。
-                use std::os::unix::fs::PermissionsExt as _;
-                let mut p = fs::metadata(&dst)?.permissions();
-                p.set_mode(p.mode() | 0o200);
-                fs::set_permissions(&dst, p)?;
+                branch::copy_path(&dir.join(&c.path), &dst)?;
             }
         }
     }
@@ -242,11 +261,26 @@ pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Mer
             kept.push(t.clone());
         }
     }
+    import_runs(ws, &dir, &meta)?;
     decide(ws, name, &req, true)?;
     Ok(Merged {
         files: list.len(),
         kept,
     })
+}
+
+/// ブランチで行った実行の履歴(ジョブの結果とログ)を、本体の履歴に運ぶ
+/// (`<実行の ID>-<ブランチ>` という名前で。運び済みのものは飛ばす)。
+fn import_runs(ws: &Workspace, dir: &Path, meta: &BranchMeta) -> anyhow::Result<()> {
+    let main_runs = ws.runs_dir();
+    fs::create_dir_all(&main_runs)?;
+    for (id, path) in crate::history::runs_in(&dir.join(".fm").join("runs")) {
+        let dst = main_runs.join(format!("{id}-{}", meta.name));
+        if !dst.exists() {
+            branch::copy_path(&path, &dst)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn reject(ws: &Workspace, name: &str) -> anyhow::Result<()> {

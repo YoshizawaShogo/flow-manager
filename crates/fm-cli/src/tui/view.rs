@@ -1121,9 +1121,9 @@ fn branch_lines(app: &App) -> Vec<Row> {
                     Style::new().fg(Color::Red),
                 ));
             }
-            if c.frozen {
+            if c.outside_scope {
                 spans.push(Span::styled(
-                    "  (frozen in the branch)",
+                    "  (outside the branch scope)",
                     Style::new().fg(Color::Yellow),
                 ));
             }
