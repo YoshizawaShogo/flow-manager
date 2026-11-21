@@ -71,6 +71,12 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     let mut app = App::new(Vec::new(), tz_offset());
     apply_graph(&mut app, &graph);
     load_history(&ws, &mut app);
+    app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
+    app.branches = load_branches(&ws);
+    // 本体でブランチがあれば、どれを開くか選べるように Branches タブから始める。
+    if app.branch.is_none() && !app.branches.is_empty() {
+        app.right = app::Right::Branches;
+    }
     let stale = fm_engine::stale_reasons(&ws, &graph);
     if !stale.is_empty() {
         app.notify(
@@ -167,6 +173,13 @@ fn event_loop(
         }
         let mut done = app.quit;
         for e in effects {
+            if let Effect::SwitchBranch(name) = &e {
+                switch_branch(terminal, paused, app, name);
+                for e in [Effect::Reload, Effect::LoadBranches] {
+                    execute_effect(e, app, tx, ws, &mut link);
+                }
+                continue;
+            }
             if let Effect::Open(o) = e {
                 open_external(terminal, paused, app, ws, &o);
                 // 編集したなら、すぐに確かめ直す。
@@ -202,7 +215,45 @@ fn execute_effect(
     match e {
         Effect::Quit => return true,
         // 端末を渡す必要があるので、event_loop で扱う。
-        Effect::Open(_) => {}
+        Effect::Open(_) | Effect::SwitchBranch(_) => {}
+        Effect::LoadBranches => app.branches = load_branches(ws),
+        Effect::MergeRequest => {
+            match fm_engine::merge::request(ws, "") {
+                Ok(b) => {
+                    app.message = Some(format!(
+                        "asked the main work directory to merge branch {}",
+                        b.name
+                    ));
+                }
+                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
+        Effect::MergeAccept { name, overwrite } => {
+            match fm_engine::merge::accept(ws, &name, overwrite) {
+                Ok(m) => {
+                    app.notify(
+                        Level::Info,
+                        None,
+                        format!(
+                            "merged branch {name}: {} file(s); {} job(s) up to date without rerunning",
+                            m.files,
+                            m.kept.len()
+                        ),
+                    );
+                    execute_effect(Effect::Reload, app, tx, ws, link);
+                }
+                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
+        Effect::MergeReject(name) => {
+            match fm_engine::merge::reject(ws, &name) {
+                Ok(()) => app.message = Some(format!("declined the merge request of {name}")),
+                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
         Effect::Reload => {
             match fm_engine::load_or_compile(ws) {
                 Ok((g, _)) => {
@@ -502,6 +553,90 @@ const INPUT_POLL: Duration = Duration::from_millis(50);
 ///
 /// 編集は `$VISUAL`、`$EDITOR`、`vi` の順、読むのは `$PAGER`、`less` の順に使う。
 /// 定義を編集したら、`fm build` をやり直す。
+/// Branches タブに出すブランチ。本体なら全部(取り込むと変わるファイルも)、ブランチの中なら自分だけ。
+fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
+    use fm_engine::{branch, merge};
+    if let Some(b) = branch::current(ws) {
+        let asked = std::fs::read_to_string(ws.fm_dir().join("request.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<merge::Request>(&t).ok());
+        return vec![app::BranchRow {
+            name: b.name,
+            owner: String::new(),
+            scope: b.scope.join(" "),
+            status: merge::Status::None,
+            message: asked
+                .as_ref()
+                .map(|r| r.message.clone())
+                .unwrap_or_default(),
+            asked_ms: asked.map(|r| r.created_ms),
+            changes: Vec::new(),
+        }];
+    }
+    branch::list(ws)
+        .into_iter()
+        .map(|b| {
+            let req = merge::read_request(ws, &b.name);
+            app::BranchRow {
+                owner: crate::commands::branch_owner(b.owner_uid),
+                scope: b.scope.join(" "),
+                status: merge::status(ws, &b.name),
+                message: req.as_ref().map(|r| r.message.clone()).unwrap_or_default(),
+                asked_ms: req.map(|r| r.created_ms),
+                changes: merge::changes(ws, &b.name).unwrap_or_default(),
+                name: b.name,
+            }
+        })
+        .collect()
+}
+
+/// 端末を外のプログラムに渡し、終わったら TUI に戻す(その間はキー入力を読まない)。
+fn hand_over(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    paused.store(true, Ordering::SeqCst);
+    std::thread::sleep(INPUT_POLL * 2);
+    let mut out = std::io::stdout();
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    let status = cmd.status();
+    let _ = ratatui::crossterm::terminal::enable_raw_mode();
+    let _ = execute!(
+        out,
+        ratatui::crossterm::terminal::EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    );
+    let _ = terminal.clear();
+    paused.store(false, Ordering::SeqCst);
+    status
+}
+
+/// ブランチの TUI を開く。閉じると、この(本体の)TUI に戻る。
+fn switch_branch(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    app: &mut App,
+    name: &str,
+) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            app.message = Some(format!("cannot find fm: {e}"));
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["tui", "--branch", name]);
+    match hand_over(terminal, paused, &mut cmd) {
+        Ok(s) if s.success() => app.message = Some(format!("back from branch {name}")),
+        Ok(s) => app.message = Some(format!("branch {name} exited with {s}")),
+        Err(e) => app.message = Some(format!("cannot open branch {name}: {e}")),
+    }
+}
+
 fn open_external(
     terminal: &mut ratatui::DefaultTerminal,
     paused: &AtomicBool,
@@ -525,11 +660,6 @@ fn open_external(
         app.message = Some(format!("{file} has not been made yet"));
         return;
     }
-    paused.store(true, Ordering::SeqCst);
-    std::thread::sleep(INPUT_POLL * 2);
-    let mut out = std::io::stdout();
-    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
-    ratatui::restore();
     // 変数には引数を含めてよい(`code -w` など)ので、シェルに分けてもらう。
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c")
@@ -540,17 +670,7 @@ fn open_external(
         cmd.arg(format!("+{n}"));
     }
     cmd.arg(file);
-    let status = cmd.status();
-    let _ = ratatui::crossterm::terminal::enable_raw_mode();
-    let _ = execute!(
-        out,
-        ratatui::crossterm::terminal::EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    );
-    let _ = terminal.clear();
-    paused.store(false, Ordering::SeqCst);
-    match status {
+    match hand_over(terminal, paused, &mut cmd) {
         Ok(s) if s.success() => {}
         Ok(s) => app.message = Some(format!("{program} exited with {s}")),
         Err(e) => {

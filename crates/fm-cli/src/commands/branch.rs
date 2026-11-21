@@ -124,7 +124,7 @@ pub fn switch(
 }
 
 /// uid の名前(/etc/passwd から。分からなければ数字)。
-fn user_name(uid: u32) -> String {
+pub fn user_name(uid: u32) -> String {
     std::fs::read_to_string("/etc/passwd")
         .ok()
         .and_then(|t| {

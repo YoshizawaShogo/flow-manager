@@ -70,6 +70,11 @@ pub fn session_options(
     Ok(opts)
 }
 
+/// ブランチの持ち主の名前。
+pub fn branch_owner(uid: u32) -> String {
+    branch::user_name(uid)
+}
+
 pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
     let ctx = Ctx { cli };
     match &cli.command {

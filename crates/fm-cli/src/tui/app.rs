@@ -41,6 +41,21 @@ pub enum Right {
     Params,
     /// 状態の記号の凡例と、キー操作の一覧。
     Help,
+    /// ブランチ: 開く(切り替える)・マージを依頼する・本体で取り込むか決める。
+    Branches,
+}
+
+/// Branches タブの 1 つのブランチ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRow {
+    pub name: String,
+    pub owner: String,
+    pub scope: String,
+    pub status: fm_engine::merge::Status,
+    pub message: String,
+    pub asked_ms: Option<u64>,
+    /// 取り込むと変わるファイル(本体で見たときだけ)。
+    pub changes: Vec<fm_engine::merge::Change>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,6 +169,18 @@ pub enum Effect {
     Open(Open),
     /// どのジョブが最新でないかを確かめる(結果は `AppEvent::Outdated`)。
     CheckOutdated,
+    /// ブランチの一覧を読み直す。
+    LoadBranches,
+    /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
+    SwitchBranch(String),
+    /// ブランチの中から、本体にマージを依頼する。
+    MergeRequest,
+    /// 本体で、ブランチの変更を取り込む(`overwrite` なら衝突したファイルもブランチの中身にする)。
+    MergeAccept {
+        name: String,
+        overwrite: bool,
+    },
+    MergeReject(String),
     /// 読み直す: Flowfile が変わっていれば `fm build` し、値の一覧と ↻ も新しくする。
     Reload,
     Quit,
@@ -206,6 +233,9 @@ pub struct App {
     pub tick: u64,
     pub message: Option<String>,
     pub confirm: Option<Confirm>,
+    /// ブランチの中で動いているなら、その名前。
+    pub branch: Option<String>,
+    pub branches: Vec<BranchRow>,
     /// 今実行したら動くジョブと、その理由(入力・コマンドが変わった、上流が動く)。
     /// 実行していない間に確かめ直す。
     pub outdated: BTreeMap<String, String>,
@@ -261,6 +291,8 @@ impl App {
             tick: 0,
             message: None,
             confirm: None,
+            branch: None,
+            branches: Vec::new(),
             outdated: BTreeMap::new(),
             last_ran: HashMap::new(),
             checking: false,
@@ -750,7 +782,7 @@ impl App {
                         }));
                     }
                 }
-                Right::Target | Right::Help => self.focus = Focus::Tree,
+                Right::Target | Right::Help | Right::Branches => self.focus = Focus::Tree,
             }
             return;
         }
@@ -910,7 +942,8 @@ impl App {
 
     /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
     pub fn page_len(&self) -> Option<usize> {
-        matches!(self.right, Right::Target | Right::Help).then(|| view::page_rows(self).len())
+        matches!(self.right, Right::Target | Right::Help | Right::Branches)
+            .then(|| view::page_rows(self).len())
     }
 
     fn confirm_run(&mut self, fx: &mut Vec<Effect>) {
@@ -1155,6 +1188,12 @@ impl App {
                 self.log_scroll = 0;
                 self.page_scroll = 0;
             }
+            Right::Branches => {
+                self.right = tab;
+                self.focus = Focus::Tree;
+                self.page_scroll = 0;
+                fx.push(Effect::LoadBranches);
+            }
             Right::Params => {
                 self.right = Right::Params;
                 self.focus = Focus::Terminal;
@@ -1263,12 +1302,12 @@ impl App {
                                 }
                             }
                         }
-                        Right::Target => {
-                            // Input・Output・定義の場所の行は、クリックで開く。
+                        Right::Target | Right::Branches => {
+                            // 行に結びついた操作(ファイルを開く・ブランチの操作)をする。
                             let row =
                                 usize::from(y.saturating_sub(a.right.y + 1)) + self.page_scroll;
-                            if let Some((_, Some(o))) = view::page_rows(self).into_iter().nth(row) {
-                                fx.push(Effect::Open(o));
+                            if let Some((_, Some(e))) = view::page_rows(self).into_iter().nth(row) {
+                                fx.push(e);
                             }
                         }
                         Right::Help => {}
@@ -1918,6 +1957,69 @@ mod tests {
         a.waiting_input.insert("rtl.b".into());
         assert_eq!(a.shown("rtl.b"), Shown::Input);
         assert_eq!(a.summary(&rtl).2, Shown::Input);
+    }
+
+    #[test]
+    fn branch_buttons_do_what_they_say() {
+        use fm_engine::merge::{Change, ChangeKind, Status};
+        let mut a = app();
+        a.right = Right::Branches;
+        let row = |conflict| BranchRow {
+            name: "dev".into(),
+            owner: "me".into(),
+            scope: "stats".into(),
+            status: Status::Pending,
+            message: "faster".into(),
+            asked_ms: Some(0),
+            changes: vec![Change {
+                path: "stats/main.c".into(),
+                kind: ChangeKind::Modified,
+                conflict,
+                frozen: false,
+            }],
+        };
+        a.branches = vec![row(false)];
+        let right = view::areas(&a).right;
+        let click_on = |a: &mut App, text: &str| {
+            let rows = view::page_rows(a);
+            let i = rows
+                .iter()
+                .position(|(l, _)| l.to_string().contains(text))
+                .unwrap_or_else(|| panic!("no row with {text}"));
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 4,
+                row: right.y + 1 + u16::try_from(i).unwrap(),
+                modifiers: KeyModifiers::NONE,
+            })))
+        };
+        assert_eq!(
+            click_on(&mut a, "Open this branch"),
+            vec![Effect::SwitchBranch("dev".into())]
+        );
+        assert_eq!(
+            click_on(&mut a, "Accept (1 file(s))"),
+            vec![Effect::MergeAccept {
+                name: "dev".into(),
+                overwrite: false
+            }]
+        );
+        assert_eq!(
+            click_on(&mut a, "Reject"),
+            vec![Effect::MergeReject("dev".into())]
+        );
+        // 衝突があると、上書きして取り込むボタンになる。
+        a.branches = vec![row(true)];
+        assert_eq!(
+            click_on(&mut a, "overwriting 1 conflicting"),
+            vec![Effect::MergeAccept {
+                name: "dev".into(),
+                overwrite: true
+            }]
+        );
+        // ブランチの中では、依頼のボタンだけ。
+        a.branch = Some("dev".into());
+        assert_eq!(click_on(&mut a, "Ask the main"), vec![Effect::MergeRequest]);
     }
 
     #[test]
