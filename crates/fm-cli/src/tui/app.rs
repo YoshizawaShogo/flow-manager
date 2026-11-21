@@ -72,6 +72,37 @@ pub struct Confirm {
     pub changed: BTreeMap<String, String>,
 }
 
+/// ジョブの、画面に出す状態。記号・色・所要時間の欄・行の明るさ・階層のまとめは、すべてこれ 1 つで決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// 標準入力を待っている。
+    Input,
+    /// 今回の実行の状態か、前回の結果。
+    Status(JobStatus),
+    /// 前回は成功したが、そのあとで入力・コマンドが変わった(または上流が動く)。次の実行で動く。
+    Changed,
+    /// 結果がない(一度も実行していない)。
+    Unknown,
+}
+
+impl Shown {
+    /// 階層のまとめで、どれを代表にするか(大きいほど目立たせる)。
+    fn rank(self) -> u8 {
+        match self {
+            Shown::Input => 9,
+            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 8,
+            Shown::Status(JobStatus::Running) => 7,
+            Shown::Status(JobStatus::Queued) => 6,
+            Shown::Status(JobStatus::Waiting) => 5,
+            Shown::Status(JobStatus::Skipped) => 4,
+            Shown::Changed => 3,
+            Shown::Unknown => 2,
+            Shown::Status(JobStatus::Ok) => 1,
+            Shown::Status(JobStatus::UpToDate) => 0,
+        }
+    }
+}
+
 /// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Open {
@@ -254,28 +285,37 @@ impl App {
     }
 
     /// ノード配下のターゲットの状態をまとめる: (完了数, 総数, 代表の状態)。
-    pub fn summary(&self, node: &TreeNode) -> (usize, usize, JobStatus) {
+    /// ジョブの、画面に出す状態。失敗などの結果は「変わった」より優先する(失敗したものは、
+    /// どのみち次の実行で動くので)。「変わった」は、前回成功したものにだけ出す。
+    pub fn shown(&self, name: &str) -> Shown {
+        if self.waiting_input.contains(name) {
+            return Shown::Input;
+        }
+        match self.status.get(name).copied() {
+            Some(s @ (JobStatus::Ok | JobStatus::UpToDate)) => {
+                if self.outdated_reason(name).is_some() {
+                    Shown::Changed
+                } else {
+                    Shown::Status(s)
+                }
+            }
+            Some(s) => Shown::Status(s),
+            None => Shown::Unknown,
+        }
+    }
+
+    /// ノード配下のジョブのまとめ: (完了数, 総数, 代表の状態)。代表は `Shown::rank` のいちばん大きいもの。
+    pub fn summary(&self, node: &TreeNode) -> (usize, usize, Shown) {
         let targets = node.targets();
-        let statuses: Vec<JobStatus> = targets.iter().map(|t| self.status_of(t)).collect();
-        let done = statuses.iter().filter(|s| s.is_done()).count();
-        let rep = if statuses
+        let done = targets
             .iter()
-            .any(|s| matches!(s, JobStatus::Failed | JobStatus::Cancelled))
-        {
-            JobStatus::Failed
-        } else if statuses.contains(&JobStatus::Running) {
-            JobStatus::Running
-        } else if statuses.contains(&JobStatus::Queued) {
-            JobStatus::Queued
-        } else if done == statuses.len() && statuses.iter().all(|s| *s == JobStatus::UpToDate) {
-            JobStatus::UpToDate
-        } else if done == statuses.len() && statuses.contains(&JobStatus::Skipped) {
-            JobStatus::Skipped
-        } else if done == statuses.len() && done > 0 {
-            JobStatus::Ok
-        } else {
-            JobStatus::Waiting
-        };
+            .filter(|t| self.status_of(t).is_done())
+            .count();
+        let rep = targets
+            .iter()
+            .map(|t| self.shown(t))
+            .max_by_key(|s| s.rank())
+            .unwrap_or(Shown::Unknown);
         (done, targets.len(), rep)
     }
 
@@ -288,7 +328,9 @@ impl App {
             return true;
         }
         let (done, total, rep) = self.summary(node);
-        !(done == total && done > 0 && matches!(rep, JobStatus::Ok | JobStatus::UpToDate))
+        !(done == total
+            && done > 0
+            && matches!(rep, Shown::Status(JobStatus::Ok | JobStatus::UpToDate)))
     }
 
     pub fn rows(&self) -> Vec<(usize, &TreeNode)> {
@@ -1822,6 +1864,32 @@ mod tests {
         // 見出しを押しても選び直さない。
         a.update(click(tree.y + 1));
         assert_eq!(a.selected.as_deref(), Some(rows[1].as_str()));
+    }
+
+    #[test]
+    fn failure_wins_over_changed_in_one_display_state() {
+        let mut a = app();
+        let changed: BTreeMap<String, String> = ["rtl.a", "rtl.b", "cpu.alu"]
+            .into_iter()
+            .map(|n| (n.to_string(), "input changed".to_string()))
+            .collect();
+        a.outdated = changed;
+        a.status.insert("rtl.a".into(), JobStatus::Failed);
+        a.status.insert("rtl.b".into(), JobStatus::Ok);
+        // 失敗は「変わった」より優先。「変わった」は前回成功したものだけ。
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::Failed));
+        assert_eq!(a.shown("rtl.b"), Shown::Changed);
+        assert_eq!(a.shown("cpu.alu"), Shown::Unknown);
+        // 階層のまとめも同じ状態から決まる(失敗がいちばん目立つ)。
+        let rtl = a.nodes.iter().find(|n| n.path == "rtl").unwrap().clone();
+        assert_eq!(a.summary(&rtl).2, Shown::Status(JobStatus::Failed));
+        a.status.insert("rtl.a".into(), JobStatus::UpToDate);
+        a.outdated.remove("rtl.a");
+        assert_eq!(a.summary(&rtl).2, Shown::Changed);
+        // 入力待ちは何より優先。
+        a.waiting_input.insert("rtl.b".into());
+        assert_eq!(a.shown("rtl.b"), Shown::Input);
+        assert_eq!(a.summary(&rtl).2, Shown::Input);
     }
 
     #[test]

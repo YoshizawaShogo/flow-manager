@@ -20,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
-use super::app::{App, Focus, Level, Open, Right};
+use super::app::{App, Focus, Level, Open, Right, Shown};
 
 pub const MIN_LEFT: u16 = 24;
 pub const MIN_RIGHT: u16 = 20;
@@ -241,51 +241,43 @@ fn status_style(s: JobStatus) -> Style {
 }
 
 /// 状態ごとの行(名前)の見た目。記号だけでなく、明るさ・太さ・色でも区別する。
-fn row_style(app: &App, name: Option<&str>, s: Option<JobStatus>) -> Style {
-    if name.is_some_and(|n| app.waiting_input.contains(n)) {
-        return Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    }
+fn row_style(s: Shown) -> Style {
     match s {
-        None
-        | Some(
+        Shown::Input => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Shown::Unknown
+        | Shown::Status(
             JobStatus::Waiting | JobStatus::UpToDate | JobStatus::Skipped | JobStatus::Cancelled,
         ) => Style::new().fg(Color::DarkGray),
-        Some(JobStatus::Running) => Style::new().add_modifier(Modifier::BOLD),
-        Some(JobStatus::Failed) => Style::new().fg(Color::Red),
-        Some(JobStatus::Queued | JobStatus::Ok) => Style::new(),
+        Shown::Status(JobStatus::Running) => Style::new().add_modifier(Modifier::BOLD),
+        Shown::Status(JobStatus::Failed) => Style::new().fg(Color::Red),
+        Shown::Changed | Shown::Status(JobStatus::Queued | JobStatus::Ok) => Style::new(),
     }
 }
 
-/// 状態の記号と色。`None` は今回の実行の対象外(結果が分からない)。
-fn mark(app: &App, name: Option<&str>, s: Option<JobStatus>) -> (String, Style) {
-    if let Some(n) = name
-        && app.waiting_input.contains(n)
-    {
-        // 入力待ちは点滅させる。
-        let on = (app.tick / 2).is_multiple_of(2);
-        let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-        return (if on { "⌨".into() } else { " ".into() }, style);
+/// 状態の記号と色。
+fn mark(app: &App, s: Shown) -> (String, Style) {
+    match s {
+        Shown::Input => {
+            // 入力待ちは点滅させる。
+            let on = (app.tick / 2).is_multiple_of(2);
+            let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+            (if on { "⌨".into() } else { " ".into() }, style)
+        }
+        Shown::Changed => ("↻".into(), Style::new().fg(Color::Magenta)),
+        Shown::Unknown => ("·".into(), Style::new().fg(Color::DarkGray)),
+        Shown::Status(s) => {
+            let m = match s {
+                JobStatus::Ok | JobStatus::UpToDate => "✔",
+                JobStatus::Failed => "✘",
+                JobStatus::Cancelled => "■",
+                JobStatus::Skipped => "⊘",
+                JobStatus::Running => SPINNER[usize::try_from(app.tick % 4).unwrap_or(0)],
+                JobStatus::Waiting => "○",
+                JobStatus::Queued => "◌",
+            };
+            (m.into(), status_style(s))
+        }
     }
-    // 前の結果のあとで入力などが変わり、今実行したら動く。
-    if let Some(n) = name
-        && app.outdated_reason(n).is_some()
-        && !s.is_some_and(|s| matches!(s, JobStatus::Running | JobStatus::Queued))
-    {
-        return ("↻".into(), Style::new().fg(Color::Magenta));
-    }
-    let Some(s) = s else {
-        return ("·".into(), Style::new().fg(Color::DarkGray));
-    };
-    let m = match s {
-        JobStatus::Ok | JobStatus::UpToDate => "✔",
-        JobStatus::Failed => "✘",
-        JobStatus::Cancelled => "■",
-        JobStatus::Skipped => "⊘",
-        JobStatus::Running => SPINNER[usize::try_from(app.tick % 4).unwrap_or(0)],
-        JobStatus::Waiting => "○",
-        JobStatus::Queued => "◌",
-    };
-    (m.into(), status_style(s))
 }
 
 /// Help タブ: 状態の記号の凡例と、キー操作。
@@ -609,53 +601,35 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     "▸ "
                 };
-                let known = (node.is_target && !group)
-                    .then(|| app.status.get(&node.path).copied())
-                    .flatten();
-                let (status, started, took) = if node.is_target && !group {
-                    let s = app.status_of(&node.path);
+                let (shown, started, took) = if node.is_target && !group {
+                    let shown = app.shown(&node.path);
                     let started = app
                         .start_ms
                         .get(&node.path)
                         .map(|t| clock(*t, app.tz_offset));
-                    let took = match s {
-                        JobStatus::Running => app
-                            .start_ms
+                    let elapsed = || {
+                        app.start_ms
                             .get(&node.path)
-                            .map(|t| short(now.saturating_sub(*t))),
-                        JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled => {
+                            .map(|t| short(now.saturating_sub(*t)))
+                    };
+                    let took = match shown {
+                        Shown::Input | Shown::Status(JobStatus::Running) => elapsed(),
+                        Shown::Status(JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled) => {
                             app.took_ms.get(&node.path).map(|d| short(*d))
                         }
-                        JobStatus::UpToDate => Some("up to date".into()),
-                        JobStatus::Skipped => Some("skipped".into()),
-                        JobStatus::Waiting | JobStatus::Queued => None,
+                        Shown::Status(JobStatus::UpToDate) => Some("up to date".into()),
+                        Shown::Status(JobStatus::Skipped) => Some("skipped".into()),
+                        Shown::Changed => Some("changed".into()),
+                        Shown::Unknown | Shown::Status(JobStatus::Waiting | JobStatus::Queued) => {
+                            None
+                        }
                     };
-                    let took = if app.outdated_reason(&node.path).is_some()
-                        && !matches!(s, JobStatus::Running | JobStatus::Queued)
-                    {
-                        Some("changed".into())
-                    } else {
-                        took
-                    };
-                    (s, started.unwrap_or_default(), took.unwrap_or_default())
+                    (shown, started.unwrap_or_default(), took.unwrap_or_default())
                 } else {
                     let (done, total, rep) = app.summary(node);
                     (rep, String::new(), format!("{done}/{total}"))
                 };
-                let job = (!group).then_some(node.path.as_str());
-                let shown = if group { Some(status) } else { known };
-                let (m, mstyle) = if group
-                    && matches!(status, JobStatus::Ok | JobStatus::UpToDate)
-                    && node
-                        .targets()
-                        .iter()
-                        .any(|t| app.outdated_reason(t).is_some())
-                {
-                    // 畳んでいても、配下に変わったものがあると分かるように。
-                    ("↻".to_string(), Style::new().fg(Color::Magenta))
-                } else {
-                    mark(app, job, shown)
-                };
+                let (m, mstyle) = mark(app, shown);
                 let indent = "  ".repeat(*depth);
                 let label_w = name_w.saturating_sub(indent.len() + 4);
                 let label: String = if node.label.chars().count() > label_w {
@@ -669,7 +643,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 let mut style = if group {
                     Style::new().add_modifier(Modifier::BOLD)
                 } else {
-                    row_style(app, job, known)
+                    row_style(shown)
                 };
                 if app.selected.as_deref() == Some(node.path.as_str()) {
                     style = style.add_modifier(Modifier::REVERSED);
