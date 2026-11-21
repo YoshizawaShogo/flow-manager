@@ -105,6 +105,40 @@ pub fn enter(opts: &crate::Options) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// ブランチに入る: 自分だけのマウント名前空間で、ブランチのディレクトリを本体と同じパスに見せる
+/// (root 権限は要らない)。このプロセスとその子からは、本体のパスがブランチの中身になる。
+pub fn enter_branch(root: &Path, branch: &Path) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let uid = getuid();
+    let gid = getgid();
+    unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS).context(
+        "cannot create a user and mount namespace (unprivileged user namespaces may be disabled)",
+    )?;
+    let _ = fs::write("/proc/self/setgroups", "deny");
+    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).context("cannot write uid_map")?;
+    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).context("cannot write gid_map")?;
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .context("cannot make mounts private")?;
+    bind(branch, root)?;
+    // カレントディレクトリは重ねる前の本体を指したままなので、入り直す
+    // (ブランチにその場所がなければ、ワークディレクトリの先頭に)。
+    let target = match cwd {
+        Some(d) if d.starts_with(root) && d.is_dir() => d,
+        Some(d) if !d.starts_with(root) => d,
+        _ => root.to_path_buf(),
+    };
+    std::env::set_current_dir(&target)
+        .or_else(|_| std::env::set_current_dir(root))
+        .with_context(|| format!("cannot enter {}", target.display()))?;
+    Ok(())
+}
+
 fn bind(src: &Path, dst: &Path) -> anyhow::Result<()> {
     mount(
         Some(src),

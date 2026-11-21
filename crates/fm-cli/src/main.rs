@@ -19,6 +19,7 @@ fn main() -> ExitCode {
         Some("__sandbox") => std::process::exit(fm_sandbox::helper_main(&args[2..])),
         Some("__tracee") => std::process::exit(fm_sandbox::tracee_main(&args[2..])),
         Some("__pty") => std::process::exit(fm_sandbox::pty_main(&args[2..])),
+        Some("__enter") => std::process::exit(fm_sandbox::enter_main(&args[2..])),
         _ => {}
     }
     // ManagedTarget の Run の中では、fm が `Enable` という名前で置かれている。

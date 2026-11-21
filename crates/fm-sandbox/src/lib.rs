@@ -125,6 +125,35 @@ pub fn helper_main(args: &[String]) -> i32 {
     }
 }
 
+/// `fm __enter ROOT BRANCH_DIR NAME -- COMMAND...` の本体: ブランチに入ってからコマンドに置き換わる。
+/// 中では `FM_BRANCH` にブランチの名前が入る(シェルのプロンプトなどに使える)。
+pub fn enter_main(args: &[String]) -> i32 {
+    let Some(sep) = args.iter().position(|a| a == "--") else {
+        eprintln!("fm enter: usage: __enter ROOT BRANCH_DIR NAME -- COMMAND...");
+        return 125;
+    };
+    let [root, dir, name] = &args[..sep] else {
+        eprintln!("fm enter: usage: __enter ROOT BRANCH_DIR NAME -- COMMAND...");
+        return 125;
+    };
+    if let Err(e) = ns::enter_branch(std::path::Path::new(root), std::path::Path::new(dir)) {
+        eprintln!("fm: cannot enter the branch: {e:#}");
+        return 125;
+    }
+    let mut cmd = args[sep + 1..].to_vec();
+    if cmd.is_empty() {
+        cmd.push(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+    }
+    use std::os::unix::process::CommandExt as _;
+    let (prog, rest) = cmd.split_first().expect("command");
+    let err = std::process::Command::new(prog)
+        .args(rest)
+        .env("FM_BRANCH", name)
+        .exec();
+    eprintln!("fm: cannot run {prog}: {err}");
+    127
+}
+
 /// `fm __pty` の本体: 新しいセッションを作り、標準入力の疑似端末を制御端末にしてから
 /// コマンドに置き換わる。ジョブが `/dev/tty` を開くと、この疑似端末になる。
 pub fn pty_main(args: &[String]) -> i32 {

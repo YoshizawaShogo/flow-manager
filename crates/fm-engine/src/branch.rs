@@ -77,6 +77,14 @@ pub fn read_meta(root: &Path) -> Option<BranchMeta> {
     serde_json::from_str(&text).ok()
 }
 
+/// 実行の対象。ブランチの中で何も指定しなければ、ブランチのスコープ全体。
+pub fn default_targets(ws: &Workspace, targets: &[String]) -> Vec<String> {
+    match current(ws) {
+        Some(b) if targets.is_empty() => b.targets.into_iter().collect(),
+        _ => targets.to_vec(),
+    }
+}
+
 /// 本体のブランチの一覧(名前順)。
 pub fn list(ws: &Workspace) -> Vec<BranchMeta> {
     let Ok(entries) = fs::read_dir(branches_dir(ws)) else {

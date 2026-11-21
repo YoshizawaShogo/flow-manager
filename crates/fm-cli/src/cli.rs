@@ -90,7 +90,24 @@ pub enum Command {
         check: bool,
     },
     /// Open the TUI to run, watch and control jobs
-    Tui,
+    Tui {
+        /// Open it inside this branch (same as `fm switch NAME -- fm tui`)
+        #[arg(short, long, value_name = "NAME")]
+        branch: Option<String>,
+    },
+    /// List, create or delete branches (parts of the flow developed separately)
+    Branch {
+        #[command(subcommand)]
+        action: Option<BranchAction>,
+    },
+    /// Work inside a branch: start a shell (or COMMAND) where the work directory shows the branch
+    Switch {
+        /// Branch to enter
+        name: String,
+        /// Command to run instead of a shell
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Open the GUI (dependency graph and timeline)
     Gui,
     /// List the variants and their last runs
@@ -100,6 +117,22 @@ pub enum Command {
     /// The background session (started automatically)
     #[command(name = "__session", hide = true)]
     Session,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BranchAction {
+    /// List the branches (the default)
+    List,
+    /// Make a branch for SCOPE (targets or namespaces); the inputs it needs are frozen
+    Create {
+        /// Branch name (a-z, 0-9, _ and -)
+        name: String,
+        /// Targets or namespaces the branch works on (globs allowed)
+        #[arg(required = true)]
+        scope: Vec<String>,
+    },
+    /// Delete a branch
+    Delete { name: String },
 }
 
 #[derive(Debug, Args)]

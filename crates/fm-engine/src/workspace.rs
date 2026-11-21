@@ -77,7 +77,12 @@ impl Workspace {
             .map(PathBuf::from)
             .filter(|d| d.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        let id = fm_lang::hash_hex(self.state_dir().as_os_str().as_encoded_bytes());
+        // ブランチの中は本体と同じパスに見えるので、ブランチの名前も混ぜる。
+        let mut key = self.state_dir().as_os_str().as_encoded_bytes().to_vec();
+        if let Some(b) = crate::branch::current(self) {
+            key.extend_from_slice(format!("\0branch {}", b.name).as_bytes());
+        }
+        let id = fm_lang::hash_hex(&key);
         dir.join(format!("fm-{}.sock", &id[..16]))
     }
 

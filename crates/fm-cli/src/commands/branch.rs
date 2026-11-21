@@ -1,0 +1,139 @@
+//! `fm branch` と `fm switch`: フローの一部を切り出して開発するブランチ。
+
+use std::os::unix::process::CommandExt as _;
+use std::process::ExitCode;
+
+use fm_engine::branch;
+
+use super::Ctx;
+use super::util::ago;
+use crate::cli::BranchAction;
+use crate::{info, warning};
+
+pub fn run(ctx: &Ctx<'_>, action: Option<&BranchAction>) -> anyhow::Result<ExitCode> {
+    let ws = ctx.workspace()?;
+    match action {
+        None | Some(BranchAction::List) => list(&ws),
+        Some(BranchAction::Create { name, scope }) => create(&ws, name, scope),
+        Some(BranchAction::Delete { name }) => delete(&ws, name),
+    }
+}
+
+fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
+    if let Some(b) = branch::current(ws) {
+        info!(
+            "you are in branch {} (scope: {}); exit its shell to return to the main work directory",
+            b.name,
+            b.scope.join(" ")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let all = branch::list(ws);
+    if all.is_empty() {
+        info!("no branches; make one with `fm branch create NAME SCOPE...`");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let now = fm_engine::hash::now_ms();
+    let w = all.iter().map(|b| b.name.len()).max().unwrap_or(4).max(4);
+    println!("{:<w$}  {:<10}  {:<10}  scope", "name", "owner", "created");
+    for b in all {
+        println!(
+            "{:<w$}  {:<10}  {:<10}  {}",
+            b.name,
+            user_name(b.owner_uid),
+            ago(b.created_ms, now),
+            b.scope.join(" ")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn create(ws: &fm_engine::Workspace, name: &str, scope: &[String]) -> anyhow::Result<ExitCode> {
+    let graph = match fm_engine::load_or_compile(ws) {
+        Ok((g, _)) => g,
+        Err(diags) => {
+            super::report_diags(&diags);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let state = fm_engine::StateDb::open(&ws.state_dir())?;
+    let meta = branch::create(ws, &graph, &state, name, scope)?;
+    let editable = meta.base.len() - meta.frozen.len();
+    info!(
+        "made branch {name}: {} target(s), {editable} file(s) to work on, {} frozen (read-only)",
+        meta.targets.len(),
+        meta.frozen.len()
+    );
+    info!("enter it with `fm switch {name}` or `fm tui --branch {name}`");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn delete(ws: &fm_engine::Workspace, name: &str) -> anyhow::Result<ExitCode> {
+    anyhow::ensure!(
+        branch::current(ws).is_none(),
+        "delete branches from the main work directory"
+    );
+    let dir = branch::branch_dir(ws, name);
+    anyhow::ensure!(branch::read_meta(&dir).is_some(), "no branch named {name}");
+    std::fs::remove_dir_all(&dir)
+        .map_err(|e| anyhow::anyhow!("cannot delete branch {name}: {e}"))?;
+    info!("deleted branch {name}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// ブランチに入って、シェル(か `command`)を動かす。`fm_args` なら `command` は fm の引数。
+pub fn switch(
+    ctx: &Ctx<'_>,
+    name: &str,
+    command: &[String],
+    fm_args: bool,
+) -> anyhow::Result<ExitCode> {
+    let ws = ctx.workspace()?;
+    if let Some(b) = branch::current(&ws) {
+        anyhow::bail!(
+            "you are already in branch {}; exit its shell first to switch to another one",
+            b.name
+        );
+    }
+    if name == "main" {
+        info!("this is the main work directory");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dir = branch::branch_dir(&ws, name);
+    if branch::read_meta(&dir).is_none() {
+        anyhow::bail!("no branch named {name}; see `fm branch`");
+    }
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("__enter")
+        .arg(&ws.root)
+        .arg(&dir)
+        .arg(name)
+        .arg("--");
+    if fm_args {
+        cmd.arg(&exe).args(command);
+    } else {
+        if command.is_empty() {
+            info!("entering branch {name}; exit the shell to return to the main work directory");
+        }
+        cmd.args(command);
+    }
+    let err = cmd.exec();
+    warning!("cannot enter branch {name}: {err}");
+    Ok(ExitCode::FAILURE)
+}
+
+/// uid の名前(/etc/passwd から。分からなければ数字)。
+fn user_name(uid: u32) -> String {
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                let mut f = l.split(':');
+                let name = f.next()?;
+                let id: u32 = f.nth(1)?.parse().ok()?;
+                (id == uid).then(|| name.to_string())
+            })
+        })
+        .unwrap_or_else(|| uid.to_string())
+}

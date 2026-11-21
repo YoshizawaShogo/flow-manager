@@ -1,5 +1,6 @@
 //! サブコマンドの実装。
 
+mod branch;
 mod build;
 mod complete;
 mod gui;
@@ -77,7 +78,10 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
-        Command::Tui => crate::tui::run(&ctx),
+        Command::Tui { branch: None } => crate::tui::run(&ctx),
+        Command::Tui { branch: Some(b) } => branch::switch(&ctx, b, &["tui".into()], true),
+        Command::Branch { action } => branch::run(&ctx, action.as_ref()),
+        Command::Switch { name, command } => branch::switch(&ctx, name, command, false),
         Command::Gui => gui::run(&ctx),
         Command::Variants => variants::run(&ctx),
         Command::Mcp => mcp::run(&ctx),

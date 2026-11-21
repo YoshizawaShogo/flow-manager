@@ -94,6 +94,7 @@ pub fn plan(
     targets: &[String],
     opts: &RunOptions,
 ) -> anyhow::Result<Plan> {
+    let targets = &crate::branch::default_targets(ws, targets);
     let closure = graph
         .closure(targets)
         .map_err(|n| anyhow::anyhow!("unknown target '{n}'"))?;
@@ -122,7 +123,8 @@ pub fn plan(
     let mut total = 0u64;
     for name in &order {
         let t = graph.target(name).expect("target in graph");
-        for (_, path) in &t.inputs {
+        let frozen = branch.as_ref().is_some_and(|b| !b.targets.contains(name));
+        for (_, path) in t.inputs.iter().filter(|_| !frozen) {
             if !producers.contains_key(path.as_str()) && !ws.view(path).exists() {
                 p.missing.push((name.clone(), path.clone()));
             }
@@ -138,7 +140,6 @@ pub fn plan(
             continue;
         }
         let upstream = deps[name].iter().find(|d| p.will_run.contains_key(*d));
-        let frozen = branch.as_ref().is_some_and(|b| !b.targets.contains(name));
         let reason = if frozen {
             // ブランチの中では、スコープの外は固めた結果をそのまま使う。
             None
@@ -310,6 +311,7 @@ pub fn execute(
     prepared: Prepared,
     interrupt: Arc<AtomicBool>,
 ) -> anyhow::Result<Outcome> {
+    let targets = &crate::branch::default_targets(ws, targets);
     let closure = graph
         .closure(targets)
         .map_err(|n| anyhow::anyhow!("unknown target '{n}'"))?;
