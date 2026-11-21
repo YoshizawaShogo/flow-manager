@@ -334,6 +334,10 @@ fn help_lines() -> Vec<Line<'static>> {
             "run the selection / everything (skips what is up to date)",
         ),
         key("F", "rerun the selection even if it is up to date"),
+        key(
+            "+ / - , k",
+            "before a run: jobs at a time (-j), keep going after a failure (-k)",
+        ),
         key("f", "rerun what failed"),
         key("s / S", "stop the selected job / the whole run"),
         key("q", "close (the run continues in the background)"),
@@ -403,7 +407,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     draw_right(f, app, a.right);
     draw_bar(f, app, a.bar);
     if let Some(c) = &app.confirm {
-        draw_confirm(f, c, f.area());
+        draw_confirm(f, app, c, f.area());
     }
 }
 
@@ -1034,9 +1038,9 @@ fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_confirm(f: &mut Frame<'_>, c: &super::app::Confirm, area: Rect) {
-    let w = 56.min(area.width);
-    let h = 7.min(area.height);
+fn draw_confirm(f: &mut Frame<'_>, app: &App, c: &super::app::Confirm, area: Rect) {
+    let w = 60.min(area.width);
+    let h = 10.min(area.height);
     let r = Rect::new(
         area.x + (area.width - w) / 2,
         area.y + (area.height - h) / 2,
@@ -1067,8 +1071,34 @@ fn draw_confirm(f: &mut Frame<'_>, c: &super::app::Confirm, area: Rect) {
             crate::commands::util::duration(c.estimate_ms)
         )));
     }
+    let setting = |label: &str, value: String, keys: &str| {
+        Line::from(vec![
+            Span::raw(format!("{label:<22}")),
+            Span::styled(
+                format!("{value:<4}"),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {keys}"), Style::new().fg(Color::DarkGray)),
+        ])
+    };
+    text.push(Line::raw(""));
+    text.push(setting(
+        "jobs at a time (-j)",
+        app.run_jobs.to_string(),
+        "+ / -",
+    ));
+    text.push(setting(
+        "keep going (-k)",
+        if app.keep_going {
+            "on".into()
+        } else {
+            "off".into()
+        },
+        "k",
+    ));
+    text.push(Line::raw(""));
     text.push(Line::styled(
-        "[y] run   [any other key] cancel",
+        "[y] run   [other keys] cancel",
         Style::new().fg(Color::DarkGray),
     ));
     f.render_widget(
@@ -1083,6 +1113,7 @@ fn draw_confirm(f: &mut Frame<'_>, c: &super::app::Confirm, area: Rect) {
 mod tests {
     use super::*;
     use fm_engine::TargetInfo;
+    use fm_engine::session::RunRequest;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1098,6 +1129,38 @@ mod tests {
         assert_eq!(fit_tail("tools.synth.effort", 10), "…th.effort");
         assert_eq!(fit_tail("abc", 5), "abc  ");
         assert_eq!(fit_head("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn confirm_shows_run_settings() {
+        let mut app = App::new(vec![], 0);
+        app.size = (100, 20);
+        app.run_jobs = 6;
+        app.keep_going = true;
+        app.confirm = Some(super::super::app::Confirm {
+            request: RunRequest::default(),
+            will_run: 3,
+            up_to_date: 2,
+            estimate_ms: 0,
+        });
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &app)).unwrap();
+        let buf = t.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let text = rows.join("\n");
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("jobs at a time (-j)") && r.contains(" 6 ")),
+            "{text}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("keep going (-k)") && r.contains("on")),
+            "{text}"
+        );
+        assert!(text.contains("[y] run"), "{text}");
     }
 
     #[test]
