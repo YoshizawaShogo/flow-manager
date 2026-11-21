@@ -441,10 +441,39 @@ fn block(title: String, focused: bool) -> Block<'static> {
 }
 
 /// UTC のミリ秒を、ローカルの時刻(時:分:秒)にする。
-fn clock(ms: u64, tz_offset: i64) -> String {
+/// 開始時刻を `ls -l` のように短く出す(8 文字以内)。24 時間以内なら時刻(`13:22:45`)、
+/// 半年以内なら月日(`Nov 20`)、それより前なら月と年(`Nov 2025`)。
+fn when(ms: u64, now_ms: u64, tz_offset: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let secs = i64::try_from(ms / 1000).unwrap_or(0) + tz_offset;
-    let s = secs.rem_euclid(86_400);
-    format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    let age = now_ms.saturating_sub(ms) / 1000;
+    if age < 86_400 {
+        let s = secs.rem_euclid(86_400);
+        return format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60);
+    }
+    let (y, m, d) = civil_date(secs.div_euclid(86_400));
+    let month = MONTHS[usize::try_from(m - 1).unwrap_or(0)];
+    if age < 182 * 86_400 {
+        format!("{month} {d:>2}")
+    } else {
+        format!("{month} {y}")
+    }
+}
+
+/// 1970-01-01 からの日数を (年, 月, 日) にする(Howard Hinnant の days_from_civil の逆)。
+fn civil_date(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
 }
 
 fn short(ms: u64) -> String {
@@ -606,7 +635,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                     let started = app
                         .start_ms
                         .get(&node.path)
-                        .map(|t| clock(*t, app.tz_offset));
+                        .map(|t| when(*t, now, app.tz_offset));
                     let elapsed = || {
                         app.start_ms
                             .get(&node.path)
@@ -1506,6 +1535,21 @@ mod tests {
     use fm_engine::session::RunRequest;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn start_times_are_shown_like_ls() {
+        // 2026-11-21 13:22:45 UTC
+        let t: u64 = 1_795_267_365_000;
+        let hour = 3_600_000;
+        let day = 24 * hour;
+        assert_eq!(when(t, t + hour, 0), "13:22:45");
+        // 日本時間(+9 時間)
+        assert_eq!(when(t, t + hour, 9 * 3600), "22:22:45");
+        assert_eq!(when(t, t + 2 * day, 0), "Nov 21");
+        assert_eq!(when(t, t + 200 * day, 0), "Nov 2026");
+        assert_eq!(civil_date(0), (1970, 1, 1));
+        assert_eq!(civil_date(11_016), (2000, 2, 29));
+    }
 
     #[test]
     fn wrapping_counts_wide_characters() {
