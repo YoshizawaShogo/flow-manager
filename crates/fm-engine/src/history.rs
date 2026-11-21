@@ -185,7 +185,12 @@ fn list_ids(runs: &Path) -> Vec<String> {
 
 /// 実行履歴を新しい順に返す。
 pub fn runs(ws: &Workspace) -> Vec<(String, PathBuf)> {
-    let dir = ws.runs_dir();
+    runs_in(&ws.runs_dir())
+}
+
+/// `dir`(`.fm/runs`)の中の実行。新しい順。
+pub fn runs_in(dir: &Path) -> Vec<(String, PathBuf)> {
+    let dir = dir.to_path_buf();
     let mut ids = list_ids(&dir);
     ids.reverse();
     ids.into_iter()

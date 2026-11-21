@@ -458,13 +458,34 @@ fn apply_graph(app: &mut App, graph: &fm_graph::Graph) {
 }
 
 /// 履歴からジョブのログを読む(新しい実行から順に探す)。
+///
+/// そのジョブが最後に実際に動いたときのログを、履歴を全部さかのぼって探す。ブランチの中で
+/// 見つからなければ、本体の履歴も探す(ブランチは記録だけを引き継いで始まるため)。先頭の
+/// 1 行で、どの実行のログか(何も出力しなかった、まだ動いていない、も)を示す。
 fn read_log(ws: &Workspace, target: &str) -> Vec<String> {
-    for (_, path) in history::runs(ws).into_iter().take(30) {
-        if let Ok(text) = std::fs::read_to_string(path.join("logs").join(format!("{target}.log"))) {
-            return text.lines().map(app::strip_ansi).collect();
+    let mut places = vec![(String::new(), ws.runs_dir())];
+    if fm_engine::branch::current(ws).is_some() {
+        let main = fm_engine::branch::main_root(ws);
+        places.push((
+            "the main work directory's ".into(),
+            main.join(".fm").join("runs"),
+        ));
+    }
+    for (whose, dir) in places {
+        for (id, path) in history::runs_in(&dir) {
+            let Ok(text) = std::fs::read_to_string(path.join("logs").join(format!("{target}.log")))
+            else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                return vec![format!("── {whose}run {id}: the job printed nothing ──")];
+            }
+            let mut lines = vec![format!("── output from {whose}run {id} ──")];
+            lines.extend(text.lines().map(app::strip_ansi));
+            return lines;
         }
     }
-    Vec::new()
+    vec!["── no log: this job has not run here yet ──".into()]
 }
 
 /// 最新の実行の結果を読み込む。生成された子(中間表現にないもの)も親の下に足す。
@@ -761,4 +782,39 @@ fn tz_offset() -> i64 {
     let h: i64 = digits.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
     let m: i64 = digits.get(2..4).and_then(|x| x.parse().ok()).unwrap_or(0);
     sign * (h * 3600 + m * 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_console_shows_the_last_real_log_from_any_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Flowfile"), "").unwrap();
+        let ws = Workspace::find(dir.path(), None).unwrap();
+        let log = |run: &str, job: &str, text: &str| {
+            let d = ws.runs_dir().join(run).join("logs");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{job}.log")), text).unwrap();
+        };
+        // a は古い実行でだけ動いた(新しい実行では最新だったのでログがない)。
+        log("20260101-000000", "a", "built a\n");
+        for i in 0..40 {
+            std::fs::create_dir_all(ws.runs_dir().join(format!("20260201-0000{i:02}"))).unwrap();
+        }
+        log("20260301-000000", "quiet", "");
+        assert_eq!(
+            read_log(&ws, "a"),
+            ["── output from run 20260101-000000 ──", "built a"]
+        );
+        assert_eq!(
+            read_log(&ws, "quiet"),
+            ["── run 20260301-000000: the job printed nothing ──"]
+        );
+        assert_eq!(
+            read_log(&ws, "never"),
+            ["── no log: this job has not run here yet ──"]
+        );
+    }
 }
