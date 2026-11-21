@@ -570,3 +570,45 @@ Target unset
     assert_eq!(status_of(&r, "unset"), JobStatus::Failed);
     assert_eq!(read(&env, "pipe.txt"), "");
 }
+
+#[test]
+fn generated_children_can_be_run_and_forced_by_name() {
+    let flow = "\
+ManagedTarget gen
+    Input
+        list = items.txt
+    Run
+        echo decided >> decisions.log
+        for m in $(cat ${list}); do
+            printf 'item\\tname=%s\\tAs\\t%s\\n' $m $m >> \"$FM_ENABLE_FILE\"
+        done
+    Template item
+        Param
+            name
+        Output
+            o = out/${name}.txt
+        Run
+            echo ${name} >> made.log
+            echo ${name} > ${o}
+";
+    let env = setup(flow);
+    write(&env, "items.txt", "a b\n");
+    run(&env, &[]);
+    // 子を名前で指定すると、親が子を作り直し、最新なら何もしない。
+    let (ok, r) = run(&env, &["gen.a"]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "gen.a"), JobStatus::UpToDate);
+    // 強制すると、その子だけをやり直す(親の判定は省く)。
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let opts = RunOptions {
+        jobs: 2,
+        force: graph.select(&["gen.a".to_string()]).unwrap(),
+        ..RunOptions::default()
+    };
+    let (ok, r) = run_with(&env, &["gen.a"], opts);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "gen.a"), JobStatus::Ok);
+    assert_eq!(status_of(&r, "gen.b"), JobStatus::UpToDate);
+    assert_eq!(read(&env, "decisions.log"), "decided\n");
+    assert_eq!(read(&env, "made.log"), "a\nb\na\n");
+}

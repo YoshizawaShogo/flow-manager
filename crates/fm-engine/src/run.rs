@@ -113,6 +113,13 @@ pub fn plan(
         order: order.clone(),
         ..Plan::default()
     };
+    // 強制実行に指定された、実行時に作られる子 → それを作る ManagedTarget。
+    let forced_children: HashMap<&str, &str> = opts
+        .force
+        .iter()
+        .filter(|n| graph.target(n).is_none())
+        .filter_map(|n| graph.managed_ancestor(n).map(|a| (a, n.as_str())))
+        .collect();
     let mut finish: HashMap<&str, u64> = HashMap::new();
     let mut total = 0u64;
     for name in &order {
@@ -135,6 +142,8 @@ pub fn plan(
         let upstream = deps[name].iter().find(|d| p.will_run.contains_key(*d));
         let reason = if opts.force.contains(name) {
             Some("forced".to_string())
+        } else if let Some(c) = forced_children.get(name.as_str()) {
+            Some(format!("{c} is forced"))
         } else if let Some(d) = upstream {
             Some(format!("dependency {d} will run"))
         } else {

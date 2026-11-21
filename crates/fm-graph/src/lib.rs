@@ -261,6 +261,19 @@ impl Graph {
     /// グロブも使える: `*` は区切り 1 つ分の中の任意の文字列、`**` は 0 段以上の階層。
     /// 例: `chip.*.synth`、`chip.**.synth`、`chip.cpu.syn*`。
     /// 指定(名前・階層・グロブ)に当たるターゲット。依存は含めない。`names` が空なら全部。
+    /// 実行時に ManagedTarget が作る子の名前なら、それを作る ManagedTarget
+    /// (中間表現にある、いちばん近い祖先)。
+    pub fn managed_ancestor(&self, name: &str) -> Option<&str> {
+        let mut cur = name;
+        while let Some((parent, _)) = cur.rsplit_once('.') {
+            if let Some(t) = self.target(parent) {
+                return (t.kind == Kind::Managed).then_some(t.name.as_str());
+            }
+            cur = parent;
+        }
+        None
+    }
+
     pub fn select(&self, names: &[String]) -> Result<BTreeSet<String>, String> {
         let all = self.targets.iter().map(|t| t.name.clone());
         if names.is_empty() {
@@ -276,6 +289,11 @@ impl Graph {
                 .filter(|k| matches_target(&pattern, &k.split('.').collect::<Vec<_>>()))
                 .collect();
             if matched.is_empty() {
+                // 実行時に作られる子は、その名前のまま選ぶ(作られたときに当てはまる)。
+                if self.managed_ancestor(n).is_some() {
+                    out.insert(n.clone());
+                    continue;
+                }
                 return Err(n.clone());
             }
             out.extend(matched);
@@ -296,6 +314,11 @@ impl Graph {
                 .filter(|k| matches_target(&pattern, &k.split('.').collect::<Vec<_>>()))
                 .collect();
             if matched.is_empty() {
+                // 実行時に作られる子なら、それを作る ManagedTarget を実行の対象にする。
+                if let Some(a) = self.managed_ancestor(n) {
+                    stack.push(a.to_string());
+                    continue;
+                }
                 return Err(n.clone());
             }
             stack.extend(matched.into_iter().cloned());
@@ -649,6 +672,22 @@ mod tests {
         assert!(!m("chip.cpu.syn*", "chip.cpu.sta"));
         assert!(m("*", "anything.deep"));
         assert!(!m("chip.fpu", "chip.cpu.fpu"));
+    }
+
+    #[test]
+    fn generated_children_resolve_to_their_managed_target() {
+        let g = sample();
+        // chip.check は ManagedTarget。chip.check.fix_alu は実行時に作られる子。
+        assert_eq!(g.managed_ancestor("chip.check.fix_alu"), Some("chip.check"));
+        assert_eq!(g.managed_ancestor("chip.alu.x"), None);
+        let c = g.closure(&["chip.check.fix_alu".into()]).unwrap();
+        assert!(c.contains("chip.check"));
+        let s = g.select(&["chip.check.fix_alu".into()]).unwrap();
+        assert_eq!(
+            s.into_iter().collect::<Vec<_>>(),
+            vec!["chip.check.fix_alu"]
+        );
+        assert!(g.closure(&["chip.nope".into()]).is_err());
     }
 
     #[test]
