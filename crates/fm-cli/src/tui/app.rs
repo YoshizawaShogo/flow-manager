@@ -113,10 +113,8 @@ pub struct App {
     pub editing: Option<String>,
     /// 選んだものに関係なく、すべての値を見せる。
     pub params_all: bool,
-    /// 実行の設定(確認の窓で変える。TUI を閉じるまで覚えておく)。
-    /// 同時に実行する数(`-j`)と、失敗しても続けるか(`-k`)。
+    /// 同時に実行する数(`-j`)。確認の窓で変え、TUI を閉じるまで覚えておく。
     pub run_jobs: usize,
-    pub keep_going: bool,
     pub nodes: Vec<TreeNode>,
     pub status: HashMap<String, JobStatus>,
     pub start_ms: HashMap<String, u64>,
@@ -164,7 +162,6 @@ impl App {
             editing: None,
             params_all: false,
             run_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            keep_going: false,
             nodes: Vec::new(),
             status: HashMap::new(),
             start_ms: HashMap::new(),
@@ -599,7 +596,6 @@ impl App {
                 // 実行の設定は、窓を開いたまま変える。
                 KeyCode::Char('+' | '=') => self.run_jobs = (self.run_jobs + 1).min(1024),
                 KeyCode::Char('-') => self.run_jobs = self.run_jobs.saturating_sub(1).max(1),
-                KeyCode::Char('k') => self.keep_going = !self.keep_going,
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
                     if let Some(c) = self.confirm.take() {
                         self.message = Some(format!(
@@ -608,7 +604,6 @@ impl App {
                         ));
                         fx.push(Effect::Submit(RunRequest {
                             jobs: Some(self.run_jobs),
-                            keep_going: self.keep_going,
                             ..c.request
                         }));
                     }
@@ -1278,17 +1273,15 @@ mod tests {
             estimate_ms: 0,
         };
         a.update(AppEvent::Planned(Ok(c)));
-        // 確認の窓で、同時実行数と「失敗しても続ける」を変えられる。
+        // 確認の窓で、同時実行数を変えられる。
         a.run_jobs = 4;
         a.update(key(KeyCode::Char('+')));
-        a.update(key(KeyCode::Char('k')));
         assert!(a.confirm.is_some());
         let fx = a.update(key(KeyCode::Char('y')));
         assert_eq!(
             fx,
             vec![Effect::Submit(RunRequest {
                 jobs: Some(5),
-                keep_going: true,
                 ..RunRequest::default()
             })]
         );

@@ -36,7 +36,6 @@ pub type AfterJobFn = Arc<dyn Fn(&Target, &RunDir) -> Vec<String> + Send + Sync>
 #[derive(Clone)]
 pub struct RunOptions {
     pub jobs: usize,
-    pub keep_going: bool,
     /// 判定を無視して実行するターゲット(依存先は普通に判定する)。乱数で結果が変わるジョブを
     /// やり直すときなど。
     pub force: std::collections::BTreeSet<String>,
@@ -52,7 +51,6 @@ impl std::fmt::Debug for RunOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunOptions")
             .field("jobs", &self.jobs)
-            .field("keep_going", &self.keep_going)
             .field("force", &self.force)
             .field("wrapper", &self.wrapper.is_some())
             .field("after_job", &self.after_job.is_some())
@@ -65,7 +63,6 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            keep_going: false,
             force: std::collections::BTreeSet::new(),
             wrapper: None,
             after_job: None,
@@ -971,10 +968,8 @@ impl Runner<'_> {
             self.counts.add(status);
         }
         if status == JobStatus::Failed || status == JobStatus::Cancelled {
+            // 依存するジョブは release で飛ばす。依存しない別の木はそのまま進める。
             self.failed.push(name.to_string());
-            if !self.opts.keep_going && !self.stopping {
-                self.stopping = true;
-            }
         }
         self.bus.emit(Event::JobFinished {
             name: name.to_string(),

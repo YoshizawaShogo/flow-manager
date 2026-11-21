@@ -150,7 +150,7 @@ fn plan_reports_reasons_and_missing_inputs() {
 }
 
 #[test]
-fn failures_skip_dependents_unless_keep_going() {
+fn failures_skip_dependents_and_other_trees_go_on() {
     let flow = "\
 Target bad
     Run
@@ -177,19 +177,7 @@ Target other
     assert!(!ok);
     assert_eq!(status_of(&r, "bad"), JobStatus::Failed);
     assert_eq!(status_of(&r, "after"), JobStatus::Skipped);
-    // -j1 で優先度が低いので bad の後。bad の失敗で止まるので着手しない。
-    assert_eq!(status_of(&r, "other"), JobStatus::Skipped);
-
-    let (ok, r) = run_with(
-        &env,
-        &[],
-        RunOptions {
-            jobs: 1,
-            keep_going: true,
-            ..RunOptions::default()
-        },
-    );
-    assert!(!ok);
+    // -j1 で優先度が低いので bad の後に始まる。bad に依存しないので、失敗しても実行する。
     assert_eq!(status_of(&r, "other"), JobStatus::Ok);
 }
 
@@ -560,7 +548,6 @@ Target unset
         &[],
         RunOptions {
             jobs: 2,
-            keep_going: true,
             ..RunOptions::default()
         },
     );

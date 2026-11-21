@@ -334,10 +334,7 @@ fn help_lines() -> Vec<Line<'static>> {
             "run the selection / everything (skips what is up to date)",
         ),
         key("F", "rerun the selection even if it is up to date"),
-        key(
-            "+ / - , k",
-            "before a run: jobs at a time (-j), keep going after a failure (-k)",
-        ),
+        key("+ / -", "before a run: jobs at a time (-j)"),
         key("f", "rerun what failed"),
         key("s / S", "stop the selected job / the whole run"),
         key("q", "close (the run continues in the background)"),
@@ -1040,7 +1037,7 @@ fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn draw_confirm(f: &mut Frame<'_>, app: &App, c: &super::app::Confirm, area: Rect) {
     let w = 60.min(area.width);
-    let h = 10.min(area.height);
+    let h = 9.min(area.height);
     let r = Rect::new(
         area.x + (area.width - w) / 2,
         area.y + (area.height - h) / 2,
@@ -1087,15 +1084,6 @@ fn draw_confirm(f: &mut Frame<'_>, app: &App, c: &super::app::Confirm, area: Rec
         app.run_jobs.to_string(),
         "+ / -",
     ));
-    text.push(setting(
-        "keep going (-k)",
-        if app.keep_going {
-            "on".into()
-        } else {
-            "off".into()
-        },
-        "k",
-    ));
     text.push(Line::raw(""));
     text.push(Line::styled(
         "[y] run   [other keys] cancel",
@@ -1136,7 +1124,6 @@ mod tests {
         let mut app = App::new(vec![], 0);
         app.size = (100, 20);
         app.run_jobs = 6;
-        app.keep_going = true;
         app.confirm = Some(super::super::app::Confirm {
             request: RunRequest::default(),
             will_run: 3,
@@ -1153,11 +1140,6 @@ mod tests {
         assert!(
             rows.iter()
                 .any(|r| r.contains("jobs at a time (-j)") && r.contains(" 6 ")),
-            "{text}"
-        );
-        assert!(
-            rows.iter()
-                .any(|r| r.contains("keep going (-k)") && r.contains("on")),
             "{text}"
         );
         assert!(text.contains("[y] run"), "{text}");

@@ -66,7 +66,6 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
     }
     let req = RunRequest {
         targets: args.targets.clone(),
-        keep_going: args.keep_going,
         force: args.force,
         jobs: args.jobs,
         no_sandbox: args.no_sandbox,

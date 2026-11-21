@@ -40,10 +40,7 @@ pub fn session_options(
     req: &fm_engine::session::RunRequest,
     warn: &dyn Fn(String),
 ) -> anyhow::Result<fm_engine::RunOptions> {
-    let mut opts = fm_engine::RunOptions {
-        keep_going: req.keep_going,
-        ..fm_engine::RunOptions::default()
-    };
+    let mut opts = fm_engine::RunOptions::default();
     if let Some(j) = req.jobs {
         opts.jobs = j.max(1);
     }

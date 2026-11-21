@@ -111,10 +111,6 @@ pub struct RunArgs {
     #[arg(short, long, value_name = "N")]
     pub jobs: Option<usize>,
 
-    /// Keep going when a job fails
-    #[arg(short, long)]
-    pub keep_going: bool,
-
     /// Show what would run without running it
     #[arg(short = 'n', long)]
     pub dry_run: bool,
@@ -150,12 +146,12 @@ mod tests {
 
     #[test]
     fn parses_run_options() {
-        let cli = Cli::try_parse_from(["fm", "run", "-j", "4", "-k", "-y", "chip.cpu"]).unwrap();
+        let cli = Cli::try_parse_from(["fm", "run", "-j", "4", "-y", "chip.cpu"]).unwrap();
         let Command::Run(run) = cli.command else {
             panic!("expected run");
         };
         assert_eq!(run.jobs, Some(4));
-        assert!(run.keep_going && run.yes && !run.dry_run);
+        assert!(run.yes && !run.dry_run);
         assert_eq!(run.targets, vec!["chip.cpu"]);
     }
 

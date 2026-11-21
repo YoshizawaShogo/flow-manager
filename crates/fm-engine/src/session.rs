@@ -7,7 +7,7 @@
 //! - 接続口は Unix ドメインソケット。1 行 1 件の JSON で依頼を受け、イベントを流す
 //!
 //! ```text
-//! {"cmd":"run","targets":["chip.**"],"keep_going":false,…}   実行を依頼(結果のイベントが流れてくる)
+//! {"cmd":"run","targets":["chip.**"],…}   実行を依頼(結果のイベントが流れてくる)
 //! {"cmd":"subscribe"}                                          すべてのイベントを受け取る(TUI など)
 //! {"cmd":"stop"} / {"cmd":"stop_job","name":"a"} / {"cmd":"input","name":"a","data":"y\n"}
 //! ```
@@ -39,8 +39,6 @@ const MAX_REPLAY_OUTPUT: usize = 20_000;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRequest {
     pub targets: Vec<String>,
-    #[serde(default)]
-    pub keep_going: bool,
     /// 指定したターゲット自身を、最新でも実行し直す(依存先は普通に判定する)。
     #[serde(default)]
     pub force: bool,
