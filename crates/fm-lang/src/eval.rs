@@ -82,6 +82,8 @@ struct Resolved {
     /// 参照した入出力変数のファイル。生成元のターゲットへの依存を求めるのに使う
     /// (親の入力を子が参照した場合など、ターゲット自身への依存が除かれるときに必要)。
     files: BTreeSet<String>,
+    /// 値を決めるのに使った変数・引数(完全修飾名)。間接的に使ったものも含む。
+    vars: BTreeSet<String>,
 }
 
 /// 実行時の Enable の引数。
@@ -501,10 +503,19 @@ impl<'r> Ev<'r> {
     fn compute(&self, id: Id, at: &Loc) -> Result<Resolved, Diag> {
         let ent = &self.ents[id];
         match &ent.kind {
-            EKind::Var(v) => self.expand(v, ent.parent.unwrap_or(ROOT), Some(id)),
-            EKind::Param(ParamValue::Expr { value, scope }) => self.expand(value, *scope, Some(id)),
+            EKind::Var(v) => {
+                let mut r = self.expand(v, ent.parent.unwrap_or(ROOT), Some(id))?;
+                r.vars.insert(self.fq(id));
+                Ok(r)
+            }
+            EKind::Param(ParamValue::Expr { value, scope }) => {
+                let mut r = self.expand(value, *scope, Some(id))?;
+                r.vars.insert(self.fq(id));
+                Ok(r)
+            }
             EKind::Param(ParamValue::Literal(s)) => Ok(Resolved {
                 text: s.clone(),
+                vars: [self.fq(id)].into(),
                 ..Resolved::default()
             }),
             EKind::Io { output, value } => {
@@ -519,6 +530,7 @@ impl<'r> Ev<'r> {
                     text: files.join(" "),
                     deps,
                     files: refs,
+                    vars: r.vars,
                 })
             }
             EKind::Def { concrete: true, .. } => {
@@ -527,6 +539,7 @@ impl<'r> Ev<'r> {
                     text: outs.join(" "),
                     deps: [self.fq(id)].into(),
                     files: BTreeSet::new(),
+                    vars: BTreeSet::new(),
                 })
             }
             EKind::Def { .. } => Err(Diag::error(
@@ -544,6 +557,7 @@ impl<'r> Ev<'r> {
                 } else {
                     BTreeSet::new()
                 },
+                vars: BTreeSet::new(),
             }),
             EKind::Frozen { value: None, .. } | EKind::Namespace | EKind::Root => Err(Diag::error(
                 Some(at),
@@ -621,12 +635,14 @@ impl<'r> Ev<'r> {
                     r.text.push_str(&v.text);
                     r.deps.extend(v.deps);
                     r.files.extend(v.files);
+                    r.vars.extend(v.vars);
                 }
                 Piece::Env(name) => {
                     let v = self.env_value(scope, &name, &value.loc)?;
                     r.text.push_str(&v.text);
                     r.deps.extend(v.deps);
                     r.files.extend(v.files);
+                    r.vars.extend(v.vars);
                 }
             }
         }
@@ -741,6 +757,7 @@ impl<'r> Ev<'r> {
 
         let mut deps = BTreeSet::new();
         let mut files = BTreeSet::new();
+        let mut uses: BTreeSet<String> = BTreeSet::new();
         for (items, outputs) in [(&def.inputs, false), (&def.outputs, true)] {
             for a in items {
                 let cid = self.ents[id].by_name[&a.name];
@@ -754,6 +771,7 @@ impl<'r> Ev<'r> {
                     }
                 }
                 deps.extend(r.deps);
+                uses.extend(r.vars);
                 if !outputs {
                     files.extend(r.files);
                 }
@@ -768,6 +786,7 @@ impl<'r> Ev<'r> {
             t.env.push((a.name.clone(), r.text));
             deps.extend(r.deps);
             files.extend(r.files);
+            uses.extend(r.vars);
         }
         let candidates: BTreeSet<&str> = if def.kind.is_managed() {
             def.body
@@ -786,7 +805,9 @@ impl<'r> Ev<'r> {
             t.run.push(r.text);
             deps.extend(r.deps);
             files.extend(r.files);
+            uses.extend(r.vars);
         }
+        t.uses = uses.into_iter().collect();
         t.deps = deps
             .into_iter()
             .filter(|d| d != &me && !me.starts_with(&format!("{d}.")))

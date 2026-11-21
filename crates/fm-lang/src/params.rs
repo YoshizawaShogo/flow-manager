@@ -22,7 +22,8 @@ pub enum ParamKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
     pub kind: ParamKind,
-    /// 表示名(`chip.freq`、`chip.tools.synth: effort`、`chip.alu: module`)。
+    /// 完全修飾名(`chip.freq`、`chip.tools.synth.effort`、`chip.alu.module`)。
+    /// 既定値はテンプレートの下、引数は実体の下の名前で、`${...}` で参照するときと同じ。
     pub label: String,
     /// 書かれているファイル(ワークディレクトリからの相対)と行(1 始まり)。
     pub file: String,
@@ -69,7 +70,7 @@ fn walk(stmts: &[Stmt], prefix: &str, out: &mut Vec<Param>) {
                     if let Some(v) = &p.default {
                         out.push(Param {
                             kind: ParamKind::Default,
-                            label: format!("{me}: {}", p.name),
+                            label: format!("{me}.{}", p.name),
                             file: p.loc.file.clone(),
                             line: p.loc.line,
                             key: p.name.clone(),
@@ -84,7 +85,7 @@ fn walk(stmts: &[Stmt], prefix: &str, out: &mut Vec<Param>) {
                 for (k, v) in &e.args {
                     out.push(Param {
                         kind: ParamKind::Argument,
-                        label: format!("{me}: {k}"),
+                        label: format!("{me}.{k}"),
                         file: e.loc.file.clone(),
                         line: e.loc.line,
                         key: k.clone(),
@@ -211,9 +212,9 @@ Namespace chip:
             labels,
             vec![
                 "chip.freq",
-                "chip.tools.synth: effort",
-                "chip.alu: module",
-                "chip.alu: effort"
+                "chip.tools.synth.effort",
+                "chip.alu.module",
+                "chip.alu.effort"
             ]
         );
         assert_eq!(ps[1].file, "lib/t.flow");

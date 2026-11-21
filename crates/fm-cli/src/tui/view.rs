@@ -390,8 +390,18 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
             }
         }
         Right::Params => {
+            let shown = app.visible_params().len();
+            let scope = match (&app.selected, app.params_all) {
+                (Some(s), false) => format!("{s} ({shown} of {})", app.params.len()),
+                _ => format!("all ({})", app.params.len()),
+            };
+            let toggle = if app.params_all {
+                "a: related only"
+            } else {
+                "a: show all"
+            };
             let blk = block(
-                " params: values used by the flow (Enter to edit) ".into(),
+                format!(" params: {scope} ── Enter edit · {toggle} "),
                 focused,
             );
             let inner = blk.inner(area);
@@ -597,71 +607,120 @@ fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     out
 }
 
-/// Params タブ: 1 行 1 項目(種類・名前・値)。編集中の行は入力欄になる。
+/// Params タブ: 罫線つきの表(種類・名前・値・定義の場所)。編集中の値は入力欄になる。
 fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
     use fm_lang::params::ParamKind;
-    if app.params.is_empty() {
+    let visible = app.visible_params();
+    if visible.is_empty() {
+        let text = if app.params.is_empty() {
+            "no values to edit"
+        } else {
+            "nothing here is used by the selected job (a: show all)"
+        };
         f.render_widget(
-            Paragraph::new(Line::styled(
-                "no values to edit",
-                Style::new().fg(Color::DarkGray),
-            )),
+            Paragraph::new(Line::styled(text, Style::new().fg(Color::DarkGray))),
             area,
         );
         return;
     }
-    let label_w = app
-        .params
+    let width = usize::from(area.width);
+    let kind_w = 7;
+    let loc = |p: &fm_lang::params::Param| format!("{}:{}", p.file, p.line);
+    // 定義の場所と名前は省略せずに出し、値の列に残りを使う。
+    let loc_w = visible
         .iter()
-        .map(|p| p.label.chars().count())
+        .map(|&i| loc(&app.params[i]).chars().count())
         .max()
-        .unwrap_or(0)
-        .min(usize::from(area.width) / 2);
-    let mut cursor = None;
-    let lines: Vec<Line<'_>> = app
-        .params
+        .unwrap_or(10)
+        .max(10)
+        .min(width / 3);
+    let name_w = visible
         .iter()
-        .enumerate()
-        .skip(app.param_scroll)
-        .take(usize::from(area.height))
-        .map(|(i, p)| {
-            let (tag, color) = match p.kind {
-                ParamKind::Variable => ("var    ", Color::Blue),
-                ParamKind::Default => ("default", Color::Magenta),
-                ParamKind::Argument => ("arg    ", Color::Green),
-            };
-            let selected = i == app.param_selected;
-            let editing = selected && app.editing.is_some();
-            let value = if editing {
-                app.editing.clone().unwrap_or_default()
-            } else {
-                p.value.clone()
-            };
-            let mut vstyle = Style::new();
-            let mut lstyle = Style::new();
-            if selected && focused && !editing {
-                lstyle = lstyle.add_modifier(Modifier::REVERSED);
-            }
-            if editing {
-                vstyle = vstyle.fg(Color::Black).bg(Color::White);
-                let col = 8 + label_w + 2 + value.chars().count();
-                let row = i - app.param_scroll;
-                cursor = Some((
-                    area.x
-                        + u16::try_from(col)
-                            .unwrap_or(0)
-                            .min(area.width.saturating_sub(1)),
-                    area.y + u16::try_from(row).unwrap_or(0),
-                ));
-            }
-            Line::from(vec![
-                Span::styled(format!("{tag} "), Style::new().fg(color)),
-                Span::styled(format!("{:<label_w$}", p.label), lstyle),
-                Span::raw("  "),
-                Span::styled(value, vstyle),
-            ])
-        })
-        .collect();
+        .map(|&i| app.params[i].label.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(4)
+        .min(width / 3);
+    // 先頭の空白 1 と区切り " │ " 3 つぶん(9)を除いた残り。
+    let value_w = width.saturating_sub(kind_w + name_w + loc_w + 10).max(5);
+    let fit = |s: &str, w: usize| -> String {
+        if s.chars().count() > w {
+            let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
+            t.push('…');
+            t
+        } else {
+            format!("{s:<w$}")
+        }
+    };
+    let sep = Span::styled(" │ ", Style::new().fg(Color::DarkGray));
+    let head_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!(" {}", fit("kind", kind_w)), head_style),
+            sep.clone(),
+            Span::styled(fit("name", name_w), head_style),
+            sep.clone(),
+            Span::styled(fit("value", value_w), head_style),
+            sep.clone(),
+            Span::styled(fit("defined at", loc_w), head_style),
+        ]),
+        Line::styled(
+            format!(
+                "{}┼{}┼{}┼{}",
+                "─".repeat(kind_w + 2),
+                "─".repeat(name_w + 2),
+                "─".repeat(value_w + 2),
+                "─".repeat(loc_w + 1)
+            ),
+            Style::new().fg(Color::DarkGray),
+        ),
+    ];
+    let mut cursor = None;
+    let rows = usize::from(area.height).saturating_sub(2);
+    for (pos, &i) in visible.iter().enumerate().skip(app.param_scroll).take(rows) {
+        let p = &app.params[i];
+        let (tag, color) = match p.kind {
+            ParamKind::Variable => ("var", Color::Blue),
+            ParamKind::Default => ("default", Color::Magenta),
+            ParamKind::Argument => ("arg", Color::Green),
+        };
+        let selected = pos == app.param_selected;
+        let editing = selected && app.editing.is_some();
+        let value = if editing {
+            app.editing.clone().unwrap_or_default()
+        } else {
+            p.value.clone()
+        };
+        let mut row_style = Style::new();
+        if selected && focused && !editing {
+            row_style = row_style.add_modifier(Modifier::REVERSED);
+        }
+        let value_style = if editing {
+            Style::new().fg(Color::Black).bg(Color::White)
+        } else {
+            row_style
+        };
+        if editing {
+            let col = 1 + kind_w + 3 + name_w + 3 + value.chars().count().min(value_w);
+            let row = 2 + pos - app.param_scroll;
+            cursor = Some((
+                area.x
+                    + u16::try_from(col)
+                        .unwrap_or(0)
+                        .min(area.width.saturating_sub(1)),
+                area.y + u16::try_from(row).unwrap_or(0),
+            ));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {}", fit(tag, kind_w)), Style::new().fg(color)),
+            sep.clone(),
+            Span::styled(fit(&p.label, name_w), row_style),
+            sep.clone(),
+            Span::styled(fit(&value, value_w), value_style),
+            sep.clone(),
+            Span::styled(fit(&loc(p), loc_w), Style::new().fg(Color::DarkGray)),
+        ]));
+    }
     f.render_widget(Paragraph::new(lines), area);
     if let Some(pos) = cursor {
         f.set_cursor_position(pos);

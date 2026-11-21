@@ -85,6 +85,8 @@ pub struct Target {
     pub candidates: Vec<String>,
     /// ManagedTarget の候補の中で名前を探すスコープ(内側から順)。
     pub lookup: Vec<String>,
+    /// 値を決めるのに使った変数・引数(完全修飾名)。TUI で関係する値だけを見せるのに使う。
+    pub uses: Vec<String>,
 }
 
 impl Target {
@@ -105,6 +107,7 @@ impl Target {
             run: Vec::new(),
             candidates: Vec::new(),
             lookup: Vec::new(),
+            uses: Vec::new(),
         }
     }
 
@@ -375,6 +378,9 @@ impl Graph {
             for r in &t.run {
                 field("run", r);
             }
+            for u in &t.uses {
+                field("use", u);
+            }
             if !t.lookup.is_empty() {
                 field("lookup", &t.lookup.join(" "));
             }
@@ -435,6 +441,7 @@ impl Graph {
                     "output" => t.outputs.push(pair()?),
                     "env" => t.env.push(pair()?),
                     "run" => t.run.push(value.to_string()),
+                    "use" => t.uses.push(value.to_string()),
                     "lookup" => t.lookup = value.split(' ').map(String::from).collect(),
                     "candidate" => t.candidates.push(value.to_string()),
                     _ => return Err(err(&format!("unknown field '{key}'"))),
@@ -554,6 +561,7 @@ mod tests {
         a.outputs.push(("net".into(), "out/alu.v".into()));
         a.env.push(("LM_LICENSE_FILE".into(), "27000@lic".into()));
         a.run.push("yosys  -p \"x\"  ".into());
+        a.uses.push("chip.freq".into());
         a.location = Some(Location {
             file: "Flowfile".into(),
             line: 12,

@@ -109,6 +109,8 @@ pub struct App {
     pub param_selected: usize,
     pub param_scroll: usize,
     pub editing: Option<String>,
+    /// 選んだものに関係なく、すべての値を見せる。
+    pub params_all: bool,
     pub nodes: Vec<TreeNode>,
     pub status: HashMap<String, JobStatus>,
     pub start_ms: HashMap<String, u64>,
@@ -154,6 +156,7 @@ impl App {
             param_selected: 0,
             param_scroll: 0,
             editing: None,
+            params_all: false,
             nodes: Vec::new(),
             status: HashMap::new(),
             start_ms: HashMap::new(),
@@ -286,6 +289,7 @@ impl App {
         }
         self.selected = Some(target.to_string());
         self.log_scroll = 0;
+        self.reset_params_view();
         self.focus = Focus::Tree;
         self.ensure_visible();
     }
@@ -311,6 +315,7 @@ impl App {
         let next = cur.saturating_add_signed(delta).min(rows.len() - 1);
         self.selected = Some(rows[next].clone());
         self.log_scroll = 0;
+        self.reset_params_view();
         self.ensure_visible();
     }
 
@@ -810,6 +815,53 @@ impl App {
         }
     }
 
+    fn reset_params_view(&mut self) {
+        self.param_selected = 0;
+        self.param_scroll = 0;
+        self.editing = None;
+    }
+
+    /// Params タブに見せる値(`params` の添字)。
+    ///
+    /// - ジョブを選んでいれば、そのジョブが使う変数と引数、効いている Template の既定値
+    /// - namespace を選んでいれば、その中で定義された値
+    /// - 何も選んでいないか「すべて」なら全部
+    pub fn visible_params(&self) -> Vec<usize> {
+        use fm_lang::params::ParamKind;
+        let all = 0..self.params.len();
+        let Some(sel) = self.selected.as_deref().filter(|_| !self.params_all) else {
+            return all.collect();
+        };
+        if let Some(t) = self.targets.get(sel) {
+            let uses: HashSet<&str> = t.uses.iter().map(String::as_str).collect();
+            return all
+                .filter(|&i| {
+                    let p = &self.params[i];
+                    match p.kind {
+                        ParamKind::Variable | ParamKind::Argument => {
+                            uses.contains(p.label.as_str())
+                        }
+                        ParamKind::Default => {
+                            let mine = format!("{sel}.{}", p.key);
+                            let overridden = self
+                                .params
+                                .iter()
+                                .any(|q| q.kind == ParamKind::Argument && q.label == mine);
+                            t.template
+                                .as_deref()
+                                .is_some_and(|tp| p.label == format!("{tp}.{}", p.key))
+                                && uses.contains(mine.as_str())
+                                && !overridden
+                        }
+                    }
+                })
+                .collect();
+        }
+        let prefix = format!("{sel}.");
+        all.filter(|&i| self.params[i].label.starts_with(&prefix))
+            .collect()
+    }
+
     /// Params タブのキー。編集中は文字を受け取り、Enter で確定、Esc で取り消す。
     fn params_key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
         if let Some(buf) = self.editing.as_mut() {
@@ -817,7 +869,12 @@ impl App {
                 KeyCode::Enter => {
                     let value = buf.clone();
                     self.editing = None;
-                    if let Some(p) = self.params.get(self.param_selected).cloned() {
+                    let visible = self.visible_params();
+                    if let Some(p) = visible
+                        .get(self.param_selected)
+                        .and_then(|&i| self.params.get(i))
+                        .cloned()
+                    {
                         fx.push(Effect::SetParam { param: p, value });
                     }
                 }
@@ -830,8 +887,14 @@ impl App {
             }
             return;
         }
-        let n = self.params.len();
+        let visible = self.visible_params();
+        let n = visible.len();
         match k.code {
+            KeyCode::Char('a') => {
+                self.params_all = !self.params_all;
+                self.reset_params_view();
+                return;
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.param_selected = self.param_selected.saturating_sub(1)
             }
@@ -839,14 +902,18 @@ impl App {
                 self.param_selected = (self.param_selected + 1).min(n.saturating_sub(1));
             }
             KeyCode::Enter => {
-                if let Some(p) = self.params.get(self.param_selected) {
+                if let Some(p) = visible
+                    .get(self.param_selected)
+                    .and_then(|&i| self.params.get(i))
+                {
                     self.editing = Some(p.value.clone());
                 }
             }
             KeyCode::Esc => self.focus = Focus::Tree,
             _ => {}
         }
-        let height = usize::from(view::areas(self).right.height.saturating_sub(2)).max(1);
+        // 表の見出し 2 行ぶんを除いた高さ。
+        let height = usize::from(view::areas(self).right.height.saturating_sub(4)).max(1);
         if self.param_selected < self.param_scroll {
             self.param_scroll = self.param_selected;
         } else if self.param_selected >= self.param_scroll + height {
@@ -917,6 +984,9 @@ impl App {
                         let same = self.selected.as_deref() == Some(path.as_str());
                         self.selected = Some(path);
                         self.log_scroll = 0;
+                        if !same {
+                            self.reset_params_view();
+                        }
                         if group && same {
                             self.toggle_fold();
                         }
@@ -1218,6 +1288,7 @@ mod tests {
             value: "500".into(),
         };
         a.params = vec![p.clone()];
+        a.params_all = true;
         a.update(key(KeyCode::Enter));
         assert_eq!(a.editing.as_deref(), Some("500"));
         a.update(key(KeyCode::Backspace));
@@ -1235,6 +1306,51 @@ mod tests {
             }]
         );
         assert!(a.editing.is_none());
+    }
+
+    #[test]
+    fn params_follow_the_selected_job() {
+        use fm_lang::params::{Param, ParamKind};
+        let mut a = app();
+        let p = |kind, label: &str, key: &str| Param {
+            kind,
+            label: label.into(),
+            file: "Flowfile".into(),
+            line: 1,
+            key: key.into(),
+            value: "v".into(),
+        };
+        a.params = vec![
+            p(ParamKind::Variable, "cpu.freq", "freq"),
+            p(ParamKind::Variable, "rtl.width", "width"),
+            p(ParamKind::Default, "lib.synth.effort", "effort"),
+            p(ParamKind::Default, "lib.synth.module", "module"),
+            p(ParamKind::Argument, "cpu.alu.module", "module"),
+        ];
+        let mut t = fm_graph::Target::new("cpu.alu");
+        t.template = Some("lib.synth".into());
+        t.uses = vec![
+            "cpu.freq".into(),
+            "cpu.alu.module".into(),
+            "cpu.alu.effort".into(),
+        ];
+        a.targets.insert("cpu.alu".into(), t);
+        a.selected = Some("cpu.alu".into());
+        let labels = |a: &App| -> Vec<String> {
+            a.visible_params()
+                .iter()
+                .map(|&i| a.params[i].label.clone())
+                .collect()
+        };
+        // 使う変数・自分の引数・引数で上書きされていない既定値だけ。
+        assert_eq!(
+            labels(&a),
+            vec!["cpu.freq", "lib.synth.effort", "cpu.alu.module"]
+        );
+        a.selected = Some("rtl".into());
+        assert_eq!(labels(&a), vec!["rtl.width"]);
+        a.params_all = true;
+        assert_eq!(labels(&a).len(), 5);
     }
 
     #[test]
