@@ -876,6 +876,11 @@ impl Runner<'_> {
             }
         }
         let _ = std::fs::write(self.run.managed_path(name), record);
+        let children = Graph {
+            targets: inst.targets.clone(),
+            ..Graph::default()
+        };
+        let _ = std::fs::write(self.run.managed_graph_path(name), children.to_text());
 
         let names: BTreeSet<String> = inst.targets.iter().map(|t| t.name.clone()).collect();
         let infos = inst.targets.iter().map(TargetInfo::from_target).collect();

@@ -82,13 +82,19 @@ pub enum Effect {
     },
     /// 履歴のログを読む(結果は `AppEvent::LogLoaded`)。
     LoadLog(String),
+    /// ManagedTarget が生成した子の中身を読む(結果は `AppEvent::DetailsLoaded`)。
+    LoadChildren {
+        run_id: String,
+    },
     Quit,
 }
 
 pub struct App {
     pub infos: Vec<TargetInfo>,
-    /// 中間表現のターゲット(Target タブで中身を見せる)。
+    /// ターゲットの中身(Job detail で見せる)。中間表現のものと、実行時に生成された子。
     pub targets: HashMap<String, fm_graph::Target>,
+    /// namespace の変数 (完全修飾名, 値)。namespace を選んだときに見せる。
+    pub vars: Vec<(String, String)>,
     pub nodes: Vec<TreeNode>,
     pub status: HashMap<String, JobStatus>,
     pub start_ms: HashMap<String, u64>,
@@ -129,6 +135,7 @@ impl App {
         let mut app = Self {
             infos: Vec::new(),
             targets: HashMap::new(),
+            vars: Vec::new(),
             nodes: Vec::new(),
             status: HashMap::new(),
             start_ms: HashMap::new(),
@@ -353,6 +360,11 @@ impl App {
             E::LogLoaded { target, lines } => {
                 self.history_logs.insert(target, lines);
             }
+            E::DetailsLoaded(targets) => {
+                for t in targets {
+                    self.targets.insert(t.name.clone(), t);
+                }
+            }
             E::Message(m) => self.message = Some(m),
             E::Tick => self.tick += 1,
         }
@@ -397,6 +409,9 @@ impl App {
                     Some(parent.clone()),
                     format!("{parent} added {}", names.join(", ")),
                 );
+                if let Some(id) = &self.run_id {
+                    fx.push(Effect::LoadChildren { run_id: id.clone() });
+                }
             }
             Event::JobStarted { name, at_ms } => {
                 self.status.insert(name.clone(), JobStatus::Running);

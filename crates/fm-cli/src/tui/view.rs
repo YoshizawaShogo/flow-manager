@@ -8,7 +8,7 @@
 //! ├ notices ───────────────┤│                                      │
 //! │ ⌨ chip.fpu is waiting  ││                                      │
 //! └────────────────────────┘└──────────────────────────────────────┘
-//!  idle  r Run  a Run all  F Force rerun  f Rerun failed  s Stop job  S Stop all  q Quit
+//!  idle  Run (r)  Run all (a)  Force rerun (F)  Rerun failed (f)  Stop job (s)  Stop all (S)  Quit (q)
 //! ```
 //!
 //! マウスの当たり判定も、描画と同じ [`areas`] で求める(画面上の位置を覚えておかない)。
@@ -96,7 +96,7 @@ fn tab_label(t: Right) -> &'static str {
 }
 
 fn tab_width(t: Right) -> u16 {
-    u16::try_from(tab_label(t).chars().count() + 4).unwrap_or(u16::MAX)
+    u16::try_from(tab_label(t).chars().count() + 6).unwrap_or(u16::MAX)
 }
 
 /// タブの列の、`x` の位置にあるタブ。
@@ -170,7 +170,7 @@ pub fn button_at(app: &App, x: u16) -> Option<Button> {
 }
 
 fn button_width(b: Button) -> u16 {
-    u16::try_from(b.label().chars().count() + 4).unwrap_or(u16::MAX)
+    u16::try_from(b.label().chars().count() + 6).unwrap_or(u16::MAX)
 }
 
 fn status_style(s: JobStatus) -> Style {
@@ -510,13 +510,13 @@ fn draw_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
         let style = if t == app.right {
             Style::new()
                 .fg(Color::Black)
-                .bg(Color::Cyan)
+                .bg(Color::White)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(Color::Gray)
         };
         spans.push(Span::styled(
-            format!(" {} {} ", tab_key(t), tab_label(t)),
+            format!(" {} ({}) ", tab_label(t), tab_key(t)),
             style,
         ));
         spans.push(Span::raw(" "));
@@ -534,11 +534,7 @@ fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     };
     let dim = |s: String| Line::styled(s, Style::new().fg(Color::DarkGray));
     let Some(t) = app.targets.get(name) else {
-        return vec![dim(if app.infos.iter().any(|i| i.name == name) {
-            "generated at run time by a managed target; see its candidates in the parent".into()
-        } else {
-            "select a target to see its definition".into()
-        })];
+        return namespace_lines(app, name);
     };
     let mut out = Vec::new();
     let kind = match (t.kind == fm_graph::Kind::Managed, &t.template) {
@@ -590,6 +586,54 @@ fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     out
 }
 
+/// namespace を選んだとき: その中の変数と、配下のジョブ。
+fn namespace_lines(app: &App, name: &str) -> Vec<Line<'static>> {
+    let head = |s: &str| {
+        Line::styled(
+            s.to_string(),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )
+    };
+    let dim = |s: String| Line::styled(s, Style::new().fg(Color::DarkGray));
+    if name.is_empty() {
+        return vec![dim("select a job".into())];
+    }
+    let prefix = format!("{name}.");
+    let mut out = vec![Line::raw(format!("Namespace {name}"))];
+    let vars: Vec<String> = app
+        .vars
+        .iter()
+        .filter_map(|(n, v)| {
+            let rest = n.strip_prefix(&prefix)?;
+            (!rest.contains('.')).then(|| format!("{rest} = {v}"))
+        })
+        .collect();
+    if !vars.is_empty() {
+        out.push(Line::raw(""));
+        out.push(head("Variables"));
+        out.extend(vars.into_iter().map(|v| Line::raw(format!("  {v}"))));
+    }
+    let jobs: Vec<String> = app
+        .infos
+        .iter()
+        .filter(|i| i.name.starts_with(&prefix) && i.has_run)
+        .map(|i| {
+            let s = app.status_of(&i.name);
+            format!(
+                "{:<12} {}",
+                super::super::commands::util::status_word(s),
+                &i.name[prefix.len()..]
+            )
+        })
+        .collect();
+    if !jobs.is_empty() {
+        out.push(Line::raw(""));
+        out.push(head("Jobs"));
+        out.extend(jobs.into_iter().map(|j| Line::raw(format!("  {j}"))));
+    }
+    out
+}
+
 fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     let state = if app.running {
         Span::styled(" ● running ", Style::new().fg(Color::Blue))
@@ -601,7 +645,10 @@ fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     let mut spans = vec![state];
     for b in Button::ALL {
         let style = Style::new().bg(Color::DarkGray).fg(Color::White);
-        spans.push(Span::styled(format!(" {} {} ", b.key(), b.label()), style));
+        spans.push(Span::styled(
+            format!(" {} ({}) ", b.label(), b.key()),
+            style,
+        ));
         spans.push(Span::raw(" "));
     }
     if let Some(m) = &app.message {
@@ -683,7 +730,7 @@ mod tests {
             },
         ];
         let mut app = App::new(infos, 0);
-        app.size = (110, 20);
+        app.size = (130, 20);
         app.status.insert("chip.fpu".into(), JobStatus::Running);
         app.waiting_input.insert("chip.fpu".into());
         app.selected = Some("chip.fpu".into());
@@ -695,7 +742,7 @@ mod tests {
             Some("chip.fpu".into()),
             "chip.fpu is waiting".into(),
         );
-        let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        let mut t = Terminal::new(TestBackend::new(130, 20)).unwrap();
         t.draw(|f| draw(f, &app)).unwrap();
         let text: String = t
             .backend()
@@ -710,21 +757,35 @@ mod tests {
             "console: chip.fpu",
             "synthesizing",
             "Password:",
-            "r Run",
-            "q Quit",
+            "Run (r)",
+            "Quit (q)",
+            "Console (c)",
             "⌨",
         ] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
+        // namespace を選ぶと、変数と配下のジョブが出る。
+        app.vars.push(("chip.freq".into(), "500".into()));
+        let lines: Vec<String> = namespace_lines(&app, "chip")
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect();
+        assert!(lines.contains(&"  freq = 500".to_string()), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("running") && l.ends_with("fpu")),
+            "{lines:?}"
+        );
         // ボタンの当たり判定は描画と一致する。
         let mut x = 0;
-        while x < 110 && button_at(&app, x) != Some(Button::Quit) {
+        while x < 130 && button_at(&app, x) != Some(Button::Quit) {
             x += 1;
         }
-        let row: String = (0..110)
+        let row: String = (0..130)
             .map(|c| t.backend().buffer()[(c, 19)].symbol().to_string())
             .collect();
         let start = row.char_indices().nth(usize::from(x)).map_or(0, |(i, _)| i);
-        assert!(row[start..].starts_with(" q Quit"), "{row}");
+        assert!(row[start..].starts_with(" Quit (q)"), "{row}");
     }
 }

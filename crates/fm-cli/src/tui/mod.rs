@@ -33,6 +33,8 @@ use self::app::{App, Confirm, Effect, Level};
 use crate::commands::{Ctx, report_diags};
 
 const TICK: Duration = Duration::from_millis(250);
+/// 起動時に結果を読む過去の実行の数。
+const HISTORY_DEPTH: usize = 30;
 /// イベントをまとめて処理する上限の時間(出力が大量に流れても描画と操作を止めない)。
 const DRAIN_BUDGET: Duration = Duration::from_millis(8);
 
@@ -45,6 +47,7 @@ pub enum AppEvent {
     ShellExited,
     Planned(Result<Confirm, String>),
     LogLoaded { target: String, lines: Vec<String> },
+    DetailsLoaded(Vec<fm_graph::Target>),
     Message(String),
     Tick,
 }
@@ -64,6 +67,12 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
         .targets
         .iter()
         .map(|t| (t.name.clone(), t.clone()))
+        .collect();
+    app.vars = graph
+        .symbols
+        .iter()
+        .filter(|s| s.owner.is_none())
+        .map(|s| (s.name.clone(), s.value.clone()))
         .collect();
     load_history(&ws, &mut app);
     let stale = fm_engine::stale_reasons(&ws, &graph);
@@ -232,6 +241,10 @@ fn execute_effect(
             let lines = read_log(ws, &target);
             let _ = tx.send(AppEvent::LogLoaded { target, lines });
         }
+        Effect::LoadChildren { run_id } => {
+            let targets = history::read_managed_children(&ws.runs_dir().join(run_id));
+            let _ = tx.send(AppEvent::DetailsLoaded(targets));
+        }
     }
     false
 }
@@ -280,11 +293,26 @@ fn read_log(ws: &Workspace, target: &str) -> Vec<String> {
 }
 
 /// 最新の実行の結果を読み込む。生成された子(中間表現にないもの)も親の下に足す。
+/// 過去の実行の結果を読み込む。ジョブごとに、いちばん新しい実行での結果を使う
+/// (最新の実行に含まれていなかったジョブも、前の結果で表示する)。
 fn load_history(ws: &Workspace, app: &mut App) {
-    let Some((id, path)) = history::runs(ws).into_iter().next() else {
+    let runs: Vec<_> = history::runs(ws).into_iter().take(HISTORY_DEPTH).collect();
+    let Some((id, _)) = runs.first() else {
         return;
     };
-    let jobs = history::read_jobs(&path);
+    app.run_id = Some(id.clone());
+    let mut seen = std::collections::HashSet::new();
+    let mut jobs = Vec::new();
+    for (_, path) in &runs {
+        for t in history::read_managed_children(path) {
+            app.targets.entry(t.name.clone()).or_insert(t);
+        }
+        for j in history::read_jobs(path) {
+            if seen.insert(j.name.clone()) {
+                jobs.push(j);
+            }
+        }
+    }
     let mut infos = app.infos.clone();
     for j in &jobs {
         if infos.iter().any(|i| i.name == j.name) {
@@ -321,7 +349,6 @@ fn load_history(ws: &Workspace, app: &mut App) {
             app.reasons.insert(j.name, r);
         }
     }
-    app.run_id = Some(id);
 }
 
 fn spawn_input(tx: Sender<AppEvent>) {

@@ -101,7 +101,7 @@ fm tui
 ## TUI
 
 ```text
-╭ jobs · run 20261121-093351 · ● 1 ───────────╮  c Console   d Job detail   t Shell
+╭ jobs · run 20261121-093351 · ● 1 ───────────╮  Console (c)   Job detail (d)   Shell (t)
 │▾ ◓ chip                            2/6      │╭ console: chip.fpu ──────────────────────╮
 │    ✔ lint            09:33:51     0:00      ││ synthesizing fpu at 500 MHz             │
 │    ⌨ fpu             09:33:51     1:12      ││ Password: █                             │
@@ -109,7 +109,7 @@ fm tui
 ╭ notices (1) ────────────────────────────────╮│                                         │
 │⌨ chip.fpu is waiting for input              ││                                         │
 ╰─────────────────────────────────────────────╯╰─────────────────────────────────────────╯
- ● running  r Run  a Run all  F Force rerun  f Rerun failed  s Stop job  S Stop all  q Quit
+ ● running  Run (r)  Run all (a)  Force rerun (F)  Rerun failed (f)  Stop job (s)  Stop all (S)  Quit (q)
 ```
 
 - **左上**: ジョブの階層。状態(✔ 完了(最新で飛ばしたものも含む)、回転 実行中、⌨ 点滅 入力待ち、✘ 失敗)・
@@ -119,7 +119,7 @@ fm tui
 - **右(タブ)**:
   - `c` Console: 選んだジョブの端末。出力を見る(ホイールか `[` `]` で遡る)。右ペインをクリックするか `i` で、
     そのジョブの標準入力に打てる。入力待ちのお知らせから飛ぶと、最初から打てる状態で開く
-  - `d` Job detail: 選んだジョブの中身(種類・依存・入出力・Env・展開済みの Run)
+  - `d` Job detail: 選んだジョブの中身(種類・依存・入出力・Env・展開済みの Run)。namespace を選ぶと、その変数と配下のジョブ
   - `t` Shell: 普通のシェル(ここで `fm` コマンドも打てる)
   - 打っている状態から抜けるのは Ctrl-O
 - **下(コマンド)**: `r` 選んだもの、`a` 全部(どちらも最新なら実行しない)、`F` 選んだものを最新でもやり直す

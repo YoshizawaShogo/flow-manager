@@ -81,6 +81,11 @@ impl RunDir {
         self.path.join("managed").join(format!("{target}.flow"))
     }
 
+    /// ManagedTarget が生成した子の中身(中間表現と同じテキスト形式)。
+    pub fn managed_graph_path(&self, target: &str) -> PathBuf {
+        managed_graph_path(&self.path, target)
+    }
+
     /// ManagedTarget の Enable 要求を書き込むファイル。
     pub fn enable_path(&self, target: &str) -> PathBuf {
         self.path.join("managed").join(format!("{target}.enable"))
@@ -100,6 +105,30 @@ impl RunDir {
         )?;
         Ok(())
     }
+}
+
+/// 実行 `run` で ManagedTarget `target` が生成した子の中身のファイル。
+pub fn managed_graph_path(run: &Path, target: &str) -> PathBuf {
+    run.join("managed").join(format!("{target}.graph"))
+}
+
+/// 実行 `run` で生成された子の中身を、すべて読む。
+pub fn read_managed_children(run: &Path) -> Vec<fm_graph::Target> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(run.join("managed"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "graph")
+            && let Ok(text) = std::fs::read_to_string(&p)
+            && let Ok(g) = fm_graph::Graph::from_text(&text)
+        {
+            out.extend(g.targets);
+        }
+    }
+    out
 }
 
 /// 実行 ID(UTC の日時)。
