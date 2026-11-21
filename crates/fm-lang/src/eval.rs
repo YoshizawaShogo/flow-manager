@@ -17,6 +17,7 @@ use fm_graph::{EnvRecord, GlobRecord, Graph, Kind, Location, Source, Symbol, Tar
 use crate::diag::{Diag, Loc};
 use crate::parse::{BlockKind, Def, Loader, Parser, Stmt, Value, parse_candidates};
 use crate::print::print_def;
+use crate::types::Ty;
 use crate::value::{Piece, normalize_path, parse_template};
 
 /// ManagedTarget が入れ子で子を生成できる深さの上限。
@@ -40,8 +41,8 @@ enum ParamValue {
 enum EKind {
     Root,
     Namespace,
-    Var(Value),
-    Param(ParamValue),
+    Var(Value, Ty),
+    Param(ParamValue, Ty),
     Io {
         output: bool,
         value: Value,
@@ -252,7 +253,7 @@ impl<'r> Ev<'r> {
                     .insert(
                         scope,
                         &a.name,
-                        EKind::Var(a.value.clone()),
+                        EKind::Var(a.value.clone(), a.ty.clone()),
                         Some(a.loc.clone()),
                         pos,
                     )
@@ -267,6 +268,18 @@ impl<'r> Ev<'r> {
                     }
                 }
                 Stmt::Def(d) => {
+                    // 既定値に参照がなければ、使われなくてもここで型を確かめる。
+                    for p in &d.params {
+                        if let Some(v) = &p.default
+                            && !v.raw.contains("${")
+                            && let Err(why) = p.ty.check(&v.raw)
+                        {
+                            self.error(Diag::error(
+                                Some(&v.loc),
+                                format!("the default of '{}' must be {}: {why}", p.name, p.ty),
+                            ));
+                        }
+                    }
                     let def = Rc::new((**d).clone());
                     let concrete = !d.kind.is_template();
                     let kind = EKind::Def {
@@ -429,7 +442,13 @@ impl<'r> Ev<'r> {
                 },
             };
             let pos = self.next_pos();
-            self.insert(inst, &p.name, EKind::Param(pv), Some(p.loc.clone()), pos)?;
+            self.insert(
+                inst,
+                &p.name,
+                EKind::Param(pv, p.ty.clone()),
+                Some(p.loc.clone()),
+                pos,
+            )?;
         }
         self.populate(inst, &def);
         Ok(inst)
@@ -477,6 +496,12 @@ impl<'r> Ev<'r> {
         }
     }
 
+    /// 値が型に合うかを確かめる(展開した後の値で)。
+    fn check_type(&self, id: Id, ty: &Ty, value: &str, at: &Loc) -> Result<(), Diag> {
+        ty.check(value)
+            .map_err(|why| Diag::error(Some(at), format!("'{}' must be {ty}: {why}", self.fq(id))))
+    }
+
     fn value_of(&self, id: Id, at: &Loc) -> Result<Resolved, Diag> {
         if let Some(r) = self.memo.borrow().get(&id) {
             return Ok(r.clone());
@@ -503,21 +528,26 @@ impl<'r> Ev<'r> {
     fn compute(&self, id: Id, at: &Loc) -> Result<Resolved, Diag> {
         let ent = &self.ents[id];
         match &ent.kind {
-            EKind::Var(v) => {
+            EKind::Var(v, ty) => {
                 let mut r = self.expand(v, ent.parent.unwrap_or(ROOT), Some(id))?;
+                self.check_type(id, ty, &r.text, &v.loc)?;
                 r.vars.insert(self.fq(id));
                 Ok(r)
             }
-            EKind::Param(ParamValue::Expr { value, scope }) => {
+            EKind::Param(ParamValue::Expr { value, scope }, ty) => {
                 let mut r = self.expand(value, *scope, Some(id))?;
+                self.check_type(id, ty, &r.text, &value.loc)?;
                 r.vars.insert(self.fq(id));
                 Ok(r)
             }
-            EKind::Param(ParamValue::Literal(s)) => Ok(Resolved {
-                text: s.clone(),
-                vars: [self.fq(id)].into(),
-                ..Resolved::default()
-            }),
+            EKind::Param(ParamValue::Literal(s), ty) => {
+                self.check_type(id, ty, s, at)?;
+                Ok(Resolved {
+                    text: s.clone(),
+                    vars: [self.fq(id)].into(),
+                    ..Resolved::default()
+                })
+            }
             EKind::Io { output, value } => {
                 let owner = ent.parent.unwrap_or(ROOT);
                 let r = self.expand(value, owner, Some(id))?;
@@ -835,7 +865,7 @@ impl<'r> Ev<'r> {
             let ent = &self.ents[c];
             let at = ent.loc.clone().unwrap_or_else(|| Loc::new("?", 0));
             let owner = match &ent.kind {
-                EKind::Var(_) | EKind::Param(_) => None,
+                EKind::Var(..) | EKind::Param(..) => None,
                 EKind::Io { .. } => Some(self.fq(ent.parent.unwrap_or(ROOT))),
                 EKind::Def { concrete: true, .. } => Some(self.fq(c)),
                 EKind::Namespace | EKind::Frozen { .. } => {
@@ -864,7 +894,7 @@ impl<'r> Ev<'r> {
                 continue;
             }
             let what = match &ent.kind {
-                EKind::Var(_) => "variable",
+                EKind::Var(..) => "variable",
                 EKind::Def {
                     def,
                     concrete: false,
@@ -1333,7 +1363,7 @@ impl Ev<'_> {
                 })?;
             }
             match &mut self.ents[cur].kind {
-                EKind::Var(v) => {
+                EKind::Var(v, _) => {
                     *v = value.clone();
                     self.ents[cur].used.set(true);
                 }

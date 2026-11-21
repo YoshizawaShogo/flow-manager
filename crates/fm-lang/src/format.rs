@@ -30,6 +30,17 @@ fn is_trivia(line: &str) -> bool {
     t.is_empty() || t.starts_with('#')
 }
 
+/// `name : type` を `name: type` にそろえる(型の中の空白は `Ty` の書き方に従う)。
+fn typed_lhs(lhs: &str) -> String {
+    match crate::types::split_typed(lhs) {
+        Some((name, ty)) => match crate::types::Ty::parse(ty) {
+            Ok(t) => format!("{name}: {t}"),
+            Err(_) => format!("{name}: {ty}"),
+        },
+        None => lhs.trim().to_string(),
+    }
+}
+
 /// 整形する。字下げが壊れているなど、構造が読めないときは `Err`。
 pub fn format(text: &str) -> Result<String, String> {
     let lines: Vec<&str> = text.lines().collect();
@@ -217,13 +228,14 @@ fn normalize(header: &str) -> String {
             words.join(" ")
         }
     } else if let Some((l, r)) = code.split_once('=') {
+        let l = typed_lhs(l);
         if r.trim().is_empty() {
-            format!("{} =", l.trim())
+            format!("{l} =")
         } else {
-            format!("{} = {}", l.trim(), r.trim())
+            format!("{l} = {}", r.trim())
         }
     } else {
-        code.trim().to_string()
+        typed_lhs(code)
     };
     match comment {
         Some(c) => format!("{body}  {c}"),

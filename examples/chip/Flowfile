@@ -9,7 +9,8 @@
 Pool synth_license = 1
 
 Namespace chip:
-    freq = 500
+    # 周波数(MHz)。Params タブで変えられる。範囲の外の値は fm build が弾く。
+    freq: int(100..1000) = 500
 
     Namespace tools:
         Source flows/tools.flow
@@ -35,7 +36,7 @@ Namespace chip:
             done
         Template fix
             Param
-                module
+                module: str
             Output
                 eco = out/${module}.eco
             Run

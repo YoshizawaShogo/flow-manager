@@ -12,8 +12,8 @@ pub fn print_def(def: &Def, indent: usize, out: &mut Vec<String>) {
         out.push(format!("{p1}Param"));
         for p in &def.params {
             match &p.default {
-                Some(d) => out.push(format!("{p2}{} = {}", p.name, d.raw)),
-                None => out.push(format!("{p2}{}", p.name)),
+                Some(d) => out.push(format!("{p2}{}: {} = {}", p.name, p.ty, d.raw)),
+                None => out.push(format!("{p2}{}: {}", p.name, p.ty)),
             }
         }
     }
@@ -37,7 +37,7 @@ pub fn print_def(def: &Def, indent: usize, out: &mut Vec<String>) {
     }
     for st in &def.body {
         match st {
-            Stmt::Var(a) => out.push(format!("{p1}{} = {}", a.name, a.value.raw)),
+            Stmt::Var(a) => out.push(format!("{p1}{}: {} = {}", a.name, a.ty, a.value.raw)),
             Stmt::Def(d) => print_def(d, indent + 4, out),
             Stmt::Enable(e) => {
                 let mut line = format!("{p1}Enable {}", e.template.join("."));

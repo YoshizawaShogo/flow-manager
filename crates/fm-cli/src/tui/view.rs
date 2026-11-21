@@ -1347,13 +1347,14 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
     let short = |l: &str| l.strip_prefix(prefix.as_str()).unwrap_or(l).to_string();
     let width = usize::from(area.width);
     let kind_w = 7;
-    let loc = |p: &fm_lang::params::Param| format!("{}:{}", p.file, p.line);
+    // 値の型(書ける値の範囲)。定義の場所は出さない(この表で編集できるので)。
+    let loc = |p: &fm_lang::params::Param| p.ty.to_string();
     let name_head = if prefix.is_empty() {
         "name".to_string()
     } else {
         format!("name ({prefix}…)")
     };
-    // 定義の場所と名前は(上限まで)省略せずに出し、値の列に残りを使う。
+    // 型と名前は(上限まで)省略せずに出し、値の列に残りを使う。
     let loc_w = visible
         .iter()
         .map(|&i| loc(&app.params[i]).chars().count())
@@ -1380,7 +1381,7 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
             sep.clone(),
             Span::styled(fit_head("value", value_w), head_style),
             sep.clone(),
-            Span::styled(fit_head("defined at", loc_w), head_style),
+            Span::styled(fit_head("type", loc_w), head_style),
         ]),
         Line::styled(
             format!(
@@ -1438,7 +1439,7 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
             sep.clone(),
             value_cell,
             sep.clone(),
-            Span::styled(fit_tail(&loc(p), loc_w), Style::new().fg(Color::DarkGray)),
+            Span::styled(fit_head(&loc(p), loc_w), Style::new().fg(Color::DarkGray)),
         ]));
     }
     f.render_widget(Paragraph::new(lines), area);
@@ -1446,14 +1447,37 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
     if let Some(p) = visible.get(app.param_selected).map(|&i| &app.params[i])
         && area.height > 3
     {
-        let full = Line::from(vec![
-            Span::styled(
-                format!(" {}", p.label),
-                Style::new().add_modifier(Modifier::BOLD),
+        let dim = Style::new().fg(Color::DarkGray);
+        let full = match (&app.editing, p.ty.choices()) {
+            // enum の編集中は、候補を出す(Tab で切り替える)。
+            (Some(buf), Some(choices)) => {
+                let mut spans = vec![Span::styled(" Tab:", dim)];
+                for c in choices {
+                    let style = if c == buf {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::new()
+                    };
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(c.clone(), style));
+                }
+                spans.push(Span::styled("   Enter to set, Esc to cancel", dim));
+                Line::from(spans)
+            }
+            (Some(_), None) => Line::styled(
+                format!(" {}: {}   Enter to set, Esc to cancel", p.label, p.ty),
+                dim,
             ),
-            Span::raw(format!(" = {}", p.value)),
-            Span::styled(format!("   {}", loc(p)), Style::new().fg(Color::DarkGray)),
-        ]);
+            (None, _) => Line::from(vec![
+                Span::styled(
+                    format!(" {}", p.label),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(": {}", p.ty), dim),
+                Span::raw(format!(" = {}", p.value)),
+                Span::styled("   click or Enter to edit", dim),
+            ]),
+        };
         let r = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
         f.render_widget(Paragraph::new(full).wrap(Wrap { trim: false }), r);
     }

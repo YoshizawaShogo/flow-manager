@@ -1153,6 +1153,29 @@ impl App {
                     }
                 }
                 KeyCode::Esc => self.editing = None,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    // enum なら、候補を順に切り替える。
+                    let visible = self.visible_params();
+                    if let Some(choices) = visible
+                        .get(self.param_selected)
+                        .and_then(|&i| self.params.get(i))
+                        .and_then(|p| p.ty.choices())
+                        .filter(|c| !c.is_empty())
+                        .map(<[String]>::to_vec)
+                    {
+                        let n = choices.len();
+                        let now = self.editing.clone().unwrap_or_default();
+                        let cur = choices.iter().position(|c| *c == now);
+                        let next = match (cur, k.code == KeyCode::BackTab) {
+                            (Some(i), false) => (i + 1) % n,
+                            (Some(i), true) => (i + n - 1) % n,
+                            (None, _) => 0,
+                        };
+                        if let Some(b) = self.editing.as_mut() {
+                            *b = choices[next].clone();
+                        }
+                    }
+                }
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -1311,10 +1334,16 @@ impl App {
                             self.focus = Focus::Terminal;
                             // 枠(1 行)と表の見出し(2 行)の下が、見えている先頭の行。
                             let first = a.right.y + 3;
-                            if y >= first && self.editing.is_none() {
+                            if y >= first {
                                 let row = usize::from(y - first) + self.param_scroll;
-                                if row < self.visible_params().len() {
+                                if let Some(p) = self
+                                    .visible_params()
+                                    .get(row)
+                                    .and_then(|&i| self.params.get(i))
+                                {
+                                    // クリックした行を、そのまま編集する。
                                     self.param_selected = row;
+                                    self.editing = Some(p.value.clone());
                                 }
                             }
                         }
@@ -1614,6 +1643,10 @@ mod tests {
             line: 2,
             key: "freq".into(),
             value: "500".into(),
+            ty: fm_lang::types::Ty::Int {
+                min: None,
+                max: None,
+            },
         };
         a.params = vec![p.clone()];
         a.params_all = true;
@@ -1647,6 +1680,7 @@ mod tests {
             line: 1,
             key: key.into(),
             value: "v".into(),
+            ty: fm_lang::types::Ty::Str,
         };
         a.params = vec![
             p(ParamKind::Variable, "cpu.freq", "freq"),
@@ -1694,6 +1728,7 @@ mod tests {
                 line: i + 1,
                 key: format!("v{i}"),
                 value: "x".into(),
+                ty: fm_lang::types::Ty::Str,
             })
             .collect();
         a.right = Right::Params;
@@ -1707,13 +1742,46 @@ mod tests {
             }))
         };
         // 描画では、枠の下に見出し 2 行があり、その下から各行が並ぶ。
+        // クリックした行が選ばれ、そのまま編集が始まる。
         a.update(click(right.y + 3 + 2));
         assert_eq!(a.param_selected, 2);
+        assert_eq!(a.editing.as_deref(), Some("x"));
         a.update(click(right.y + 3));
         assert_eq!(a.param_selected, 0);
         // 見出しをクリックしても選び直さない。
         a.update(click(right.y + 1));
         assert_eq!(a.param_selected, 0);
+    }
+
+    #[test]
+    fn enum_values_are_picked_with_tab() {
+        use fm_lang::params::{Param, ParamKind};
+        let mut a = app();
+        a.params_all = true;
+        a.right = Right::Params;
+        a.focus = Focus::Terminal;
+        a.params = vec![Param {
+            kind: ParamKind::Default,
+            label: "lib.synth.effort".into(),
+            file: "Flowfile".into(),
+            line: 1,
+            key: "effort".into(),
+            value: "medium".into(),
+            ty: fm_lang::types::Ty::parse("enum(low, medium, high)").unwrap(),
+        }];
+        a.update(key(KeyCode::Enter));
+        assert_eq!(a.editing.as_deref(), Some("medium"));
+        a.update(key(KeyCode::Tab));
+        assert_eq!(a.editing.as_deref(), Some("high"));
+        a.update(key(KeyCode::Tab));
+        assert_eq!(a.editing.as_deref(), Some("low"));
+        a.update(key(KeyCode::BackTab));
+        assert_eq!(a.editing.as_deref(), Some("high"));
+        let fx = a.update(key(KeyCode::Enter));
+        assert!(
+            matches!(&fx[..], [Effect::SetParam { value, .. }] if value == "high"),
+            "{fx:?}"
+        );
     }
 
     #[test]

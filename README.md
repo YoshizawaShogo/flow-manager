@@ -161,10 +161,11 @@ fm tui
   - `d` Job detail: 選んだジョブの中身(種類・依存・入出力・Env・展開済みの Run)。namespace を選ぶと、その変数と配下のジョブ
     - Input をクリックすると `$VISUAL` / `$EDITOR`(なければ `vi`)で、Output は `$PAGER`(なければ `less`)で開く。
     - `e` か「defined at」のクリックで、ジョブを定義している行をエディタで開く(`+行番号` を渡す)。閉じると `fm build` をやり直す。
-  - `p` Params: フローで使う値の表(種類・名前・値・定義の場所)。ジョブを選ぶと、そのジョブが使う変数・自分の
+  - `p` Params: フローで使う値の表(種類・名前・値・型)。ジョブを選ぶと、そのジョブが使う変数・自分の
     Enable の引数・効いている Template の既定値だけ、namespace を選ぶとその中の値だけを出す(`a` で全部と切り替え)。
-    名前は `${...}` で参照するときと同じ(`chip.alu.module` など)。Enter で書き換え、もう一度 Enter で確定すると、
-    Flowfile の該当箇所の値だけを置き換えて(インデントとコメントはそのまま)`fm build` をやり直す。Esc で取り消し
+    名前は `${...}` で参照するときと同じ(`chip.alu.module` など)。行をクリックするか Enter で書き換え、もう一度
+    Enter で確定すると、Flowfile の該当箇所の値だけを置き換えて(インデントとコメントはそのまま)`fm build` を
+    やり直す。enum は Tab で候補を切り替える。型に合わない値は書き込まない。Esc で取り消し
   - `t` Shell: 普通のシェル(ここで `fm` コマンドも打てる)
   - `b` Branches: ブランチを開く・マージを依頼する・本体で取り込むか決める(ボタンはクリックで押す)。
     本体でブランチがあれば、このタブから始まる
@@ -183,16 +184,16 @@ fm tui
 ## Flowfile
 
 ```text
-cc = gcc                                  # 変数(単一代入。同じ名前を 2 回定義するとエラー)
+cc: str = gcc                             # 変数(型を書く。単一代入。同じ名前を 2 回定義するとエラー)
 Pool lic = 2                              # 同時に 2 つまで
 
 Namespace chip:                           # スコープ。何度でも開き直せる
-    freq = 500
+    freq: int(100..1000) = 500            # 範囲つきの整数
 
     Template synth                        # Enable で実体化する定義
         Param
-            module
-            effort = medium               # 既定値
+            module: str
+            effort: enum(low, medium, high) = medium    # 既定値
         Pool lic
         Input
             rtl = src/${module}.v
@@ -224,6 +225,19 @@ Variant slow                              # fm --variant slow …
   `Variant`)。この形の語は予約語専用。
 - **名前**(変数・ターゲット・namespace)は小文字・数字・`_` だけ(`[a-z][a-z0-9_]*`)。
   同じ階層で namespace・変数・ターゲットの名前は重複できない。
+- **型**: 変数と Template の `Param` には必ず型を書く(`name: 型 = 値`)。利用者が Params タブで値を変えても、
+  間違った値を `fm build`(TUI の Reload)で弾けるように。
+
+  | 型 | 書ける値 |
+  |---|---|
+  | `str` | 何でもよい(制約がないときはこれを書く) |
+  | `int` / `int(1..64)` | 整数 / 範囲つきの整数(両端を含む。`int(1..)`・`int(..64)` も書ける) |
+  | `float` | 数(整数も書ける) |
+  | `path` | パス 1 つ(空白を含まない。存在するかは確かめない) |
+  | `enum(low, medium, high)` | 並べた値のどれか |
+
+  値は `${...}` を展開した後で確かめる。確かめるのは、変数の定義・Template の既定値(使われなくても)・
+  Enable の引数(実行時に ManagedTarget が作る子も)・Variant の差し替え・Params タブでの入力。
 - **参照**は `${name}` だけ。`$var` はシェルにそのまま渡る(Make のように `$$` と書く必要はない)。
   シェルに `${…}` を渡したいときは `$${…}`。
 - **名前解決**: `${a.b.c}` の先頭 `a` を内側のスコープから外側へ探し、残りはその中を辿る。
@@ -284,7 +298,7 @@ ManagedTarget timing
         done
     Template fix                                # 候補(普通の構文で書くので fm build で検査できる)
         Param
-            module
+            module: str
         Output
             eco = out/${module}.eco
         Run

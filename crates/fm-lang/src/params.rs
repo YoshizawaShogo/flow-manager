@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use crate::diag::Diag;
-use crate::parse::{Parser, Stmt};
+use crate::parse::{Def, Parser, Stmt};
+use crate::types::Ty;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamKind {
@@ -32,6 +33,8 @@ pub struct Param {
     pub key: String,
     /// 書かれている値(展開前)。
     pub value: String,
+    /// 値の型(Enable の引数は、その Template の Param の型)。
+    pub ty: Ty,
 }
 
 /// `root` の Flowfile(と Source したファイル)から、変えられる値を書かれた順に集める。
@@ -39,8 +42,10 @@ pub fn collect(root: &Path) -> Result<Vec<Param>, Diag> {
     let loader = |p: &str| std::fs::read_to_string(root.join(p)).ok();
     let mut parser = Parser::new(&loader);
     let stmts = parser.parse_root("Flowfile")?;
+    let mut templates = Vec::new();
+    collect_templates(&stmts, "", &mut templates);
     let mut out = Vec::new();
-    walk(&stmts, "", &mut out);
+    walk(&stmts, "", &templates, &mut out);
     Ok(out)
 }
 
@@ -52,7 +57,55 @@ fn join(prefix: &str, name: &str) -> String {
     }
 }
 
-fn walk(stmts: &[Stmt], prefix: &str, out: &mut Vec<Param>) {
+/// Template ごとの (完全修飾名, Param の型)。
+type Templates = Vec<(String, Vec<(String, Ty)>)>;
+
+fn collect_templates(stmts: &[Stmt], prefix: &str, out: &mut Templates) {
+    for st in stmts {
+        match st {
+            Stmt::Namespace { name, body, .. } => {
+                collect_templates(body, &join(prefix, name), out);
+            }
+            Stmt::Def(d) => {
+                let me = join(prefix, &d.name);
+                if d.kind.is_template() {
+                    out.push((me.clone(), param_types(d)));
+                }
+                collect_templates(&d.body, &me, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn param_types(d: &Def) -> Vec<(String, Ty)> {
+    d.params
+        .iter()
+        .map(|p| (p.name.clone(), p.ty.clone()))
+        .collect()
+}
+
+/// Enable が指す Template の、引数 `key` の型。書かれた名前(`tools.synth`)で終わる Template のうち、
+/// Enable を書いた場所に近いものを選ぶ。
+fn arg_type(templates: &Templates, prefix: &str, template: &str, key: &str) -> Ty {
+    let mut best: Option<(&Vec<(String, Ty)>, usize)> = None;
+    for (fq, params) in templates {
+        if fq == template || fq.ends_with(&format!(".{template}")) {
+            let shared = fq
+                .chars()
+                .zip(prefix.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if best.is_none_or(|(_, n)| shared > n) {
+                best = Some((params, shared));
+            }
+        }
+    }
+    best.and_then(|(params, _)| params.iter().find(|(k, _)| k == key))
+        .map_or(Ty::Str, |(_, t)| t.clone())
+}
+
+fn walk(stmts: &[Stmt], prefix: &str, templates: &Templates, out: &mut Vec<Param>) {
     for st in stmts {
         match st {
             Stmt::Var(a) => out.push(Param {
@@ -62,8 +115,11 @@ fn walk(stmts: &[Stmt], prefix: &str, out: &mut Vec<Param>) {
                 line: a.loc.line,
                 key: a.name.clone(),
                 value: a.value.raw.clone(),
+                ty: a.ty.clone(),
             }),
-            Stmt::Namespace { name, body, .. } => walk(body, &join(prefix, name), out),
+            Stmt::Namespace { name, body, .. } => {
+                walk(body, &join(prefix, name), templates, out);
+            }
             Stmt::Def(d) => {
                 let me = join(prefix, &d.name);
                 for p in &d.params {
@@ -75,10 +131,11 @@ fn walk(stmts: &[Stmt], prefix: &str, out: &mut Vec<Param>) {
                             line: p.loc.line,
                             key: p.name.clone(),
                             value: v.raw.clone(),
+                            ty: p.ty.clone(),
                         });
                     }
                 }
-                walk(&d.body, &me, out);
+                walk(&d.body, &me, templates, out);
             }
             Stmt::Enable(e) => {
                 let me = join(prefix, &e.name);
@@ -90,6 +147,7 @@ fn walk(stmts: &[Stmt], prefix: &str, out: &mut Vec<Param>) {
                         line: e.loc.line,
                         key: k.clone(),
                         value: v.raw.clone(),
+                        ty: arg_type(templates, prefix, &e.template.join("."), k),
                     });
                 }
             }
@@ -106,6 +164,11 @@ pub fn set(root: &Path, p: &Param, new_value: &str) -> Result<(), String> {
     }
     if p.kind == ParamKind::Argument && new_value.chars().any(char::is_whitespace) {
         return Err("Enable arguments cannot contain spaces".into());
+    }
+    // 参照を含まない値は、書き込む前に型を確かめる(間違った値を Flowfile に残さない)。
+    if !new_value.contains("${") {
+        p.ty.check(new_value)
+            .map_err(|why| format!("{} must be {}: {why}", p.label, p.ty))?;
     }
     let path = root.join(&p.file);
     let text =
@@ -137,7 +200,8 @@ fn stale() -> String {
 /// `  name = old  # comment` の old を置き換える。
 fn replace_assignment(line: &str, key: &str, new_value: &str) -> Option<String> {
     let (lhs, rhs) = line.split_once('=')?;
-    if lhs.trim() != key {
+    let name = lhs.split_once(':').map_or(lhs, |(n, _)| n);
+    if name.trim() != key {
         return None;
     }
     let comment = comment_of(rhs);
@@ -194,7 +258,7 @@ mod tests {
             root.join("Flowfile"),
             "\
 Namespace chip:
-    freq = 500   # MHz
+    freq: int(100..1000) = 500   # MHz
     Namespace tools:
         Source lib/t.flow
     Enable tools.synth module=alu effort=low As alu
@@ -203,7 +267,7 @@ Namespace chip:
         .unwrap();
         std::fs::write(
             root.join("lib/t.flow"),
-            "Template synth\n    Param\n        module\n        effort = medium\n    Run\n        x ${module}\n",
+            "Template synth\n    Param\n        module: str\n        effort: enum(low, medium, high) = medium\n    Run\n        x ${module}\n",
         )
         .unwrap();
         let ps = collect(root).unwrap();
@@ -222,14 +286,30 @@ Namespace chip:
         set(root, &ps[0], "600").unwrap();
         set(root, &ps[1], "high").unwrap();
         set(root, &ps[3], "${chip.freq}").unwrap();
+        // 型に合わない値は書き込まない(Enable の引数は、Template の Param の型で確かめる)。
+        let e = set(root, &ps[0], "fast").unwrap_err();
+        assert!(e.contains("chip.freq must be int(100..1000)"), "{e}");
+        assert!(set(root, &ps[0], "5000").is_err());
+        assert!(
+            set(root, &ps[3], "max")
+                .unwrap_err()
+                .contains("not one of low, medium, high")
+        );
+        assert_eq!(ps[3].ty.to_string(), "enum(low, medium, high)");
         let flow = std::fs::read_to_string(root.join("Flowfile")).unwrap();
-        assert!(flow.contains("    freq = 600  # MHz\n"), "{flow}");
+        assert!(
+            flow.contains("    freq: int(100..1000) = 600  # MHz\n"),
+            "{flow}"
+        );
         assert!(
             flow.contains("    Enable tools.synth module=alu effort=${chip.freq} As alu\n"),
             "{flow}"
         );
         let lib = std::fs::read_to_string(root.join("lib/t.flow")).unwrap();
-        assert!(lib.contains("        effort = high\n"), "{lib}");
+        assert!(
+            lib.contains("        effort: enum(low, medium, high) = high\n"),
+            "{lib}"
+        );
 
         assert!(set(root, &ps[2], "a b").is_err());
         // 行がずれていたら書き換えない。

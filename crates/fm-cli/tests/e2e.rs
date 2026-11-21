@@ -145,7 +145,7 @@ ManagedTarget gen
         done
     Template item
         Param
-            name
+            name: str
         Output
             o = items/${name}.txt
         Run
@@ -200,7 +200,7 @@ fn variants_see_their_own_files_at_the_same_paths() {
     std::fs::write(
         d.join("Flowfile"),
         "\
-freq = 500
+freq: str = 500
 Target synth
     Output
         rpt = out/rpt.txt

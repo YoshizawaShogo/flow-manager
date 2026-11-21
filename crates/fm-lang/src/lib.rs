@@ -11,6 +11,7 @@ pub mod format;
 pub mod params;
 pub mod parse;
 pub mod print;
+pub mod types;
 pub mod value;
 
 pub use diag::{Diag, Loc, Severity};
