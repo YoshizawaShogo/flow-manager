@@ -44,43 +44,88 @@ pub struct StateDb {
     path: PathBuf,
     records: HashMap<String, Record>,
     log: Option<File>,
+    /// 使っている間の共有ロック(書き直しは、ほかに誰も使っていないときだけ)。
+    _lock: crate::lock::StateLock,
+}
+
+/// 記録を全部読む: (ターゲットごとの最新の記録, 行数)。中断で壊れた最終行は読み飛ばす。
+fn read_all(path: &Path) -> (HashMap<String, Record>, usize) {
+    let mut records = HashMap::new();
+    let mut lines = 0usize;
+    if let Ok(f) = File::open(path) {
+        for line in BufReader::new(f).lines() {
+            let Ok(line) = line else { break };
+            lines += 1;
+            match serde_json::from_str::<Entry>(&line) {
+                Ok(Entry::Put { target, record }) => {
+                    records.insert(target, record);
+                }
+                Ok(Entry::Remove { target }) => {
+                    records.remove(&target);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    (records, lines)
+}
+
+/// 最新の記録だけに書き直す。
+fn compact(path: &Path, records: &HashMap<String, Record>) -> anyhow::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        let mut keys: Vec<&String> = records.keys().collect();
+        keys.sort();
+        for k in keys {
+            let e = Entry::Put {
+                target: k.clone(),
+                record: records[k].clone(),
+            };
+            writeln!(f, "{}", serde_json::to_string(&e)?)?;
+        }
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 impl StateDb {
     pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
         fs::create_dir_all(state_dir)?;
+        let lock = crate::lock::StateLock::shared(state_dir)?;
         let path = state_dir.join("state.jsonl");
-        let mut records = HashMap::new();
-        let mut lines = 0usize;
-        if let Ok(f) = File::open(&path) {
-            for line in BufReader::new(f).lines() {
-                let Ok(line) = line else { break };
-                lines += 1;
-                // 中断で壊れた最終行は読み飛ばす。
-                match serde_json::from_str::<Entry>(&line) {
-                    Ok(Entry::Put { target, record }) => {
-                        records.insert(target, record);
-                    }
-                    Ok(Entry::Remove { target }) => {
-                        records.remove(&target);
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
+        let (records, lines) = read_all(&path);
         let mut db = Self {
             path,
             records,
             log: None,
+            _lock: lock,
         };
         if lines > 200 && lines > db.records.len() * 3 {
-            db.compact()?;
+            // ほかの実行が追記している最中に書き直すと、その追記が消えるので、ひとりのときだけ。
+            let records = db.records.clone();
+            let path = db.path.clone();
+            db._lock.if_alone(|| compact(&path, &records))?;
+            db.log = None;
         }
         Ok(db)
     }
 
     pub fn get(&self, target: &str) -> Option<&Record> {
         self.records.get(target)
+    }
+
+    /// ほかの実行が書いたかもしれないので、1 つのターゲットの記録をファイルから読み直す。
+    pub fn refresh(&mut self, target: &str) {
+        let (mut all, _) = read_all(&self.path);
+        match all.remove(target) {
+            Some(r) => {
+                self.records.insert(target.to_string(), r);
+            }
+            None => {
+                self.records.remove(target);
+            }
+        }
     }
 
     /// すべての記録(ターゲット名と、前回成功したときの記録)。
@@ -103,25 +148,6 @@ impl StateDb {
                 target: target.to_string(),
             })?;
         }
-        Ok(())
-    }
-
-    fn compact(&mut self) -> anyhow::Result<()> {
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            let mut keys: Vec<&String> = self.records.keys().collect();
-            keys.sort();
-            for k in keys {
-                let e = Entry::Put {
-                    target: k.clone(),
-                    record: self.records[k].clone(),
-                };
-                writeln!(f, "{}", serde_json::to_string(&e)?)?;
-            }
-        }
-        fs::rename(&tmp, &self.path)?;
-        self.log = None;
         Ok(())
     }
 

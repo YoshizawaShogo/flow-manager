@@ -245,6 +245,8 @@ struct Node {
     reused: bool,
     /// 子の失敗(ManagedTarget・親ジョブの完了時の結果に使う)。
     child_failed: Option<String>,
+    /// ほかの実行がロックを持っていて待っている(その説明)。
+    lock_wait: Option<String>,
 }
 
 struct Running {
@@ -257,6 +259,8 @@ struct Running {
     warned_silence: bool,
     /// 入力待ちと確定している。
     waiting_input: bool,
+    /// このジョブのロック(終わって記録を書くまで持つ)。
+    _lock: Option<crate::lock::JobLock>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +320,8 @@ pub fn execute(
         rx: prepared.rx,
         nodes: HashMap::new(),
         ready: BTreeSet::new(),
+        blocked: BTreeSet::new(),
+        last_lock_retry: Instant::now(),
         running: HashMap::new(),
         pool_use: HashMap::new(),
         last_input_check: Instant::now(),
@@ -351,6 +357,9 @@ pub fn execute(
     r.finish(targets)
 }
 
+/// ほかの実行が持っているロックを取り直す間隔。
+const LOCK_RETRY: Duration = Duration::from_millis(200);
+
 struct Runner<'a> {
     ws: &'a Workspace,
     graph: Graph,
@@ -364,6 +373,9 @@ struct Runner<'a> {
     nodes: HashMap<String, Node>,
     /// (優先度の高い順, 記述順, 名前)
     ready: BTreeSet<(Reverse<i64>, usize, String)>,
+    /// ほかの実行がロックを持っていて待っているジョブ(少し後で取り直す)。
+    blocked: BTreeSet<(Reverse<i64>, usize, String)>,
+    last_lock_retry: Instant,
     running: HashMap<String, Running>,
     pool_use: HashMap<String, usize>,
     last_input_check: Instant,
@@ -433,9 +445,17 @@ impl Runner<'_> {
                 self.stop_all();
             }
             if !self.stopping {
+                // ロック待ちのものも、ときどき取り直してみる。
+                if self.last_lock_retry.elapsed() >= LOCK_RETRY {
+                    self.last_lock_retry = Instant::now();
+                    let blocked = std::mem::take(&mut self.blocked);
+                    self.ready.extend(blocked);
+                }
                 self.start_ready();
             }
-            if self.running.is_empty() && (self.ready.is_empty() || self.stopping) {
+            if self.running.is_empty()
+                && ((self.ready.is_empty() && self.blocked.is_empty()) || self.stopping)
+            {
                 break;
             }
             match self.rx.recv_timeout(Duration::from_millis(200)) {
@@ -464,11 +484,14 @@ impl Runner<'_> {
             });
             let Some(key) = pick.cloned() else { return };
             self.ready.remove(&key);
-            self.start(&key.2);
+            if !self.start(&key.2) {
+                self.blocked.insert(key);
+            }
         }
     }
 
-    fn start(&mut self, name: &str) {
+    /// 着手する。ほかの実行がこのジョブのロックを持っていたら、何もせず false を返す。
+    fn start(&mut self, name: &str) -> bool {
         let t = self.target(name).clone();
         let node = &self.nodes[name];
         if node.own_done || t.run.is_empty() {
@@ -490,13 +513,43 @@ impl Runner<'_> {
             };
             let reason = node.child_failed.clone();
             self.complete(name, status, 0, None, reason, None);
-            return;
+            return true;
         }
         if let Some(why) = node.child_failed.clone() {
             // 子が失敗した親は、自分の Run を実行しない。
             self.skip(name, why);
-            return;
+            return true;
         }
+        // 同じジョブを 2 つの実行が同時に動かさない。取れたら、相手が書いたかもしれない記録を
+        // 読み直してから判定する(相手が作ったばかりなら、たいてい最新になる)。
+        let holder = format!("run {} (pid {})", self.run.id, std::process::id());
+        let lock = match crate::lock::JobLock::try_acquire(self.ws, name, &holder) {
+            Ok(crate::lock::TryLock::Acquired(l)) => {
+                self.state.refresh(name);
+                Some(l)
+            }
+            Ok(crate::lock::TryLock::Held(by)) => {
+                if self.nodes[name].lock_wait.is_none() {
+                    self.message(
+                        "info",
+                        &format!("{name} is running in {by}; waiting for it"),
+                    );
+                    self.bus.emit(Event::JobQueued {
+                        name: name.to_string(),
+                    });
+                }
+                self.nodes.get_mut(name).expect("node").lock_wait = Some(by);
+                return false;
+            }
+            Err(e) => {
+                self.message(
+                    "warning",
+                    &format!("cannot lock {name}: {e:#}; running anyway"),
+                );
+                None
+            }
+        };
+        self.nodes.get_mut(name).expect("node").lock_wait = None;
         let reason = if self.opts.force.contains(name) {
             Some("forced".into())
         } else {
@@ -514,16 +567,17 @@ impl Runner<'_> {
                 .unwrap_or_default();
             self.nodes.get_mut(name).expect("node").reused = true;
             self.apply_enables(name, &lines, 0, now_ms());
-            return;
+            return true;
         }
         let Some(reason) = reason else {
             self.complete(name, JobStatus::UpToDate, 0, None, None, None);
-            return;
+            return true;
         };
-        self.launch(&t, reason);
+        self.launch(&t, reason, lock);
+        true
     }
 
-    fn launch(&mut self, t: &Target, reason: String) {
+    fn launch(&mut self, t: &Target, reason: String, lock: Option<crate::lock::JobLock>) {
         let name = t.name.clone();
         let mut env = t.env.clone();
         env.push(("FM_TARGET".into(), name.clone()));
@@ -587,6 +641,7 @@ impl Runner<'_> {
                         last_output: Instant::now(),
                         warned_silence: false,
                         waiting_input: false,
+                        _lock: lock,
                     },
                 );
             }

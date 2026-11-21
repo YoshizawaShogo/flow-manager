@@ -604,3 +604,39 @@ ManagedTarget gen
     lines.sort_unstable();
     assert_eq!(lines, ["a", "b"], "{made:?}");
 }
+
+#[test]
+fn two_runs_at_once_do_not_run_the_same_job_twice() {
+    let flow = "\
+Target slow
+    Output
+        o = out/slow.txt
+    Run
+        echo run >> count.log
+        sleep 1
+        echo done > ${o}
+Target other
+    Output
+        o = out/other.txt
+    Run
+        echo other > ${o}
+";
+    let env = setup(flow);
+    let opts = || RunOptions {
+        jobs: 2,
+        ..RunOptions::default()
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run_with(&env, &["slow"], opts()));
+        // A が slow を動かし始めてから、B も slow(と別のジョブ)を頼む。
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let b = s.spawn(|| run_with(&env, &["slow", "other"], opts()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.0 && b.0, "{a:?} {b:?}");
+    // slow は 1 回だけ動き、B は待ってから「最新」として飛ばす。別のジョブはすぐ動く。
+    assert_eq!(read(&env, "count.log"), "run\n");
+    assert_eq!(status_of(&a.1, "slow"), JobStatus::Ok);
+    assert_eq!(status_of(&b.1, "slow"), JobStatus::UpToDate);
+    assert_eq!(status_of(&b.1, "other"), JobStatus::Ok);
+}

@@ -35,7 +35,7 @@ glob = "0.3"
 nix = { version = "0.31", features = ["signal", "process", "sched", "mount", "ptrace", "fs", "user", "term"] }
 # 疑似端末を制御端末にする ioctl と端末サイズの設定を、unsafe なしで呼ぶため(nix では unsafe になる)。
 # Bytecode Alliance が管理し、std の一部の実装にも使われている。
-rustix = { version = "1", features = ["process", "termios"] }
+rustix = { version = "1", features = ["fs", "process", "termios"] }
 # シリアライズの事実上の標準(serde-rs、dtolnay 氏ほか)。状態・履歴・イベントの JSON に使う。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
