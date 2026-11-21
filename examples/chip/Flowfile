@@ -21,6 +21,7 @@ Namespace chip:
         Output
             report = out/lint.txt
         Run
+            sleep 2
             grep -n TODO ${rtl} > ${report} || true
 
     Enable tools.synth module=alu As alu
@@ -31,6 +32,7 @@ Namespace chip:
         Input
             logs = ${alu.log} ${fpu.log}
         Run
+            sleep 1
             for m in $(grep -h '^ERROR timing' ${logs} | awk '{print $3}' | tr -d :); do
                 Enable fix module=$m As $m
             done
@@ -40,6 +42,7 @@ Namespace chip:
             Output
                 eco = out/${module}.eco
             Run
+                sleep 4
                 echo "ECO for ${module}: upsize cells on critical path" | tee ${eco}
 
     Target top
@@ -52,6 +55,7 @@ Namespace chip:
         Output
             net = out/top.net
         Run
+            sleep 3
             cat ${alu} ${fpu} > ${net}
             echo "top assembled from $(cat ${alu}) + $(cat ${fpu}) lines"
 

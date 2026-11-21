@@ -15,9 +15,12 @@ includes: str = -I common
 Template object
     Param
         src: path
+        # サンプル用: 本物のビルドのように時間がかかるふりをする秒数。
+        delay: int(0..10) = 2
     Input
         c = ${src}
     Output
         o = build/obj/${src}.o
     Run
+        sleep ${delay}
         ${cc} ${cflags} ${includes} -c ${c} -o ${o}

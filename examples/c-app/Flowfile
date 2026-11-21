@@ -6,6 +6,7 @@
 #   scripts/report.sh  bash: 2 つを組み合わせて「1 行あたりの単語数」の統計を出す
 #
 # 流れ: .c → .o(1 ファイル 1 ジョブ)→ ライブラリ / リンク → bash で結合 → 結果の確認
+# 重いジョブの雰囲気を出すため、各ジョブは 1〜10 秒ほど sleep する(delay=N は .o を作る秒数)。
 #
 #   fm run                   # 確認のあと実行
 #   fm tui                   # 画面で見る・操作する
@@ -17,8 +18,8 @@ Namespace c:
 
 # 共通ライブラリ: 2 つのソース → 2 つのオブジェクト → libcommon.a
 Namespace common:
-    Enable c.object src=common/text.c As text
-    Enable c.object src=common/numbers.c As numbers
+    Enable c.object src=common/text.c delay=3 As text
+    Enable c.object src=common/numbers.c delay=2 As numbers
 
     Target lib
         Input
@@ -26,13 +27,14 @@ Namespace common:
         Output
             a = build/lib/libcommon.a
         Run
+            sleep 1
             rm -f ${a}
             ar rcs ${a} ${objs}
 
 # プログラム 1
 Namespace stats:
-    Enable c.object src=stats/main.c As main
-    Enable c.object src=stats/summary.c As summary
+    Enable c.object src=stats/main.c delay=5 As main
+    Enable c.object src=stats/summary.c delay=4 As summary
 
     Target bin
         Input
@@ -41,13 +43,14 @@ Namespace stats:
         Output
             exe = build/bin/stats
         Run
+            sleep 2
             ${c.cc} -o ${exe} ${objs} ${lib}
 
 # プログラム 2
 Namespace words:
-    Enable c.object src=words/main.c As main
-    Enable c.object src=words/count.c As count
-    Enable c.object src=words/freq.c As freq
+    Enable c.object src=words/main.c delay=6 As main
+    Enable c.object src=words/count.c delay=3 As count
+    Enable c.object src=words/freq.c delay=8 As freq
 
     Target bin
         Input
@@ -56,6 +59,7 @@ Namespace words:
         Output
             exe = build/bin/words
         Run
+            sleep 3
             ${c.cc} -o ${exe} ${objs} ${lib}
 
 # 言語をまたぐところ: C の 2 つのプログラムを bash で組み合わせる。
@@ -68,6 +72,7 @@ Target report
     Output
         report = build/report.txt
     Run
+        sleep 4
         bash ${script} ${stats} ${words} ${text} > ${report}
         cat ${report}
 
@@ -76,6 +81,7 @@ Target check
     Input
         report = ${report.report}
     Run
+        sleep 1
         grep -q '^lines: 6$' ${report}
         grep -q '^mean: 7.00$' ${report}
         grep -q '^top: the ' ${report}
