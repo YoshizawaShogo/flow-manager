@@ -77,22 +77,20 @@ impl Button {
 }
 
 /// 右ペインのタブ。
-pub const TABS: [Right; 4] = [Right::Log, Right::Target, Right::Input, Right::Shell];
+pub const TABS: [Right; 3] = [Right::Console, Right::Target, Right::Shell];
 
 pub fn tab_key(t: Right) -> char {
     match t {
-        Right::Log => 'o',
+        Right::Console => 'c',
         Right::Target => 'd',
-        Right::Input => 'i',
         Right::Shell => 't',
     }
 }
 
 fn tab_label(t: Right) -> &'static str {
     match t {
-        Right::Log => "Log",
+        Right::Console => "Console",
         Right::Target => "Target",
-        Right::Input => "Input",
         Right::Shell => "Shell",
     }
 }
@@ -400,18 +398,11 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 .collect();
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
-        Right::Log | Right::Input => {
+        Right::Console => {
             let target = app.log_target();
             let mut title = match &target {
-                Some(t) => format!(
-                    " {}: {t} ",
-                    if app.right == Right::Input {
-                        "input"
-                    } else {
-                        "log"
-                    }
-                ),
-                None => " log ".into(),
+                Some(t) => format!(" console: {t} "),
+                None => " console ".into(),
             };
             if let Some(t) = &target {
                 if let Some(r) = app.reasons.get(t)
@@ -419,8 +410,8 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 {
                     title.push_str(&format!("── {r} "));
                 }
-                if app.right == Right::Input {
-                    title.push_str("── Ctrl-O to leave ");
+                if focused {
+                    title.push_str("── typing; Ctrl-O to stop ");
                 }
             }
             let blk = block(title, focused);
@@ -447,7 +438,7 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 .collect();
             let n = shown.len();
             f.render_widget(Paragraph::new(shown), inner);
-            if app.right == Right::Input && focused && app.log_scroll == 0 {
+            if focused && app.log_scroll == 0 {
                 // カーソルを最後の行の末尾に置く(打った文字はジョブの端末がエコーする)。
                 let last = lines.last().map_or(0, |l| l.chars().count());
                 let row = u16::try_from(n.saturating_sub(1)).unwrap_or(0);
@@ -716,7 +707,7 @@ mod tests {
         for want in [
             "jobs",
             "notices (1)",
-            "log: chip.fpu",
+            "console: chip.fpu",
             "synthesizing",
             "Password:",
             "r Run",

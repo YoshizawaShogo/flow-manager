@@ -31,12 +31,10 @@ pub enum Focus {
 /// 右ペインの表示。種類ごとに 1 つだけ(ありえない組み合わせを作らない)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Right {
-    /// 選んだジョブの出力。
-    Log,
+    /// 選んだジョブの端末: 出力を見て、右ペインにフォーカスすると入力もできる。
+    Console,
     /// 選んだターゲットの定義(入出力・依存・展開済みの Run など)。
     Target,
-    /// 選んだジョブの標準入力にキーを送る(画面は出力のまま)。
-    Input,
     Shell,
 }
 
@@ -150,7 +148,7 @@ impl App {
             notice_selected: 0,
             notice_scroll: 0,
             focus: Focus::Tree,
-            right: Right::Log,
+            right: Right::Console,
             log_scroll: 0,
             shell: None,
             left_width: 48,
@@ -337,7 +335,7 @@ impl App {
             E::ShellExited => {
                 self.shell = None;
                 if self.right == Right::Shell {
-                    self.right = Right::Log;
+                    self.right = Right::Console;
                     self.focus = Focus::Tree;
                 }
                 self.message = Some("the shell exited".into());
@@ -358,7 +356,7 @@ impl App {
             E::Message(m) => self.message = Some(m),
             E::Tick => self.tick += 1,
         }
-        if matches!(self.right, Right::Log | Right::Input)
+        if self.right == Right::Console
             && let Some(e) = self.log_effect()
         {
             fx.push(e);
@@ -434,11 +432,11 @@ impl App {
                     let why = reason.unwrap_or_else(|| "failed".into());
                     self.notify(Level::Error, Some(name.clone()), format!("{name}: {why}"));
                 }
-                if self.right == Right::Input
+                // 入力していたジョブが終わったら、入力をやめる(表示は Console のまま)。
+                if self.right == Right::Console
                     && self.selected.as_deref() == Some(&name)
                     && self.focus == Focus::Terminal
                 {
-                    self.right = Right::Log;
                     self.focus = Focus::Tree;
                 }
             }
@@ -452,7 +450,7 @@ impl App {
                     self.notices.push(NoticeItem {
                         level: Level::Warning,
                         target: Some(name.clone()),
-                        text: format!("{name} is waiting for input ({detail}); press i to type"),
+                        text: format!("{name} is waiting for input ({detail}); Enter here to type"),
                         input_wait: true,
                     });
                 } else {
@@ -512,7 +510,7 @@ impl App {
                     }
                     fx.push(Effect::ShellWrite(data));
                 }
-                (Focus::Terminal, Right::Input) => {
+                (Focus::Terminal, Right::Console) => {
                     if let Some(t) = self.selected_target() {
                         fx.push(Effect::Session(Request::Input {
                             name: t,
@@ -565,7 +563,7 @@ impl App {
                         fx.push(Effect::ShellWrite(bytes));
                     }
                 }
-                Right::Input => {
+                Right::Console => {
                     if let (Some(t), Some(bytes)) = (self.selected_target(), keys::encode(k, false))
                     {
                         self.log_scroll = 0;
@@ -575,7 +573,7 @@ impl App {
                         }));
                     }
                 }
-                Right::Log | Right::Target => self.focus = Focus::Tree,
+                Right::Target => self.focus = Focus::Tree,
             }
             return;
         }
@@ -596,6 +594,12 @@ impl App {
                     Focus::Tree
                 };
             }
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Char('j' | 'k' | 'c')
+                if self.focus == Focus::Notices =>
+            {
+                self.notice_key(k);
+            }
+            KeyCode::Char('i') => self.start_typing(),
             KeyCode::Char(c) if view::TABS.iter().any(|t| view::tab_key(*t) == c) => {
                 if let Some(t) = view::TABS.into_iter().find(|t| view::tab_key(*t) == c) {
                     self.select_tab(t, fx);
@@ -644,8 +648,28 @@ impl App {
 
     pub fn open_notice(&mut self, idx: usize) {
         self.notice_selected = idx;
-        if let Some(t) = self.notices.get(idx).and_then(|n| n.target.clone()) {
-            self.jump_to(&t);
+        let Some(n) = self.notices.get(idx).cloned() else {
+            return;
+        };
+        if let Some(t) = &n.target {
+            self.jump_to(t);
+            if n.input_wait {
+                self.right = Right::Console;
+                self.start_typing();
+            }
+        }
+    }
+
+    /// Console で、選んだジョブの標準入力にキーを送り始める。
+    pub fn start_typing(&mut self) {
+        match self.selected_target() {
+            Some(t) if self.status_of(&t) == JobStatus::Running => {
+                self.right = Right::Console;
+                self.focus = Focus::Terminal;
+                self.log_scroll = 0;
+                self.message = Some(format!("typing into {t}; Ctrl-O to stop"));
+            }
+            _ => self.message = Some("select a running job to type into it".into()),
         }
     }
 
@@ -755,20 +779,11 @@ impl App {
     /// 右ペインのタブを切り替える。
     pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
         match tab {
-            Right::Log | Right::Target => {
+            Right::Console | Right::Target => {
                 self.right = tab;
                 self.focus = Focus::Tree;
                 self.log_scroll = 0;
             }
-            Right::Input => match self.selected_target() {
-                Some(t) if self.status_of(&t) == JobStatus::Running => {
-                    self.right = Right::Input;
-                    self.focus = Focus::Terminal;
-                    self.log_scroll = 0;
-                    self.message = Some(format!("typing into {t}; Ctrl-O to leave"));
-                }
-                _ => self.message = Some("select a running job to type into it".into()),
-            },
             Right::Shell => {
                 self.right = Right::Shell;
                 self.focus = Focus::Terminal;
@@ -826,8 +841,12 @@ impl App {
                     if row < self.notices.len() {
                         self.open_notice(row);
                     }
-                } else if inside(a.right) && self.right != Right::Log {
-                    self.focus = Focus::Terminal;
+                } else if inside(a.right) {
+                    match self.right {
+                        Right::Console => self.start_typing(),
+                        Right::Shell => self.focus = Focus::Terminal,
+                        Right::Target => {}
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
@@ -1078,7 +1097,7 @@ mod tests {
         assert_eq!(a.right, Right::Target);
         let tabs = view::areas(&a).tabs;
         let mut x = tabs.x;
-        while view::tab_at(&a, x) != Some(Right::Log) {
+        while view::tab_at(&a, x) != Some(Right::Console) {
             x += 1;
         }
         let click = MouseEvent {
@@ -1088,7 +1107,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         a.update(AppEvent::Term(TermEvent::Mouse(click)));
-        assert_eq!(a.right, Right::Log);
+        assert_eq!(a.right, Right::Console);
     }
 
     #[test]
