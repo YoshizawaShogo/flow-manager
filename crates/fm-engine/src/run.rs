@@ -142,8 +142,6 @@ pub fn plan(
             Some("forced by --always".to_string())
         } else if opts.force.contains(name) {
             Some("forced".to_string())
-        } else if t.kind == Kind::Managed {
-            Some("managed targets always run".to_string())
         } else if let Some(d) = upstream {
             Some(format!("dependency {d} will run"))
         } else {
@@ -245,6 +243,8 @@ struct Node {
     ran: bool,
     /// ManagedTarget の Run が終わり、子の完了を待っている。
     own_done: bool,
+    /// ManagedTarget の判定を省き、前回の Enable の要求で子を作った。
+    reused: bool,
     /// 子の失敗(ManagedTarget・親ジョブの完了時の結果に使う)。
     child_failed: Option<String>,
     /// 失敗を処理する側(上流の失敗で起動した ManagedTarget と、その子)。
@@ -491,7 +491,7 @@ impl Runner<'_> {
             let node = &self.nodes[name];
             let status = match &node.child_failed {
                 Some(_) => JobStatus::Failed,
-                None if node.own_done || ran => JobStatus::Ok,
+                None if ran || (node.own_done && !node.reused) => JobStatus::Ok,
                 None => JobStatus::UpToDate,
             };
             let reason = node.child_failed.clone();
@@ -509,14 +509,25 @@ impl Runner<'_> {
             Some("forced by --always".into())
         } else if self.opts.force.contains(name) {
             Some("forced".into())
-        } else if t.kind == Kind::Managed {
-            Some("managed target".into())
+        } else if t.kind == Kind::Managed && node.handler {
+            Some("handling an upstream failure".into())
         } else {
             match decide(self.ws, &t, self.state.get(name), &self.cache) {
                 Decision::UpToDate => None,
                 Decision::Run(r) => Some(r),
             }
         };
+        if reason.is_none() && t.kind == Kind::Managed {
+            // 入力が変わっていない: 判定のスクリプトは実行せず、前回の要求で子を作る。
+            let lines = self
+                .state
+                .get(name)
+                .map(|r| r.enables.clone())
+                .unwrap_or_default();
+            self.nodes.get_mut(name).expect("node").reused = true;
+            self.apply_enables(name, &lines, 0, now_ms());
+            return;
+        }
         let Some(reason) = reason else {
             self.complete(name, JobStatus::UpToDate, 0, None, None, None);
             return;
@@ -801,8 +812,32 @@ impl Runner<'_> {
     fn expand_managed(&mut self, name: &str, duration: u64, start_ms: u64) {
         let file = self.run.enable_path(name);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from)
+            .collect();
+        if self.apply_enables(name, &lines, duration, start_ms) {
+            // 次回、入力が変わっていなければこの要求を使う。
+            let t = self.target(name).clone();
+            let mut rec = make_record(self.ws, &t, &self.cache, &[], duration);
+            rec.enables = lines;
+            if let Err(e) = self.state.put(name, rec) {
+                self.message("error", &format!("cannot write state: {e:#}"));
+            }
+        }
+    }
+
+    /// Enable の要求から子を作る。要求を受け付けたら true。
+    fn apply_enables(
+        &mut self,
+        name: &str,
+        lines: &[String],
+        duration: u64,
+        start_ms: u64,
+    ) -> bool {
         let mut requests = Vec::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        for line in lines {
             let words: Vec<String> = line.split('\t').map(String::from).collect();
             match fm_lang::parse_enable_args(&words) {
                 Ok(r) => requests.push(r),
@@ -816,22 +851,27 @@ impl Runner<'_> {
                         Some(msg),
                         Some(start_ms),
                     );
-                    return;
+                    return false;
                 }
             }
         }
         if requests.is_empty() {
             // Run の結果は記録済みなので、履歴を重複させない。
             self.nodes.get_mut(name).expect("node").own_done = true;
+            let status = if self.nodes[name].reused {
+                JobStatus::UpToDate
+            } else {
+                JobStatus::Ok
+            };
             self.complete(
                 name,
-                JobStatus::Ok,
+                status,
                 duration,
                 Some(0),
                 Some("enabled nothing".into()),
                 Some(start_ms),
             );
-            return;
+            return true;
         }
         let result = fm_lang::instantiate(&self.graph, name, &requests, &self.ws.root);
         let inst = match result {
@@ -850,7 +890,7 @@ impl Runner<'_> {
                     Some(msg),
                     Some(start_ms),
                 );
-                return;
+                return false;
             }
         };
         // 生成した子を履歴に残す(テキスト)。
@@ -895,6 +935,7 @@ impl Runner<'_> {
                 self.nodes.get_mut(n).expect("node").handler = true;
             }
         }
+        true
     }
 
     fn record_job(

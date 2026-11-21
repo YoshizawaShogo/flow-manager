@@ -26,6 +26,10 @@ pub struct Record {
     pub outputs: Vec<(String, FileSig)>,
     pub duration_ms: u64,
     pub finished_ms: u64,
+    /// ManagedTarget が前回出した Enable の要求(1 件 1 行、語はタブ区切り)。
+    /// 入力が変わっていなければ、判定のスクリプトを実行せずにこれで子を作る。
+    #[serde(default)]
+    pub enables: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +175,10 @@ pub fn command_hash(t: &Target) -> String {
     for (n, p) in &t.outputs {
         put("o", &format!("{n}={p}"));
     }
+    // ManagedTarget の候補が変われば、判定をやり直す。
+    for c in &t.candidates {
+        put("c", c);
+    }
     h.finalize().to_hex().to_string()
 }
 
@@ -252,6 +260,7 @@ pub fn make_record(
         outputs,
         duration_ms,
         finished_ms: crate::hash::now_ms(),
+        enables: Vec::new(),
     }
 }
 
@@ -312,6 +321,7 @@ mod tests {
             outputs: vec![],
             duration_ms: 1,
             finished_ms: 2,
+            enables: Vec::new(),
         };
         {
             let mut db = StateDb::open(dir.path()).unwrap();

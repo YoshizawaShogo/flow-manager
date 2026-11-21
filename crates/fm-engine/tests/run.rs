@@ -493,3 +493,48 @@ fn force_reruns_only_the_selected_targets() {
     assert_eq!(status_of(&r, "app"), JobStatus::Ok);
     assert_eq!(read(&env, "runs.log"), "gen\napp\napp\n");
 }
+
+#[test]
+fn managed_targets_reuse_their_decision_when_inputs_are_unchanged() {
+    let flow = "\
+ManagedTarget gen
+    Input
+        list = items.txt
+    Run
+        echo decided >> decisions.log
+        for m in $(cat ${list}); do
+            printf 'item\\tname=%s\\tAs\\t%s\\n' $m $m >> \"$FM_ENABLE_FILE\"
+        done
+    Template item
+        Param
+            name
+        Output
+            o = out/${name}.txt
+        Run
+            echo ${name} > ${o}
+";
+    let env = setup(flow);
+    write(&env, "items.txt", "a b\n");
+    let (ok, r) = run(&env, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "gen.a"), JobStatus::Ok);
+
+    // 入力が同じなら判定のスクリプトは実行せず、前回の要求で子を作る(子も最新)。
+    let (ok, r) = run(&env, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "gen"), JobStatus::UpToDate);
+    assert_eq!(status_of(&r, "gen.b"), JobStatus::UpToDate);
+    assert_eq!(read(&env, "decisions.log"), "decided\n");
+
+    // 子の出力が消えていれば、判定は省いたまま子だけ作り直す。
+    std::fs::remove_file(env.ws.root.join("out/a.txt")).unwrap();
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "gen.a"), JobStatus::Ok);
+    assert_eq!(read(&env, "decisions.log"), "decided\n");
+
+    // 入力が変われば判定をやり直す。
+    write(&env, "items.txt", "a c\n");
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "gen.c"), JobStatus::Ok);
+    assert_eq!(read(&env, "decisions.log"), "decided\ndecided\n");
+}
