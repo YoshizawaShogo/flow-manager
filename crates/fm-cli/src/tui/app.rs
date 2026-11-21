@@ -103,6 +103,15 @@ impl Shown {
     }
 }
 
+/// 状態を確かめた結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// 今実行したら動くジョブと理由。
+    pub outdated: BTreeMap<String, String>,
+    /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。`.fm/state.jsonl` の記録から。
+    pub last_ran: HashMap<String, (u64, u64)>,
+}
+
 /// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Open {
@@ -200,6 +209,8 @@ pub struct App {
     /// 今実行したら動くジョブと、その理由(入力・コマンドが変わった、上流が動く)。
     /// 実行していない間に確かめ直す。
     pub outdated: BTreeMap<String, String>,
+    /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。
+    pub last_ran: HashMap<String, (u64, u64)>,
     /// 確かめている最中(重ねて頼まない)。
     pub checking: bool,
     /// More のメニューを開いている。
@@ -251,6 +262,7 @@ impl App {
             message: None,
             confirm: None,
             outdated: BTreeMap::new(),
+            last_ran: HashMap::new(),
             checking: false,
             menu: false,
             tz_offset,
@@ -482,12 +494,13 @@ impl App {
             }
             E::Message(m) => self.message = Some(m),
             E::Tick => self.tick += 1,
-            E::Outdated(result) => {
+            E::Checked(result) => {
                 self.checking = false;
-                if let Ok(map) = result
-                    && !self.running
-                {
-                    self.outdated = map;
+                if let Ok(c) = result {
+                    self.last_ran = c.last_ran;
+                    if !self.running {
+                        self.outdated = c.outdated;
+                    }
                 }
             }
         }
@@ -943,6 +956,15 @@ impl App {
             return None;
         }
         self.outdated.get(name).map(String::as_str)
+    }
+
+    /// ジョブが最後に実際に動いたとき: (開始時刻, 所要時間)。今回の実行や履歴に実行の記録があれば
+    /// それを、なければ(前回の結果をそのまま使っているなら)前回成功したときの記録を使う。
+    pub fn ran(&self, name: &str) -> Option<(u64, Option<u64>)> {
+        match self.start_ms.get(name) {
+            Some(s) => Some((*s, self.took_ms.get(name).copied())),
+            None => self.last_ran.get(name).map(|(s, d)| (*s, Some(*d))),
+        }
     }
 
     /// 選んでいるジョブを定義している場所(Flowfile などの行)。
@@ -1777,7 +1799,13 @@ mod tests {
         assert_eq!(fx, vec![Effect::CheckOutdated]);
         let map: BTreeMap<String, String> =
             [("cpu.alu".to_string(), "input rtl/a.v changed".to_string())].into();
-        a.update(AppEvent::Outdated(Ok(map)));
+        a.update(AppEvent::Checked(Ok(Checked {
+            outdated: map,
+            last_ran: [("rtl.a".to_string(), (1_000, 2_000))].into(),
+        })));
+        // 前回の結果をそのまま使うジョブは、前回成功したときの時刻と所要時間を出す。
+        assert_eq!(a.ran("rtl.a"), Some((1_000, Some(2_000))));
+        assert_eq!(a.ran("rtl.b"), None);
         assert!(!a.checking);
         assert_eq!(a.outdated_reason("cpu.alu"), Some("input rtl/a.v changed"));
         // 実行中は出さず、終わったら確かめ直す。

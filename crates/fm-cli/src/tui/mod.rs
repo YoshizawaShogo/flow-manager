@@ -55,7 +55,7 @@ pub enum AppEvent {
     DetailsLoaded(Vec<fm_graph::Target>),
     Message(String),
     /// 今実行したら動くジョブと理由。
-    Outdated(Result<std::collections::BTreeMap<String, String>, String>),
+    Checked(Result<app::Checked, String>),
     Tick,
 }
 
@@ -232,7 +232,7 @@ fn execute_effect(
         Effect::CheckOutdated => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(AppEvent::Outdated(outdated(&ws)));
+                let _ = tx.send(AppEvent::Checked(check(&ws)));
             });
         }
         Effect::Plan(req) => {
@@ -325,14 +325,29 @@ fn execute_effect(
 }
 
 /// 今の中間表現で、実行したら動くジョブと理由(`fm build` はしない)。
-fn outdated(ws: &Workspace) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let Some(graph) = fm_engine::load_graph(ws).map_err(|e| format!("{e:#}"))? else {
-        return Ok(Default::default());
-    };
+/// 今の中間表現で、実行したら動くジョブと理由、各ジョブが最後に実際に動いたとき
+/// (`fm build` はしない)。
+fn check(ws: &Workspace) -> Result<app::Checked, String> {
     let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
+    let last_ran = state
+        .records()
+        .map(|(n, r)| {
+            let start = r.finished_ms.saturating_sub(r.duration_ms);
+            (n.to_string(), (start, r.duration_ms))
+        })
+        .collect();
+    let Some(graph) = fm_engine::load_graph(ws).map_err(|e| format!("{e:#}"))? else {
+        return Ok(app::Checked {
+            last_ran,
+            ..app::Checked::default()
+        });
+    };
     let p = fm_engine::plan(ws, &graph, &state, &[], &RunOptions::default())
         .map_err(|e| format!("{e:#}"))?;
-    Ok(p.will_run)
+    Ok(app::Checked {
+        outdated: p.will_run,
+        last_ran,
+    })
 }
 
 fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, String> {

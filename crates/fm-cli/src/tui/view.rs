@@ -348,7 +348,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             status_style(JobStatus::UpToDate),
             dim,
             "up to date",
-            "nothing changed, so it did not run",
+            "nothing changed since it last ran (the time shown is that run)",
         ),
         state(
             "✘",
@@ -632,26 +632,16 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 };
                 let (shown, started, took) = if node.is_target && !group {
                     let shown = app.shown(&node.path);
-                    let started = app
-                        .start_ms
-                        .get(&node.path)
-                        .map(|t| when(*t, now, app.tz_offset));
-                    let elapsed = || {
-                        app.start_ms
-                            .get(&node.path)
-                            .map(|t| short(now.saturating_sub(*t)))
-                    };
+                    // 開始時刻と所要時間は、常に「最後に実際に動いたとき」。
+                    let ran = app.ran(&node.path);
+                    let started = ran.map(|(t, _)| when(t, now, app.tz_offset));
                     let took = match shown {
-                        Shown::Input | Shown::Status(JobStatus::Running) => elapsed(),
-                        Shown::Status(JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled) => {
-                            app.took_ms.get(&node.path).map(|d| short(*d))
+                        Shown::Input | Shown::Status(JobStatus::Running) => {
+                            ran.map(|(t, _)| short(now.saturating_sub(t)))
                         }
-                        Shown::Status(JobStatus::UpToDate) => Some("up to date".into()),
                         Shown::Status(JobStatus::Skipped) => Some("skipped".into()),
                         Shown::Changed => Some("changed".into()),
-                        Shown::Unknown | Shown::Status(JobStatus::Waiting | JobStatus::Queued) => {
-                            None
-                        }
+                        _ => ran.and_then(|(_, d)| d).map(short),
                     };
                     (shown, started.unwrap_or_default(), took.unwrap_or_default())
                 } else {
@@ -963,6 +953,43 @@ fn draw_page(f: &mut Frame<'_>, app: &App, area: Rect, title: String) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Job detail の「最後に動いたとき」の行。薄い ✔(最新)が何を意味するかもここで言葉にする。
+fn last_run_line(app: &App, name: &str) -> Line<'static> {
+    let at = |t: u64| {
+        let secs = i64::try_from(t / 1000).unwrap_or(0) + app.tz_offset;
+        let (y, m, d) = civil_date(secs.div_euclid(86_400));
+        let s = secs.rem_euclid(86_400);
+        format!(
+            "{y}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+            s / 3600,
+            s % 3600 / 60,
+            s % 60
+        )
+    };
+    let ran = app.ran(name);
+    let when = ran.map_or_else(String::new, |(t, d)| {
+        let took = d
+            .map(|d| format!(", took {}", short(d)))
+            .unwrap_or_default();
+        format!("{}{took}", at(t))
+    });
+    let text = match app.shown(name) {
+        Shown::Unknown => "never run".to_string(),
+        Shown::Status(JobStatus::UpToDate) => {
+            format!("up to date: last ran {when}; nothing changed since")
+        }
+        Shown::Changed => format!("last ran {when}; changed since (↻)"),
+        Shown::Status(JobStatus::Ok) => format!("ran {when}"),
+        Shown::Status(JobStatus::Failed) => format!("failed {when}"),
+        Shown::Status(JobStatus::Cancelled) => format!("stopped {when}"),
+        Shown::Status(JobStatus::Skipped) => "skipped: something upstream failed".to_string(),
+        Shown::Input | Shown::Status(JobStatus::Running) => format!("running since {when}"),
+        Shown::Status(JobStatus::Queued) => "queued".to_string(),
+        Shown::Status(JobStatus::Waiting) => "waiting for its dependencies".to_string(),
+    };
+    Line::styled(text, Style::new().fg(Color::Gray))
+}
+
 pub(super) fn target_lines(app: &App, name: &str) -> Vec<Row> {
     let head = |s: &str| {
         Line::styled(
@@ -985,6 +1012,7 @@ pub(super) fn target_lines(app: &App, name: &str) -> Vec<Row> {
         (false, None) => "Target".to_string(),
     };
     out.push((Line::raw(kind), None));
+    out.push((last_run_line(app, name), None));
     if let Some(r) = app.outdated_reason(name) {
         out.push((
             Line::styled(

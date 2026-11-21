@@ -83,6 +83,11 @@ impl StateDb {
         self.records.get(target)
     }
 
+    /// すべての記録(ターゲット名と、前回成功したときの記録)。
+    pub fn records(&self) -> impl Iterator<Item = (&str, &Record)> {
+        self.records.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
     pub fn put(&mut self, target: &str, record: Record) -> anyhow::Result<()> {
         self.append(&Entry::Put {
             target: target.to_string(),
