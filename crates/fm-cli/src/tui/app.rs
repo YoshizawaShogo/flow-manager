@@ -3,6 +3,7 @@
 //! `App::update` は I/O をしない。状態を変え、実行してほしい処理([`Effect`])を返すだけ。
 //! 描画は `view` が状態から行う。テストはイベントを流して状態と Effect を確かめる。
 
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use fm_engine::events::{Event, JobStatus, TargetInfo};
@@ -68,6 +69,9 @@ pub struct Confirm {
     pub estimate_ms: u64,
 }
 
+/// 最新でないジョブを確かめ直す間隔(Tick は 250ms なので 5 秒)。
+const CHECK_EVERY_TICKS: u64 = 20;
+
 /// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Open {
@@ -108,6 +112,8 @@ pub enum Effect {
     },
     /// 画面をいったん外のプログラムに渡してファイルを開く。定義を編集したら作り直す。
     Open(Open),
+    /// どのジョブが最新でないかを確かめる(結果は `AppEvent::Outdated`)。
+    CheckOutdated,
     Quit,
 }
 
@@ -158,6 +164,11 @@ pub struct App {
     pub tick: u64,
     pub message: Option<String>,
     pub confirm: Option<Confirm>,
+    /// 今実行したら動くジョブと、その理由(入力・コマンドが変わった、上流が動く)。
+    /// 実行していない間に確かめ直す。
+    pub outdated: BTreeMap<String, String>,
+    /// 確かめている最中(重ねて頼まない)。
+    pub checking: bool,
     /// More のメニューを開いている。
     pub menu: bool,
     /// 時刻の表示に使う、UTC からのずれ(秒)。
@@ -206,6 +217,8 @@ impl App {
             tick: 0,
             message: None,
             confirm: None,
+            outdated: BTreeMap::new(),
+            checking: false,
             menu: false,
             tz_offset,
             quit: false,
@@ -415,7 +428,21 @@ impl App {
                 }
             }
             E::Message(m) => self.message = Some(m),
-            E::Tick => self.tick += 1,
+            E::Tick => {
+                self.tick += 1;
+                // 実行していない間は、ときどき確かめ直す(TUI の外でファイルを変えたときのため)。
+                if self.tick.is_multiple_of(CHECK_EVERY_TICKS) {
+                    self.check_outdated(&mut fx);
+                }
+            }
+            E::Outdated(result) => {
+                self.checking = false;
+                if let Ok(map) = result
+                    && !self.running
+                {
+                    self.outdated = map;
+                }
+            }
         }
         if self.right == Right::Console
             && let Some(e) = self.log_effect()
@@ -555,6 +582,7 @@ impl App {
             }
             Event::RunFinished { ok, .. } => {
                 self.running = false;
+                self.check_outdated(fx);
                 self.message = Some(if ok {
                     "run finished".into()
                 } else {
@@ -837,6 +865,22 @@ impl App {
     /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
     pub fn page_len(&self) -> Option<usize> {
         matches!(self.right, Right::Target | Right::Help).then(|| view::page_rows(self).len())
+    }
+
+    /// 最新でないジョブを確かめ直す(実行中と、確かめている最中は何もしない)。
+    pub fn check_outdated(&mut self, fx: &mut Vec<Effect>) {
+        if !self.running && !self.checking {
+            self.checking = true;
+            fx.push(Effect::CheckOutdated);
+        }
+    }
+
+    /// 今実行したら動くなら、その理由(実行中は出さない)。
+    pub fn outdated_reason(&self, name: &str) -> Option<&str> {
+        if self.running {
+            return None;
+        }
+        self.outdated.get(name).map(String::as_str)
     }
 
     /// 選んでいるジョブを定義している場所(Flowfile などの行)。
@@ -1640,6 +1684,30 @@ mod tests {
             a.update(key(KeyCode::Char('a'))),
             vec![Effect::Plan(RunRequest::default())]
         );
+    }
+
+    #[test]
+    fn changed_jobs_are_marked_until_they_run() {
+        let mut a = app();
+        // 確かめ始めると、終わるまで重ねて頼まない。
+        let mut fx = Vec::new();
+        a.check_outdated(&mut fx);
+        a.check_outdated(&mut fx);
+        assert_eq!(fx, vec![Effect::CheckOutdated]);
+        let map: BTreeMap<String, String> =
+            [("cpu.alu".to_string(), "input rtl/a.v changed".to_string())].into();
+        a.update(AppEvent::Outdated(Ok(map)));
+        assert!(!a.checking);
+        assert_eq!(a.outdated_reason("cpu.alu"), Some("input rtl/a.v changed"));
+        // 実行中は出さず、終わったら確かめ直す。
+        a.running = true;
+        assert_eq!(a.outdated_reason("cpu.alu"), None);
+        let fx = a.update(run(Event::RunFinished {
+            ok: true,
+            at_ms: 0,
+            counts: Default::default(),
+        }));
+        assert!(fx.contains(&Effect::CheckOutdated), "{fx:?}");
     }
 
     #[test]

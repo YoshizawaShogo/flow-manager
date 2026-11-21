@@ -259,6 +259,13 @@ fn mark(app: &App, name: Option<&str>, s: Option<JobStatus>) -> (String, Style) 
         let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
         return (if on { "⌨".into() } else { " ".into() }, style);
     }
+    // 前の結果のあとで入力などが変わり、今実行したら動く。
+    if let Some(n) = name
+        && app.outdated_reason(n).is_some()
+        && !s.is_some_and(|s| matches!(s, JobStatus::Running | JobStatus::Queued))
+    {
+        return ("↻".into(), Style::new().fg(Color::Magenta));
+    }
     let Some(s) = s else {
         return ("·".into(), Style::new().fg(Color::DarkGray));
     };
@@ -357,6 +364,13 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             dim,
             "skipped",
             "not run because something upstream failed",
+        ),
+        state(
+            "↻",
+            Style::new().fg(Color::Magenta),
+            Style::new(),
+            "changed",
+            "changed since its last result (or upstream will run); runs next time",
         ),
         state(
             "■",
@@ -581,6 +595,13 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                     JobStatus::Skipped => Some("skipped".into()),
                     JobStatus::Waiting | JobStatus::Queued => None,
                 };
+                let took = if app.outdated_reason(&node.path).is_some()
+                    && !matches!(s, JobStatus::Running | JobStatus::Queued)
+                {
+                    Some("changed".into())
+                } else {
+                    took
+                };
                 let detail = format!(
                     "{:>8} {:>8}",
                     started.unwrap_or_default(),
@@ -593,7 +614,18 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
             };
             let job = (!group).then_some(node.path.as_str());
             let shown = if group { Some(status) } else { known };
-            let (m, mstyle) = mark(app, job, shown);
+            let (m, mstyle) = if group
+                && matches!(status, JobStatus::Ok | JobStatus::UpToDate)
+                && node
+                    .targets()
+                    .iter()
+                    .any(|t| app.outdated_reason(t).is_some())
+            {
+                // 畳んでいても、配下に変わったものがあると分かるように。
+                ("↻".to_string(), Style::new().fg(Color::Magenta))
+            } else {
+                mark(app, job, shown)
+            };
             let indent = "  ".repeat(*depth);
             let label_w = name_w.saturating_sub(indent.len() + 4);
             let label: String = if node.label.chars().count() > label_w {
@@ -915,6 +947,15 @@ pub(super) fn target_lines(app: &App, name: &str) -> Vec<Row> {
         (false, None) => "Target".to_string(),
     };
     out.push((Line::raw(kind), None));
+    if let Some(r) = app.outdated_reason(name) {
+        out.push((
+            Line::styled(
+                format!("will run next time: {r}"),
+                Style::new().fg(Color::Magenta),
+            ),
+            None,
+        ));
+    }
     if let Some(l) = &t.location {
         out.push((
             Line::from(vec![

@@ -48,9 +48,14 @@ pub enum AppEvent {
     Shell(Vec<u8>),
     ShellExited,
     Planned(Result<Confirm, String>),
-    LogLoaded { target: String, lines: Vec<String> },
+    LogLoaded {
+        target: String,
+        lines: Vec<String>,
+    },
     DetailsLoaded(Vec<fm_graph::Target>),
     Message(String),
+    /// 今実行したら動くジョブと理由。
+    Outdated(Result<std::collections::BTreeMap<String, String>, String>),
     Tick,
 }
 
@@ -139,6 +144,13 @@ fn event_loop(
     draw(terminal, app)?;
     // セッションへの依頼は 1 本の接続で送る(キー入力の順番を保つため)。
     let mut link: Option<std::os::unix::net::UnixStream> = None;
+    {
+        let mut first = Vec::new();
+        app.check_outdated(&mut first);
+        for e in first {
+            execute_effect(e, app, tx, ws, &mut link);
+        }
+    }
     loop {
         let first = match rx.recv_timeout(TICK * 4) {
             Ok(e) => e,
@@ -157,6 +169,12 @@ fn event_loop(
         for e in effects {
             if let Effect::Open(o) = e {
                 open_external(terminal, paused, app, ws, &o);
+                // 編集したなら、すぐに確かめ直す。
+                let mut more = Vec::new();
+                app.check_outdated(&mut more);
+                for e in more {
+                    execute_effect(e, app, tx, ws, &mut link);
+                }
                 continue;
             }
             if execute_effect(e, app, tx, ws, &mut link) {
@@ -185,6 +203,12 @@ fn execute_effect(
         Effect::Quit => return true,
         // 端末を渡す必要があるので、event_loop で扱う。
         Effect::Open(_) => {}
+        Effect::CheckOutdated => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(AppEvent::Outdated(outdated(&ws)));
+            });
+        }
         Effect::Plan(req) => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
@@ -257,6 +281,11 @@ fn execute_effect(
             if rebuild(app, ws, &format!("setting {}", param.label)) {
                 app.message = Some(format!("{} = {value}; rebuilt", param.label));
             }
+            let mut more = Vec::new();
+            app.check_outdated(&mut more);
+            for e in more {
+                execute_effect(e, app, tx, ws, link);
+            }
             if let Ok(ps) = fm_lang::params::collect(&ws.root) {
                 app.params = ps;
             }
@@ -267,6 +296,17 @@ fn execute_effect(
         }
     }
     false
+}
+
+/// 今の中間表現で、実行したら動くジョブと理由(`fm build` はしない)。
+fn outdated(ws: &Workspace) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let Some(graph) = fm_engine::load_graph(ws).map_err(|e| format!("{e:#}"))? else {
+        return Ok(Default::default());
+    };
+    let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
+    let p = fm_engine::plan(ws, &graph, &state, &[], &RunOptions::default())
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(p.will_run)
 }
 
 fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, String> {
