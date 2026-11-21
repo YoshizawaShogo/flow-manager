@@ -237,7 +237,7 @@ fn mark(app: &App, name: Option<&str>, s: Option<JobStatus>) -> (String, Style) 
 }
 
 /// Help タブ: 状態の記号の凡例と、キー操作。
-fn help_lines() -> Vec<Line<'static>> {
+pub(super) fn help_lines() -> Vec<Line<'static>> {
     let head = |s: &str| {
         Line::styled(
             s.to_string(),
@@ -553,13 +553,7 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 draw_screen(f, sh.parser.screen(), inner, focused);
             }
         }
-        Right::Help => {
-            let blk = block(" help ".into(), false);
-            let inner = blk.inner(area);
-            f.render_widget(blk, area);
-            let lines: Vec<Line<'_>> = help_lines().into_iter().skip(app.log_scroll).collect();
-            f.render_widget(Paragraph::new(lines), inner);
-        }
+        Right::Help => draw_page(f, app, area, " help ".into(), help_lines()),
         Right::Params => {
             let shown = app.visible_params().len();
             let scope = match (&app.selected, app.params_all) {
@@ -581,14 +575,8 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
         }
         Right::Target => {
             let name = app.selected.clone().unwrap_or_default();
-            let blk = block(format!(" job detail: {name} "), false);
-            let inner = blk.inner(area);
-            f.render_widget(blk, area);
-            let lines: Vec<Line<'_>> = target_lines(app, &name)
-                .into_iter()
-                .skip(app.log_scroll)
-                .collect();
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            let lines = target_lines(app, &name);
+            draw_page(f, app, area, format!(" job detail: {name} "), lines);
         }
         Right::Console => {
             let target = app.log_target();
@@ -717,7 +705,28 @@ fn draw_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 /// Target タブの中身: 種類・位置・依存・入出力・環境変数・展開済みの Run。
-fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
+/// 上から読む文章(Job detail・Help)。入りきらなければ、題に位置とスクロールの方法を出す。
+fn draw_page(f: &mut Frame<'_>, app: &App, area: Rect, title: String, lines: Vec<Line<'static>>) {
+    let total = lines.len();
+    let skip = app.page_scroll.min(total.saturating_sub(1));
+    let height = usize::from(area.height.saturating_sub(2));
+    let title = if total > height || skip > 0 {
+        let last = (skip + height).min(total);
+        format!(
+            "{title}── lines {}-{last} of {total} · [ ] or wheel ",
+            skip + 1
+        )
+    } else {
+        title
+    };
+    let blk = block(title, false);
+    let inner = blk.inner(area);
+    f.render_widget(blk, area);
+    let lines: Vec<Line<'_>> = lines.into_iter().skip(skip).collect();
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+pub(super) fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     let head = |s: &str| {
         Line::styled(
             s.to_string(),

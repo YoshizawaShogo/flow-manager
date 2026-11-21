@@ -138,6 +138,8 @@ pub struct App {
     pub right: Right,
     /// 出力の表示位置(末尾から何行遡っているか)。0 なら末尾に追従。
     pub log_scroll: usize,
+    /// Job detail と Help の、先頭から飛ばす行数(上から読む文章なので、ログとは向きが逆)。
+    pub page_scroll: usize,
     pub shell: Option<Shell>,
     pub left_width: u16,
     pub dragging: bool,
@@ -183,6 +185,7 @@ impl App {
             focus: Focus::Tree,
             right: Right::Console,
             log_scroll: 0,
+            page_scroll: 0,
             shell: None,
             left_width: 48,
             dragging: false,
@@ -296,6 +299,7 @@ impl App {
         }
         self.selected = Some(target.to_string());
         self.log_scroll = 0;
+        self.page_scroll = 0;
         self.reset_params_view();
         self.focus = Focus::Tree;
         self.ensure_visible();
@@ -322,6 +326,7 @@ impl App {
         let next = cur.saturating_add_signed(delta).min(rows.len() - 1);
         self.selected = Some(rows[next].clone());
         self.log_scroll = 0;
+        self.page_scroll = 0;
         self.reset_params_view();
         self.ensure_visible();
     }
@@ -639,6 +644,7 @@ impl App {
                     if let (Some(t), Some(bytes)) = (self.selected_target(), keys::encode(k, false))
                     {
                         self.log_scroll = 0;
+                        self.page_scroll = 0;
                         fx.push(Effect::Session(Request::Input {
                             name: t,
                             data: String::from_utf8_lossy(&bytes).into_owned(),
@@ -739,6 +745,7 @@ impl App {
                 self.right = Right::Console;
                 self.focus = Focus::Terminal;
                 self.log_scroll = 0;
+                self.page_scroll = 0;
                 self.message = Some(format!("typing into {t}; Ctrl-O to stop"));
             }
             _ => self.message = Some("select a running job to type into it".into()),
@@ -776,7 +783,15 @@ impl App {
         }
     }
 
+    /// 右ペインを動かす。`delta` が正なら古い方(上)へ。
     fn scroll_log(&mut self, delta: isize) {
+        if let Some(total) = self.page_len() {
+            self.page_scroll = self
+                .page_scroll
+                .saturating_add_signed(-delta)
+                .min(total.saturating_sub(1));
+            return;
+        }
         if self.right == Right::Shell {
             if let Some(s) = self.shell.as_mut() {
                 let cur = s.parser.screen().scrollback();
@@ -788,6 +803,17 @@ impl App {
         }
         let total = self.log_target().map_or(0, |t| self.log_lines(&t).len());
         self.log_scroll = self.log_scroll.saturating_add_signed(delta).min(total);
+    }
+
+    /// 上から読むペイン(Job detail と Help)なら、その行数。
+    pub fn page_len(&self) -> Option<usize> {
+        match self.right {
+            Right::Target => {
+                Some(view::target_lines(self, self.selected.as_deref().unwrap_or("")).len())
+            }
+            Right::Help => Some(view::help_lines().len()),
+            _ => None,
+        }
     }
 
     fn button_for_key(&self, c: char) -> Option<Button> {
@@ -961,6 +987,7 @@ impl App {
                 self.right = tab;
                 self.focus = Focus::Tree;
                 self.log_scroll = 0;
+                self.page_scroll = 0;
             }
             Right::Params => {
                 self.right = Right::Params;
@@ -1017,6 +1044,7 @@ impl App {
                         let same = self.selected.as_deref() == Some(path.as_str());
                         self.selected = Some(path);
                         self.log_scroll = 0;
+                        self.page_scroll = 0;
                         if !same {
                             self.reset_params_view();
                         }
@@ -1432,6 +1460,43 @@ mod tests {
         // 見出しをクリックしても選び直さない。
         a.update(click(right.y + 1));
         assert_eq!(a.param_selected, 0);
+    }
+
+    #[test]
+    fn job_detail_scrolls_even_without_a_log() {
+        let mut a = app();
+        let mut t = fm_graph::Target::new("cpu.alu");
+        t.inputs = (0..200)
+            .map(|i| (format!("in{i}"), format!("rtl/f{i}.v")))
+            .collect();
+        a.targets.insert("cpu.alu".into(), t);
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Target;
+        let right = view::areas(&a).right;
+        let wheel = |kind| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind,
+                column: right.x + 5,
+                row: right.y + 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        // ホイールを下へ回すと、下の行が見えてくる(ログがなくても)。
+        a.update(wheel(MouseEventKind::ScrollDown));
+        assert_eq!(a.page_scroll, 3);
+        a.update(key(KeyCode::Char(']')));
+        assert_eq!(a.page_scroll, 8);
+        a.update(key(KeyCode::Char('[')));
+        a.update(wheel(MouseEventKind::ScrollUp));
+        assert_eq!(a.page_scroll, 0);
+        // 最後の行より先へは行かない。
+        for _ in 0..100 {
+            a.update(key(KeyCode::Char(']')));
+        }
+        assert_eq!(a.page_scroll, a.page_len().unwrap() - 1);
+        // 選び直すと先頭に戻る。
+        a.jump_to("cpu.alu");
+        assert_eq!(a.page_scroll, 0);
     }
 
     #[test]
