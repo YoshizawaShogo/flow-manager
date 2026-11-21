@@ -1,6 +1,7 @@
 //! ジョブのプロセスを起動し、出力をログと通知に流す。
 //!
-//! - Run ブロックは 1 つのスクリプトとして `/bin/sh -e -c` で実行する(途中の行が失敗したら止まる)
+//! - Run ブロックは 1 つのスクリプトとして `bash -euo pipefail -c` で実行する(途中の行の失敗・
+//!   未定義の変数・パイプの途中の失敗で止まる)
 //! - 標準出力と標準エラーは 1 本のパイプにまとめて出力順を保つ(ログに制御文字が混ざらない)
 //! - 標準入力は fm が握る疑似端末で、ジョブの制御端末にもなる。`/dev/tty` を直接読む
 //!   プログラム(ssh のパスワード入力など)もここを読むので、入力待ちを検出でき、
@@ -20,7 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::run::Msg;
 
-pub const SHELL: &str = "/bin/sh";
+/// Run ブロックを実行するシェル。`set -euo pipefail` を最初から有効にして動かす。
+pub const SHELL: &str = "/bin/bash";
 
 /// 疑似端末の既定の大きさ。
 const PTY_ROWS: u16 = 24;
@@ -40,7 +42,7 @@ pub struct JobSpec<'a> {
     pub pty_helper: Option<PathBuf>,
 }
 
-/// サンドボックスなどの起動用ラッパー(`program args… -- /bin/sh -e -c script`)。
+/// サンドボックスなどの起動用ラッパー(`program args… -- bash -euo pipefail -c script`)。
 #[derive(Debug, Clone)]
 pub struct Wrapper {
     pub program: PathBuf,
@@ -70,7 +72,8 @@ pub fn spawn(spec: JobSpec<'_>, tx: Sender<Msg>) -> std::io::Result<Spawned> {
     }
     argv.extend([
         SHELL.into(),
-        "-e".into(),
+        "-euo".into(),
+        "pipefail".into(),
         "-c".into(),
         spec.script.clone().into(),
     ]);

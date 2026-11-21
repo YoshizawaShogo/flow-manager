@@ -77,12 +77,13 @@ impl Button {
 }
 
 /// 右ペインのタブ。
-pub const TABS: [Right; 3] = [Right::Console, Right::Target, Right::Shell];
+pub const TABS: [Right; 4] = [Right::Console, Right::Target, Right::Params, Right::Shell];
 
 pub fn tab_key(t: Right) -> char {
     match t {
         Right::Console => 'c',
         Right::Target => 'd',
+        Right::Params => 'p',
         Right::Shell => 't',
     }
 }
@@ -91,6 +92,7 @@ fn tab_label(t: Right) -> &'static str {
     match t {
         Right::Console => "Console",
         Right::Target => "Job detail",
+        Right::Params => "Params",
         Right::Shell => "Shell",
     }
 }
@@ -387,6 +389,15 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
                 draw_screen(f, sh.parser.screen(), inner, focused);
             }
         }
+        Right::Params => {
+            let blk = block(
+                " params: values used by the flow (Enter to edit) ".into(),
+                focused,
+            );
+            let inner = blk.inner(area);
+            f.render_widget(blk, area);
+            draw_params(f, app, inner, focused);
+        }
         Right::Target => {
             let name = app.selected.clone().unwrap_or_default();
             let blk = block(format!(" job detail: {name} "), false);
@@ -584,6 +595,77 @@ fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
         section("Candidates", t.candidates.clone());
     }
     out
+}
+
+/// Params タブ: 1 行 1 項目(種類・名前・値)。編集中の行は入力欄になる。
+fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
+    use fm_lang::params::ParamKind;
+    if app.params.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "no values to edit",
+                Style::new().fg(Color::DarkGray),
+            )),
+            area,
+        );
+        return;
+    }
+    let label_w = app
+        .params
+        .iter()
+        .map(|p| p.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(usize::from(area.width) / 2);
+    let mut cursor = None;
+    let lines: Vec<Line<'_>> = app
+        .params
+        .iter()
+        .enumerate()
+        .skip(app.param_scroll)
+        .take(usize::from(area.height))
+        .map(|(i, p)| {
+            let (tag, color) = match p.kind {
+                ParamKind::Variable => ("var    ", Color::Blue),
+                ParamKind::Default => ("default", Color::Magenta),
+                ParamKind::Argument => ("arg    ", Color::Green),
+            };
+            let selected = i == app.param_selected;
+            let editing = selected && app.editing.is_some();
+            let value = if editing {
+                app.editing.clone().unwrap_or_default()
+            } else {
+                p.value.clone()
+            };
+            let mut vstyle = Style::new();
+            let mut lstyle = Style::new();
+            if selected && focused && !editing {
+                lstyle = lstyle.add_modifier(Modifier::REVERSED);
+            }
+            if editing {
+                vstyle = vstyle.fg(Color::Black).bg(Color::White);
+                let col = 8 + label_w + 2 + value.chars().count();
+                let row = i - app.param_scroll;
+                cursor = Some((
+                    area.x
+                        + u16::try_from(col)
+                            .unwrap_or(0)
+                            .min(area.width.saturating_sub(1)),
+                    area.y + u16::try_from(row).unwrap_or(0),
+                ));
+            }
+            Line::from(vec![
+                Span::styled(format!("{tag} "), Style::new().fg(color)),
+                Span::styled(format!("{:<label_w$}", p.label), lstyle),
+                Span::raw("  "),
+                Span::styled(value, vstyle),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
+    if let Some(pos) = cursor {
+        f.set_cursor_position(pos);
+    }
 }
 
 /// namespace を選んだとき: その中の変数と、配下のジョブ。

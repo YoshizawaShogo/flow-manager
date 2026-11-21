@@ -61,19 +61,8 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
-    let mut app = App::new(infos, tz_offset());
-    app.targets = graph
-        .targets
-        .iter()
-        .map(|t| (t.name.clone(), t.clone()))
-        .collect();
-    app.vars = graph
-        .symbols
-        .iter()
-        .filter(|s| s.owner.is_none())
-        .map(|s| (s.name.clone(), s.value.clone()))
-        .collect();
+    let mut app = App::new(Vec::new(), tz_offset());
+    apply_graph(&mut app, &graph);
     load_history(&ws, &mut app);
     let stale = fm_engine::stale_reasons(&ws, &graph);
     if !stale.is_empty() {
@@ -241,6 +230,42 @@ fn execute_effect(
             let lines = read_log(ws, &target);
             let _ = tx.send(AppEvent::LogLoaded { target, lines });
         }
+        Effect::LoadParams => match fm_lang::params::collect(&ws.root) {
+            Ok(ps) => {
+                app.params = ps;
+                app.param_selected = app.param_selected.min(app.params.len().saturating_sub(1));
+            }
+            Err(d) => app.message = Some(format!("cannot read the Flowfile: {d}")),
+        },
+        Effect::SetParam { param, value } => {
+            if let Err(e) = fm_lang::params::set(&ws.root, &param, &value) {
+                app.message = Some(e);
+                return false;
+            }
+            // 値を変えたら、そのまま中間表現も作り直す(利用者が明示的に変えたので)。
+            match fm_engine::compile(ws) {
+                Ok(c) => {
+                    apply_graph(app, &c.graph);
+                    app.message = Some(format!("{} = {value}; rebuilt", param.label));
+                }
+                Err(diags) => {
+                    let text = diags
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    app.notify(
+                        Level::Error,
+                        None,
+                        format!("fm build failed after setting {}: {text}", param.label),
+                    );
+                    app.message = Some("the Flowfile has errors; see notices".into());
+                }
+            }
+            if let Ok(ps) = fm_lang::params::collect(&ws.root) {
+                app.params = ps;
+            }
+        }
         Effect::LoadChildren { run_id } => {
             let targets = history::read_managed_children(&ws.runs_dir().join(run_id));
             let _ = tx.send(AppEvent::DetailsLoaded(targets));
@@ -280,6 +305,27 @@ fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, 
         up_to_date: p.up_to_date.len(),
         estimate_ms: p.estimate_ms,
     })
+}
+
+/// 中間表現の内容(ターゲット・変数)を画面に反映する。
+fn apply_graph(app: &mut App, graph: &fm_graph::Graph) {
+    let mut infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
+    // 実行時に生成された子は中間表現にないので、残しておく。
+    for i in &app.infos {
+        if !infos.iter().any(|x| x.name == i.name) && i.parent.is_some() {
+            infos.push(i.clone());
+        }
+    }
+    for t in &graph.targets {
+        app.targets.insert(t.name.clone(), t.clone());
+    }
+    app.vars = graph
+        .symbols
+        .iter()
+        .filter(|s| s.owner.is_none())
+        .map(|s| (s.name.clone(), s.value.clone()))
+        .collect();
+    app.set_infos(infos);
 }
 
 /// 履歴からジョブのログを読む(新しい実行から順に探す)。

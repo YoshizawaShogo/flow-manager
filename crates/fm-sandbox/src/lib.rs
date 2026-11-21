@@ -1,6 +1,6 @@
 //! fm のサンドボックスと、実行時のシステムコール監視。
 //!
-//! fm はジョブを `fm __sandbox [options] -- /bin/sh -e -c script` として起動する。
+//! fm はジョブを `fm __sandbox [options] -- bash -euo pipefail -c script` として起動する。
 //! この補助プロセスは:
 //!
 //! 1. ユーザー名前空間とマウント名前空間を作る(root 権限は不要)

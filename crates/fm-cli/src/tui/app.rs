@@ -36,6 +36,8 @@ pub enum Right {
     /// 選んだターゲットの定義(入出力・依存・展開済みの Run など)。
     Target,
     Shell,
+    /// 利用者が変える値(変数・Template の既定値・Enable の引数)の一覧と編集。
+    Params,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,6 +88,13 @@ pub enum Effect {
     LoadChildren {
         run_id: String,
     },
+    /// Params タブの一覧を読み直す。
+    LoadParams,
+    /// 値を Flowfile に書き、`fm build` をやり直す。
+    SetParam {
+        param: fm_lang::params::Param,
+        value: String,
+    },
     Quit,
 }
 
@@ -95,6 +104,11 @@ pub struct App {
     pub targets: HashMap<String, fm_graph::Target>,
     /// namespace の変数 (完全修飾名, 値)。namespace を選んだときに見せる。
     pub vars: Vec<(String, String)>,
+    /// Params タブの一覧・選択・編集中の値。
+    pub params: Vec<fm_lang::params::Param>,
+    pub param_selected: usize,
+    pub param_scroll: usize,
+    pub editing: Option<String>,
     pub nodes: Vec<TreeNode>,
     pub status: HashMap<String, JobStatus>,
     pub start_ms: HashMap<String, u64>,
@@ -136,6 +150,10 @@ impl App {
             infos: Vec::new(),
             targets: HashMap::new(),
             vars: Vec::new(),
+            params: Vec::new(),
+            param_selected: 0,
+            param_scroll: 0,
+            editing: None,
             nodes: Vec::new(),
             status: HashMap::new(),
             start_ms: HashMap::new(),
@@ -566,6 +584,7 @@ impl App {
                 return;
             }
             match self.right {
+                Right::Params => self.params_key(k, fx),
                 Right::Shell => {
                     let app_cursor = self
                         .shell
@@ -791,6 +810,50 @@ impl App {
         }
     }
 
+    /// Params タブのキー。編集中は文字を受け取り、Enter で確定、Esc で取り消す。
+    fn params_key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
+        if let Some(buf) = self.editing.as_mut() {
+            match k.code {
+                KeyCode::Enter => {
+                    let value = buf.clone();
+                    self.editing = None;
+                    if let Some(p) = self.params.get(self.param_selected).cloned() {
+                        fx.push(Effect::SetParam { param: p, value });
+                    }
+                }
+                KeyCode::Esc => self.editing = None,
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
+                _ => {}
+            }
+            return;
+        }
+        let n = self.params.len();
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.param_selected = self.param_selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.param_selected = (self.param_selected + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(p) = self.params.get(self.param_selected) {
+                    self.editing = Some(p.value.clone());
+                }
+            }
+            KeyCode::Esc => self.focus = Focus::Tree,
+            _ => {}
+        }
+        let height = usize::from(view::areas(self).right.height.saturating_sub(2)).max(1);
+        if self.param_selected < self.param_scroll {
+            self.param_scroll = self.param_selected;
+        } else if self.param_selected >= self.param_scroll + height {
+            self.param_scroll = self.param_selected + 1 - height;
+        }
+    }
+
     /// 右ペインのタブを切り替える。
     pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
         match tab {
@@ -798,6 +861,13 @@ impl App {
                 self.right = tab;
                 self.focus = Focus::Tree;
                 self.log_scroll = 0;
+            }
+            Right::Params => {
+                self.right = Right::Params;
+                self.focus = Focus::Terminal;
+                self.editing = None;
+                fx.push(Effect::LoadParams);
+                self.message = Some("↑↓ select, Enter edit, Ctrl-O leave".into());
             }
             Right::Shell => {
                 self.right = Right::Shell;
@@ -860,6 +930,14 @@ impl App {
                     match self.right {
                         Right::Console => self.start_typing(),
                         Right::Shell => self.focus = Focus::Terminal,
+                        Right::Params => {
+                            self.focus = Focus::Terminal;
+                            let row =
+                                usize::from(y.saturating_sub(a.right.y + 1)) + self.param_scroll;
+                            if row < self.params.len() && self.editing.is_none() {
+                                self.param_selected = row;
+                            }
+                        }
                         Right::Target => {}
                     }
                 }
@@ -1123,6 +1201,40 @@ mod tests {
         };
         a.update(AppEvent::Term(TermEvent::Mouse(click)));
         assert_eq!(a.right, Right::Console);
+    }
+
+    #[test]
+    fn params_tab_edits_a_value() {
+        let mut a = app();
+        let fx = a.update(key(KeyCode::Char('p')));
+        assert_eq!(fx, vec![Effect::LoadParams]);
+        assert_eq!(a.focus, Focus::Terminal);
+        let p = fm_lang::params::Param {
+            kind: fm_lang::params::ParamKind::Variable,
+            label: "chip.freq".into(),
+            file: "Flowfile".into(),
+            line: 2,
+            key: "freq".into(),
+            value: "500".into(),
+        };
+        a.params = vec![p.clone()];
+        a.update(key(KeyCode::Enter));
+        assert_eq!(a.editing.as_deref(), Some("500"));
+        a.update(key(KeyCode::Backspace));
+        a.update(key(KeyCode::Backspace));
+        a.update(key(KeyCode::Backspace));
+        for c in "600".chars() {
+            a.update(key(KeyCode::Char(c)));
+        }
+        let fx = a.update(key(KeyCode::Enter));
+        assert_eq!(
+            fx,
+            vec![Effect::SetParam {
+                param: p,
+                value: "600".into()
+            }]
+        );
+        assert!(a.editing.is_none());
     }
 
     #[test]

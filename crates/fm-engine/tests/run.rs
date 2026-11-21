@@ -542,3 +542,31 @@ ManagedTarget gen
     assert_eq!(status_of(&r, "gen.c"), JobStatus::Ok);
     assert_eq!(read(&env, "decisions.log"), "decided\ndecided\n");
 }
+
+#[test]
+fn run_blocks_use_strict_bash() {
+    let flow = "\
+Target pipe
+    Run
+        false | cat
+        echo reached > pipe.txt
+Target unset
+    Run
+        echo $NO_SUCH_VARIABLE_FOR_FM > unset.txt
+";
+    let env = setup(flow);
+    let (ok, r) = run_with(
+        &env,
+        &[],
+        RunOptions {
+            jobs: 2,
+            keep_going: true,
+            ..RunOptions::default()
+        },
+    );
+    assert!(!ok);
+    // pipefail: パイプの途中の失敗で止まる。-u: 未定義の変数はエラー。
+    assert_eq!(status_of(&r, "pipe"), JobStatus::Failed);
+    assert_eq!(status_of(&r, "unset"), JobStatus::Failed);
+    assert_eq!(read(&env, "pipe.txt"), "");
+}
