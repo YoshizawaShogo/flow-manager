@@ -1,0 +1,6 @@
+fm builds only what changed
+each job runs under bash with strict options
+success is decided by the exit code alone
+two C projects are compiled separately
+a bash script combines the two programs
+and this file is the text they read

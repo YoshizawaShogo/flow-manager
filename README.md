@@ -57,8 +57,15 @@ cp target/release/fm target/release/fm-gui ~/.local/bin/
 
 ## 使い方
 
+サンプルは 2 つある。
+
+- `examples/c-app`: 2 つの C プロジェクト(`stats`・`words`)を gcc でビルドし、bash のスクリプトで組み合わせて実行し、
+  結果を確かめる。言語をまたぐ流れと、変わったところだけビルドし直す様子が分かる(まずはこちら)。
+- `examples/chip`: 回路設計の流れ(合成 → タイミング違反の処理 → 結合)を、シェルの「ふり」で再現したもの。
+  ManagedTarget(実行時にジョブを作る)、Pool、Variant の例。
+
 ```bash
-cd examples/chip
+cd examples/c-app
 ```
 
 ```bash

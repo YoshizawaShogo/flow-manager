@@ -1,0 +1,54 @@
+# fm のサンプル: 2 つの C プロジェクトをビルドし、bash のスクリプトで組み合わせて実行する
+#
+#   stats/  C プロジェクト 1: 数の列から件数・合計・平均・最小・最大を出す
+#   words/  C プロジェクト 2: 文章の行数・単語数・文字数を数える
+#   scripts/report.sh  bash: 2 つを組み合わせて「1 行あたりの単語数」の統計を出す
+#
+#   fm run            # 確認のあと実行
+#   fm tui            # 画面で見る・操作する
+#   fm --variant debug run   # デバッグ用のフラグでビルドし直す
+
+cc = gcc
+cflags = -std=c11 -O2 -Wall -Wextra -Werror
+
+# C の 1 プロジェクト: <project>/*.c を 1 つの実行ファイルにする。
+# ソースかヘッダーが変わったときだけビルドし直す。
+Template c_program
+    Param
+        project
+    Input
+        src = ${project}/*.c
+        hdr = ${project}/*.h
+    Output
+        bin = build/${project}
+    Run
+        mkdir -p build
+        ${cc} ${cflags} -o ${bin} ${src}
+
+Enable c_program project=stats As stats
+Enable c_program project=words As words
+
+# 言語をまたぐところ: C の 2 つの実行ファイルを bash で組み合わせる。
+Target report
+    Input
+        script = scripts/report.sh
+        stats = ${stats.bin}
+        words = ${words.bin}
+        text = data/input.txt
+    Output
+        report = build/report.txt
+    Run
+        bash ${script} ${stats} ${words} ${text} > ${report}
+        cat ${report}
+
+# 結果の確かめ: 失敗すると終了コードが 0 以外になり、fm は失敗として扱う。
+Target check
+    Input
+        report = ${report.report}
+    Run
+        grep -q '^lines: 6$' ${report}
+        grep -q '^mean: ' ${report}
+        echo "report looks right"
+
+Variant debug
+    cflags = -std=c11 -O0 -g -Wall -Wextra -Werror -DDEBUG
