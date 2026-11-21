@@ -338,7 +338,14 @@ impl App {
         let Some(row) = self.selected_row() else {
             return;
         };
-        let height = usize::from(view::areas(self).tree.height.saturating_sub(2)).max(1);
+        // 枠(2 行)と表の見出しを除いた高さ。
+        let height = usize::from(
+            view::areas(self)
+                .tree
+                .height
+                .saturating_sub(2 + view::TREE_HEADER),
+        )
+        .max(1);
         if row < self.tree_scroll {
             self.tree_scroll = row;
         } else if row >= self.tree_scroll + height {
@@ -1149,7 +1156,12 @@ impl App {
                     }
                 } else if inside(a.tree) {
                     self.focus = Focus::Tree;
-                    let row = usize::from(y.saturating_sub(a.tree.y + 1)) + self.tree_scroll;
+                    // 枠と表の見出しの下が、見えている先頭の行。
+                    let first = a.tree.y + 1 + view::TREE_HEADER;
+                    if y < first {
+                        return;
+                    }
+                    let row = usize::from(y - first) + self.tree_scroll;
                     let rows: Vec<(usize, String, bool)> = self
                         .rows()
                         .iter()
@@ -1789,6 +1801,27 @@ mod tests {
         let l = view::confirm_layout(&a).unwrap();
         assert!(a.update(click(l.cancel)).is_empty());
         assert!(a.confirm.is_none());
+    }
+
+    #[test]
+    fn clicking_a_job_row_below_the_table_header() {
+        let mut a = app();
+        let tree = view::areas(&a).tree;
+        let click = |row: u16| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tree.x + 6,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let first = tree.y + 1 + view::TREE_HEADER;
+        let rows: Vec<String> = a.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        a.update(click(first + 1));
+        assert_eq!(a.selected.as_deref(), Some(rows[1].as_str()));
+        // 見出しを押しても選び直さない。
+        a.update(click(tree.y + 1));
+        assert_eq!(a.selected.as_deref(), Some(rows[1].as_str()));
     }
 
     #[test]

@@ -57,8 +57,9 @@ impl Button {
         Button::More,
     ];
     /// 下の列に出すもの。
-    pub const BAR: [Button; 5] = [
+    pub const BAR: [Button; 6] = [
         Button::Run,
+        Button::Reload,
         Button::StopJob,
         Button::StopAll,
         Button::Quit,
@@ -537,6 +538,12 @@ fn draw_menu(f: &mut Frame<'_>, app: &App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// ジョブの表の見出しの行数(見出しと罫線)。クリックの位置の計算でも使う。
+pub const TREE_HEADER: u16 = 2;
+/// ジョブの表の、開始時刻と所要時間の列の幅。
+const STARTED_W: usize = 8;
+const TOOK_W: usize = 10;
+
 fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
     let running = app
         .status
@@ -563,98 +570,122 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
     f.render_widget(blk, area);
     let now = fm_engine::hash::now_ms();
     let rows = app.rows();
-    let height = usize::from(inner.height);
-    let name_w = usize::from(inner.width).saturating_sub(24).max(8);
-    let lines: Vec<Line<'_>> = rows
-        .iter()
-        .skip(app.tree_scroll)
-        .take(height)
-        .map(|(depth, node)| {
-            let group = !node.children.is_empty();
-            let fold = if !group {
-                "  "
-            } else if app.expanded(node) {
-                "▾ "
-            } else {
-                "▸ "
-            };
-            let known = (node.is_target && !group)
-                .then(|| app.status.get(&node.path).copied())
-                .flatten();
-            let (status, detail) = if node.is_target && !group {
-                let s = app.status_of(&node.path);
-                let started = app
-                    .start_ms
-                    .get(&node.path)
-                    .map(|t| clock(*t, app.tz_offset));
-                let took = match s {
-                    JobStatus::Running => app
+    let height = usize::from(inner.height.saturating_sub(TREE_HEADER));
+    // 名前・開始時刻・所要時間の 3 列を " │ " で区切る。
+    let name_w = usize::from(inner.width)
+        .saturating_sub(STARTED_W + TOOK_W + 6)
+        .max(8);
+    let rule = Style::new().fg(Color::DarkGray);
+    let sep = Span::styled(" │ ", rule);
+    let head_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'_>> = vec![
+        Line::from(vec![
+            Span::styled(format!("{:<name_w$}", "job"), head_style),
+            sep.clone(),
+            Span::styled(format!("{:>STARTED_W$}", "started"), head_style),
+            sep.clone(),
+            Span::styled(format!("{:>TOOK_W$}", "took"), head_style),
+        ]),
+        Line::styled(
+            format!(
+                "{}┼{}┼{}",
+                "─".repeat(name_w + 1),
+                "─".repeat(STARTED_W + 2),
+                "─".repeat(TOOK_W + 1)
+            ),
+            rule,
+        ),
+    ];
+    lines.extend(
+        rows.iter()
+            .skip(app.tree_scroll)
+            .take(height)
+            .map(|(depth, node)| {
+                let group = !node.children.is_empty();
+                let fold = if !group {
+                    "  "
+                } else if app.expanded(node) {
+                    "▾ "
+                } else {
+                    "▸ "
+                };
+                let known = (node.is_target && !group)
+                    .then(|| app.status.get(&node.path).copied())
+                    .flatten();
+                let (status, started, took) = if node.is_target && !group {
+                    let s = app.status_of(&node.path);
+                    let started = app
                         .start_ms
                         .get(&node.path)
-                        .map(|t| short(now.saturating_sub(*t))),
-                    JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled => {
-                        app.took_ms.get(&node.path).map(|d| short(*d))
-                    }
-                    JobStatus::UpToDate => Some("up to date".into()),
-                    JobStatus::Skipped => Some("skipped".into()),
-                    JobStatus::Waiting | JobStatus::Queued => None,
-                };
-                let took = if app.outdated_reason(&node.path).is_some()
-                    && !matches!(s, JobStatus::Running | JobStatus::Queued)
-                {
-                    Some("changed".into())
+                        .map(|t| clock(*t, app.tz_offset));
+                    let took = match s {
+                        JobStatus::Running => app
+                            .start_ms
+                            .get(&node.path)
+                            .map(|t| short(now.saturating_sub(*t))),
+                        JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled => {
+                            app.took_ms.get(&node.path).map(|d| short(*d))
+                        }
+                        JobStatus::UpToDate => Some("up to date".into()),
+                        JobStatus::Skipped => Some("skipped".into()),
+                        JobStatus::Waiting | JobStatus::Queued => None,
+                    };
+                    let took = if app.outdated_reason(&node.path).is_some()
+                        && !matches!(s, JobStatus::Running | JobStatus::Queued)
+                    {
+                        Some("changed".into())
+                    } else {
+                        took
+                    };
+                    (s, started.unwrap_or_default(), took.unwrap_or_default())
                 } else {
-                    took
+                    let (done, total, rep) = app.summary(node);
+                    (rep, String::new(), format!("{done}/{total}"))
                 };
-                let detail = format!(
-                    "{:>8} {:>8}",
-                    started.unwrap_or_default(),
-                    took.unwrap_or_default()
-                );
-                (s, detail)
-            } else {
-                let (done, total, rep) = app.summary(node);
-                (rep, format!("{:>17}", format!("{done}/{total}")))
-            };
-            let job = (!group).then_some(node.path.as_str());
-            let shown = if group { Some(status) } else { known };
-            let (m, mstyle) = if group
-                && matches!(status, JobStatus::Ok | JobStatus::UpToDate)
-                && node
-                    .targets()
-                    .iter()
-                    .any(|t| app.outdated_reason(t).is_some())
-            {
-                // 畳んでいても、配下に変わったものがあると分かるように。
-                ("↻".to_string(), Style::new().fg(Color::Magenta))
-            } else {
-                mark(app, job, shown)
-            };
-            let indent = "  ".repeat(*depth);
-            let label_w = name_w.saturating_sub(indent.len() + 4);
-            let label: String = if node.label.chars().count() > label_w {
-                let mut s: String = node.label.chars().take(label_w.saturating_sub(1)).collect();
-                s.push('…');
-                s
-            } else {
-                node.label.clone()
-            };
-            let mut style = if group {
-                Style::new().add_modifier(Modifier::BOLD)
-            } else {
-                row_style(app, job, known)
-            };
-            if app.selected.as_deref() == Some(node.path.as_str()) {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            Line::from(vec![
-                Span::raw(format!("{indent}{fold}")),
-                Span::styled(format!("{m} "), mstyle),
-                Span::styled(format!("{label:<label_w$}"), style),
-                Span::styled(detail, Style::new().fg(Color::DarkGray)),
-            ])
-        })
-        .collect();
+                let job = (!group).then_some(node.path.as_str());
+                let shown = if group { Some(status) } else { known };
+                let (m, mstyle) = if group
+                    && matches!(status, JobStatus::Ok | JobStatus::UpToDate)
+                    && node
+                        .targets()
+                        .iter()
+                        .any(|t| app.outdated_reason(t).is_some())
+                {
+                    // 畳んでいても、配下に変わったものがあると分かるように。
+                    ("↻".to_string(), Style::new().fg(Color::Magenta))
+                } else {
+                    mark(app, job, shown)
+                };
+                let indent = "  ".repeat(*depth);
+                let label_w = name_w.saturating_sub(indent.len() + 4);
+                let label: String = if node.label.chars().count() > label_w {
+                    let mut s: String =
+                        node.label.chars().take(label_w.saturating_sub(1)).collect();
+                    s.push('…');
+                    s
+                } else {
+                    node.label.clone()
+                };
+                let mut style = if group {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    row_style(app, job, known)
+                };
+                if app.selected.as_deref() == Some(node.path.as_str()) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                let dim = Style::new().fg(Color::DarkGray);
+                Line::from(vec![
+                    Span::raw(format!("{indent}{fold}")),
+                    Span::styled(format!("{m} "), mstyle),
+                    Span::styled(format!("{label:<label_w$}"), style),
+                    sep.clone(),
+                    Span::styled(format!("{started:>STARTED_W$}"), dim),
+                    sep.clone(),
+                    Span::styled(format!("{took:>TOOK_W$}"), dim),
+                ])
+            }),
+    );
     f.render_widget(Paragraph::new(lines), inner);
 }
 

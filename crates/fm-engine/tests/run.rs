@@ -597,5 +597,10 @@ ManagedTarget gen
     assert_eq!(status_of(&r, "gen.a"), JobStatus::Ok);
     assert_eq!(status_of(&r, "gen.b"), JobStatus::UpToDate);
     assert_eq!(read(&env, "decisions.log"), "decided\n");
-    assert_eq!(read(&env, "made.log"), "a\nb\na\n");
+    // 最初の実行では a と b が並んで動くので、その 2 行の順番は決まらない。
+    let made = read(&env, "made.log");
+    let mut lines: Vec<&str> = made.lines().collect();
+    assert_eq!(lines.pop(), Some("a"), "{made:?}");
+    lines.sort_unstable();
+    assert_eq!(lines, ["a", "b"], "{made:?}");
 }
