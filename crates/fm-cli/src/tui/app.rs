@@ -233,6 +233,8 @@ pub struct App {
     pub tick: u64,
     pub message: Option<String>,
     pub confirm: Option<Confirm>,
+    /// 動いている実行(セッションの ticket)。
+    pub active_runs: std::collections::BTreeSet<u64>,
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
@@ -291,6 +293,7 @@ impl App {
             tick: 0,
             message: None,
             confirm: None,
+            active_runs: std::collections::BTreeSet::new(),
             branch: None,
             branches: Vec::new(),
             outdated: BTreeMap::new(),
@@ -483,6 +486,18 @@ impl App {
             E::Term(t) => self.term_event(t, &mut fx),
             E::Notice(env) => {
                 if let SessionNotice::Run { event } = env.event {
+                    // 複数の端末から頼んだ実行が同時に動くことがあるので、実行ごとに数える。
+                    if let Some(t) = env.ticket {
+                        match &event {
+                            Event::RunStarted { .. } => {
+                                self.active_runs.insert(t);
+                            }
+                            Event::RunFinished { .. } => {
+                                self.active_runs.remove(&t);
+                            }
+                            _ => {}
+                        }
+                    }
                     self.run_event(event, &mut fx);
                 }
             }
@@ -490,6 +505,7 @@ impl App {
             E::Disconnected => {
                 self.live = false;
                 self.running = false;
+                self.active_runs.clear();
             }
             E::Shell(bytes) => {
                 if let Some(s) = &mut self.shell {
@@ -673,7 +689,7 @@ impl App {
                 self.notify(lv, None, text);
             }
             Event::RunFinished { ok, .. } => {
-                self.running = false;
+                self.running = !self.active_runs.is_empty();
                 self.check_outdated(fx);
                 self.message = Some(if ok {
                     "run finished".into()

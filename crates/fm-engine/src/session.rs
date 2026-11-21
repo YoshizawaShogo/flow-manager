@@ -2,8 +2,9 @@
 //!
 //! - `fm run` や `fm tui` が必要なときに自動で立ち上げる(`fm __session`)。自分で新しい
 //!   セッションを作るので、SSH が切れて端末が閉じても、実行中のジョブは止まらない
-//! - 実行の依頼は順番に処理する。実行中のものも待っているものもなくなったら、少し待って
-//!   自分で終了する(やることがないのに居座らない)
+//! - 実行の依頼は、届いたらすぐに並べて動かす(複数の端末から同時に頼める)。同じジョブを
+//!   2 つの実行が同時に動かすことはない(ジョブごとのロック。`lock` を参照)。実行中のものが
+//!   なくなったら、少し待って自分で終了する(やることがないのに居座らない)
 //! - 接続口は Unix ドメインソケット。1 行 1 件の JSON で依頼を受け、イベントを流す
 //!
 //! ```text
@@ -88,7 +89,9 @@ pub enum Notice {
 #[derive(Default)]
 struct State {
     queue: VecDeque<(u64, RunRequest)>,
-    running: Option<(u64, RunHandle)>,
+    running: Vec<(u64, RunHandle)>,
+    /// 始めたが、まだ終わっていない実行の数(準備中のものも含む)。
+    active: usize,
     next_ticket: u64,
     replay: Vec<Envelope>,
     replay_outputs: usize,
@@ -101,8 +104,23 @@ impl State {
     fn broadcast(&mut self, env: Envelope) {
         if let Notice::Run { event } = &env.event {
             if matches!(event, Event::RunStarted { .. }) {
-                self.replay.clear();
-                self.replay_outputs = 0;
+                // 終わった実行の分は捨てる(つなぎ直した TUI には、動いている実行だけを送る)。
+                let live: Vec<u64> = self.running.iter().map(|(t, _)| *t).collect();
+                self.replay.retain(|e| {
+                    e.ticket.is_some_and(|t| live.contains(&t)) || e.ticket == env.ticket
+                });
+                self.replay_outputs = self
+                    .replay
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            &e.event,
+                            Notice::Run {
+                                event: Event::JobOutput { .. }
+                            }
+                        )
+                    })
+                    .count();
             }
             if matches!(event, Event::JobOutput { .. }) {
                 self.replay_outputs += 1;
@@ -139,6 +157,8 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// `fm build` を同時に 2 つ行わない。
+    compile: Mutex<()>,
 }
 
 impl Shared {
@@ -168,6 +188,7 @@ pub fn serve(ws: &Workspace, options: &OptionsFn) -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
         wake: Condvar::new(),
+        compile: Mutex::new(()),
     });
     {
         let shared = Arc::clone(&shared);
@@ -185,31 +206,42 @@ pub fn serve(ws: &Workspace, options: &OptionsFn) -> anyhow::Result<()> {
 
 fn run_queue(ws: &Workspace, shared: &Arc<Shared>, options: &OptionsFn) -> anyhow::Result<()> {
     let mut idle_since = Instant::now();
-    loop {
-        let job = {
-            let mut st = shared.lock();
-            loop {
-                if let Some(j) = st.queue.pop_front() {
-                    break Some(j);
+    std::thread::scope(|scope| {
+        loop {
+            let job = {
+                let mut st = shared.lock();
+                loop {
+                    if let Some(j) = st.queue.pop_front() {
+                        st.active += 1;
+                        break Some(j);
+                    }
+                    if st.active > 0 {
+                        idle_since = Instant::now();
+                    }
+                    let left = IDLE_GRACE.saturating_sub(idle_since.elapsed());
+                    if left.is_zero() && st.active == 0 {
+                        st.closing = true;
+                        break None;
+                    }
+                    st = shared
+                        .wake
+                        .wait_timeout(st, left.max(Duration::from_millis(100)))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                 }
-                let left = IDLE_GRACE.saturating_sub(idle_since.elapsed());
-                if left.is_zero() {
-                    st.closing = true;
-                    break None;
-                }
-                st = shared
-                    .wake
-                    .wait_timeout(st, left)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-        };
-        let Some((ticket, req)) = job else {
-            return Ok(());
-        };
-        execute_one(ws, shared, ticket, &req, options);
-        idle_since = Instant::now();
-    }
+            };
+            let Some((ticket, req)) = job else {
+                return Ok(());
+            };
+            // 届いた依頼は、すぐに並べて動かす。
+            scope.spawn(move || {
+                execute_one(ws, shared, ticket, &req, options);
+                let mut st = shared.lock();
+                st.active -= 1;
+                shared.wake.notify_all();
+            });
+        }
+    })
 }
 
 fn execute_one(
@@ -239,7 +271,11 @@ fn execute_one(
             counts: Counts::default(),
         });
     };
-    let graph = match crate::run::load_or_compile(ws) {
+    let compiled = {
+        let _one_at_a_time = shared.compile.lock().unwrap_or_else(|e| e.into_inner());
+        crate::run::load_or_compile(ws)
+    };
+    let graph = match compiled {
         Ok((g, compiled)) => {
             if compiled {
                 message(
@@ -280,7 +316,10 @@ fn execute_one(
         Ok(p) => p,
         Err(e) => return finish_failed(format!("{e:#}")),
     };
-    shared.lock().running = Some((ticket, prepared.handle.clone()));
+    shared
+        .lock()
+        .running
+        .push((ticket, prepared.handle.clone()));
     let bus = Arc::new(Bus::default());
     let rx = bus.subscribe();
     let forward = {
@@ -321,7 +360,7 @@ fn execute_one(
     }
     drop(bus);
     let _ = forward.join();
-    shared.lock().running = None;
+    shared.lock().running.retain(|(t, _)| *t != ticket);
 }
 
 fn client(stream: UnixStream, shared: &Arc<Shared>) {
@@ -358,7 +397,8 @@ fn client(stream: UnixStream, shared: &Arc<Shared>) {
                 }
                 st.next_ticket += 1;
                 let ticket = st.next_ticket;
-                let ahead = st.queue.len() + usize::from(st.running.is_some());
+                // 並べて動かすので、前に待っているものはない(同じジョブはロックで順番になる)。
+                let ahead = 0;
                 st.queue.push_back((ticket, r));
                 st.clients.push((tx.clone(), Some(ticket)));
                 let _ = tx.send(Envelope {
@@ -376,17 +416,17 @@ fn client(stream: UnixStream, shared: &Arc<Shared>) {
             Request::Stop => {
                 // 待っている実行も取り消す。
                 st.queue.clear();
-                if let Some((_, h)) = &st.running {
+                for (_, h) in &st.running {
                     h.stop();
                 }
             }
             Request::StopJob { name } => {
-                if let Some((_, h)) = &st.running {
+                for (_, h) in &st.running {
                     h.stop_job(&name);
                 }
             }
             Request::Input { name, data } => {
-                if let Some((_, h)) = &st.running {
+                for (_, h) in &st.running {
                     h.send_input(&name, data.as_bytes());
                 }
             }
