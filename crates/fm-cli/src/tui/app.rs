@@ -613,6 +613,10 @@ impl App {
                 self.start_ms.insert(name, at_ms);
             }
             Event::JobOutput { name, line } => {
+                // さかのぼって読んでいる間は、新しい行が来ても見ている場所を動かさない。
+                if self.log_scroll > 0 && self.log_target().as_deref() == Some(name.as_str()) {
+                    self.log_scroll += 1;
+                }
                 self.partial.remove(&name);
                 let buf = self.output.entry(name).or_default();
                 buf.push_back(strip_ansi(&line));
@@ -952,8 +956,13 @@ impl App {
             }
             return;
         }
+        // いちばん上までさかのぼったら、ログの先頭が画面の先頭に来るところで止める。
         let total = self.log_target().map_or(0, |t| self.log_lines(&t).len());
-        self.log_scroll = self.log_scroll.saturating_add_signed(delta).min(total);
+        let height = usize::from(view::areas(self).right.height.saturating_sub(2));
+        self.log_scroll = self
+            .log_scroll
+            .saturating_add_signed(delta)
+            .min(total.saturating_sub(height));
     }
 
     /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
@@ -2115,6 +2124,49 @@ mod tests {
             click_on(&mut a, "dev2   ("),
             vec![Effect::SwitchBranch("dev2".into())]
         );
+    }
+
+    #[test]
+    fn console_scrolling_stops_at_the_top_and_stays_put() {
+        let mut a = app();
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Console;
+        let out = |a: &mut App, line: &str| {
+            a.update(run(Event::JobOutput {
+                name: "cpu.alu".into(),
+                line: line.into(),
+            }))
+        };
+        for i in 0..300 {
+            out(&mut a, &i.to_string());
+        }
+        let right = view::areas(&a).right;
+        let height = usize::from(right.height - 2);
+        let wheel = |kind| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind,
+                column: right.x + 5,
+                row: right.y + 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        // 上へ回し続けても、ログの先頭が画面の先頭に来たところで止まる。
+        for _ in 0..200 {
+            a.update(wheel(MouseEventKind::ScrollUp));
+        }
+        assert_eq!(a.log_scroll, 300 - height);
+        // さかのぼっている間に行が増えても、見ている場所は動かない。
+        a.update(wheel(MouseEventKind::ScrollDown));
+        let before = a.log_scroll;
+        out(&mut a, "new");
+        assert_eq!(a.log_scroll, before + 1);
+        // いちばん下にいるときは、新しい行についていく。
+        for _ in 0..200 {
+            a.update(wheel(MouseEventKind::ScrollDown));
+        }
+        assert_eq!(a.log_scroll, 0);
+        out(&mut a, "newer");
+        assert_eq!(a.log_scroll, 0);
     }
 
     #[test]
