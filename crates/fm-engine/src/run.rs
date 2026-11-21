@@ -43,6 +43,9 @@ pub struct RunOptions {
     pub after_job: Option<AfterJobFn>,
     /// 出力が変わらないまま、この時間が過ぎたら警告する(入力待ちかどうかは問わない)。
     pub silence_warning: Duration,
+    /// 終了コード 0 で終わってから、宣言した出力が書き換わるのを待つ最大の時間
+    /// (ネットワーク越しのファイルシステムなどで遅れて見えることがあるため)。
+    pub output_wait: Duration,
     /// ジョブのセッションと制御端末を用意する補助プログラム(`fm`)。
     pub pty_helper: Option<std::path::PathBuf>,
 }
@@ -67,6 +70,7 @@ impl Default for RunOptions {
             wrapper: None,
             after_job: None,
             silence_warning: Duration::from_secs(3600),
+            output_wait: Duration::from_secs(60),
             pty_helper: None,
         }
     }
@@ -267,6 +271,18 @@ struct Running {
     waiting_input: bool,
     /// このジョブのロック(終わって記録を書くまで持つ)。
     _lock: Option<crate::lock::JobLock>,
+    /// 始める直前の、宣言した出力の (mtime, サイズ)。ジョブが書き換えたかをこれと比べる
+    /// (時計のずれがあっても判定できるように、時刻ではなく変化を見る)。
+    outputs_before: Vec<(String, Option<(i64, u64)>)>,
+}
+
+/// 終了コード 0 で終わり、出力が書き換わるのを待っているジョブ。
+struct Settling {
+    running: Running,
+    duration: u64,
+    code: Option<i32>,
+    discovered: Vec<String>,
+    deadline: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +346,7 @@ pub fn execute(
         blocked: BTreeSet::new(),
         last_lock_retry: Instant::now(),
         running: HashMap::new(),
+        settling: HashMap::new(),
         pool_use: HashMap::new(),
         last_input_check: Instant::now(),
         stopping: false,
@@ -385,6 +402,8 @@ struct Runner<'a> {
     blocked: BTreeSet<(Reverse<i64>, usize, String)>,
     last_lock_retry: Instant,
     running: HashMap<String, Running>,
+    /// 出力が書き換わるのを待っているジョブ。
+    settling: HashMap<String, Settling>,
     pool_use: HashMap<String, usize>,
     last_input_check: Instant,
     stopping: bool,
@@ -463,7 +482,9 @@ impl Runner<'_> {
                 }
                 self.start_ready();
             }
+            self.check_settling();
             if self.running.is_empty()
+                && self.settling.is_empty()
                 && ((self.ready.is_empty() && self.blocked.is_empty()) || self.stopping)
             {
                 break;
@@ -636,6 +657,17 @@ impl Runner<'_> {
             wrapper,
             pty_helper: self.opts.pty_helper.clone(),
         };
+        let outputs_before: Vec<(String, Option<(i64, u64)>)> = t
+            .outputs
+            .iter()
+            .map(|(_, o)| {
+                let sig = crate::hash::stat(&self.ws.view(o))
+                    .ok()
+                    .flatten()
+                    .map(|(m, sz, _)| (m, sz));
+                (o.clone(), sig)
+            })
+            .collect();
         let start_ms = now_ms();
         self.bus.emit(Event::JobStarted {
             name: name.clone(),
@@ -662,6 +694,7 @@ impl Runner<'_> {
                         warned_silence: false,
                         waiting_input: false,
                         _lock: lock,
+                        outputs_before,
                     },
                 );
             }
@@ -738,6 +771,64 @@ impl Runner<'_> {
         for r in self.running.values_mut() {
             exec::kill(&r.spawned, false);
             r.cancel_at = Some(Instant::now());
+        }
+        // 出力を待っているものも、そこで打ち切る。
+        let settling: Vec<(String, Settling)> = self.settling.drain().collect();
+        for (name, s) in settling {
+            let _ = self.state.remove(&name);
+            let why = Some("stopped while waiting for its outputs".to_string());
+            self.complete(
+                &name,
+                JobStatus::Cancelled,
+                s.duration,
+                s.code,
+                why,
+                Some(s.running.start_ms),
+            );
+        }
+    }
+
+    /// ジョブが書き換えていない(まだ書き換わって見えない)出力。存在しないものも含む。
+    /// ディレクトリは、あればよい(中のファイルを書き換えても mtime が変わらないため)。
+    fn stale_outputs(&self, r: &Running) -> Vec<String> {
+        r.outputs_before
+            .iter()
+            .filter(|(o, before)| match crate::hash::stat(&self.ws.view(o)) {
+                Ok(Some((_, _, true))) => false,
+                Ok(Some((mtime, size, false))) => *before == Some((mtime, size)),
+                _ => true,
+            })
+            .map(|(o, _)| o.clone())
+            .collect()
+    }
+
+    /// 出力を待っているジョブを見て、書き換わったものは成功、期限を過ぎたものは失敗にする。
+    fn check_settling(&mut self) {
+        let now = Instant::now();
+        let names: Vec<String> = self.settling.keys().cloned().collect();
+        for name in names {
+            let stale = self.stale_outputs(&self.settling[&name].running);
+            if stale.is_empty() {
+                let s = self.settling.remove(&name).expect("settling");
+                self.succeed(&name, s.running, s.duration, s.code, &s.discovered);
+            } else if now >= self.settling[&name].deadline {
+                let s = self.settling.remove(&name).expect("settling");
+                let _ = self.state.remove(&name);
+                let why = format!(
+                    "exited with 0 but did not update its output{} {} within {}s",
+                    if stale.len() == 1 { "" } else { "s" },
+                    stale.join(", "),
+                    self.opts.output_wait.as_secs()
+                );
+                self.complete(
+                    &name,
+                    JobStatus::Failed,
+                    s.duration,
+                    s.code,
+                    Some(why),
+                    Some(s.running.start_ms),
+                );
+            }
         }
     }
 
@@ -845,16 +936,41 @@ impl Runner<'_> {
             );
             return;
         }
-        for (_, o) in &t.outputs {
-            if !self.ws.view(o).exists() {
-                self.message(
-                    "warning",
-                    &format!("{name} succeeded but did not produce its output {o}"),
-                );
-            }
+        // 宣言した出力は、すべてこのジョブが書き換えていなければならない。遅れて見えることが
+        // あるので、まだなら少し待つ(待つ間もほかのジョブは進む)。
+        if !self.stale_outputs(&r).is_empty() {
+            self.message(
+                "debug",
+                &format!("{name}: waiting for its outputs to be updated"),
+            );
+            let deadline = Instant::now() + self.opts.output_wait;
+            self.settling.insert(
+                name.to_string(),
+                Settling {
+                    running: r,
+                    duration,
+                    code,
+                    discovered,
+                    deadline,
+                },
+            );
+            return;
         }
+        self.succeed(name, r, duration, code, &discovered);
+    }
+
+    /// 終了コード 0 で終わり、出力もそろった: 記録を書いて完了にする。
+    fn succeed(
+        &mut self,
+        name: &str,
+        r: Running,
+        duration: u64,
+        code: Option<i32>,
+        discovered: &[String],
+    ) {
+        let t = self.target(name).clone();
         if t.kind != Kind::Managed {
-            let rec = make_record(self.ws, &t, &self.cache, &discovered, duration);
+            let rec = make_record(self.ws, &t, &self.cache, discovered, duration);
             if let Err(e) = self.state.put(name, rec) {
                 self.message("error", &format!("cannot write state: {e:#}"));
             }

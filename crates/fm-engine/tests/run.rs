@@ -762,3 +762,41 @@ Namespace app:
     merge::reject(&env.ws, "dev").unwrap();
     assert_eq!(merge::status(&env.ws, "dev"), Status::Rejected);
 }
+
+#[test]
+fn outputs_must_be_updated_by_the_job_with_some_grace() {
+    let flow = "\
+Target stale
+    Output
+        o = out/stale.txt
+    Run
+        echo 'did nothing'
+Target late
+    Output
+        o = out/late.txt
+    Run
+        (sleep 1; echo late > ${o}) &
+Target missing
+    Output
+        o = out/missing.txt
+    Run
+        true
+";
+    let env = setup(flow);
+    write(&env, "out/stale.txt", "old\n");
+    let (ok, r) = run_with(
+        &env,
+        &[],
+        RunOptions {
+            jobs: 4,
+            output_wait: std::time::Duration::from_secs(3),
+            ..RunOptions::default()
+        },
+    );
+    assert!(!ok);
+    // 書き換えなかった出力・作らなかった出力は失敗。遅れて書かれた出力は待って成功。
+    assert_eq!(status_of(&r, "stale"), JobStatus::Failed);
+    assert_eq!(status_of(&r, "missing"), JobStatus::Failed);
+    assert_eq!(status_of(&r, "late"), JobStatus::Ok);
+    assert_eq!(read(&env, "out/late.txt"), "late\n");
+}
