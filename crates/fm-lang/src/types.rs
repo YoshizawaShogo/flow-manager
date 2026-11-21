@@ -3,13 +3,15 @@
 //! 利用者が Params タブなどで値を変えるときに、間違った値を `fm build`(TUI の Reload)で
 //! 弾けるように、すべての変数と Param に型を書く(制約がなければ `str`)。
 //!
+//! 型の名前は予約語と同じく、先頭だけ大文字で書く。
+//!
 //! ```text
-//! str                 何でもよい
-//! int                 整数
-//! int(1..64)          範囲つきの整数(両端を含む。`int(1..)`・`int(..64)` も書ける)
-//! float               数(整数も書ける)
-//! path                パス 1 つ(空白を含まない。存在するかは確かめない)
-//! enum(low, high)     並べた値のどれか
+//! Str                 何でもよい
+//! Int                 整数
+//! Int(1..64)          範囲つきの整数(両端を含む。`Int(1..)`・`Int(..64)` も書ける)
+//! Float               数(整数も書ける)
+//! Path                パス 1 つ(空白を含まない。存在するかは確かめない)
+//! Enum(low, high)     並べた値のどれか
 //! ```
 
 use std::fmt;
@@ -24,7 +26,10 @@ pub enum Ty {
 }
 
 /// 型の一覧(エラーの案内に使う)。
-pub const TYPE_HELP: &str = "str, int, int(MIN..MAX), float, path, enum(a, b, ...)";
+pub const TYPE_HELP: &str = "Str, Int, Int(MIN..MAX), Float, Path, Enum(a, b, ...)";
+
+/// 型の名前(予約語と同じく、先頭だけ大文字)。
+const NAMES: [&str; 5] = ["Str", "Int", "Float", "Path", "Enum"];
 
 impl Ty {
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -38,18 +43,31 @@ impl Ty {
             }
             None => (s, None),
         };
+        // 大文字・小文字だけが違うなら、正しい書き方を示す。
+        if let Some(proper) = NAMES
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(head) && **n != head)
+        {
+            let fixed = format!(
+                "{proper}{}",
+                args.map(|a| format!("({a})")).unwrap_or_default()
+            );
+            return Err(format!(
+                "type names are written like keywords: '{fixed}' instead of '{s}'"
+            ));
+        }
         match (head, args) {
-            ("str", None) => Ok(Self::Str),
-            ("float", None) => Ok(Self::Float),
-            ("path", None) => Ok(Self::Path),
-            ("int", None) => Ok(Self::Int {
+            ("Str", None) => Ok(Self::Str),
+            ("Float", None) => Ok(Self::Float),
+            ("Path", None) => Ok(Self::Path),
+            ("Int", None) => Ok(Self::Int {
                 min: None,
                 max: None,
             }),
-            ("int", Some(range)) => {
+            ("Int", Some(range)) => {
                 let Some((lo, hi)) = range.split_once("..") else {
                     return Err(format!(
-                        "write the range of '{s}' as int(MIN..MAX), int(MIN..) or int(..MAX)"
+                        "write the range of '{s}' as Int(MIN..MAX), Int(MIN..) or Int(..MAX)"
                     ));
                 };
                 let bound = |b: &str| -> Result<Option<i64>, String> {
@@ -70,7 +88,7 @@ impl Ty {
                 }
                 Ok(Self::Int { min, max })
             }
-            ("enum", Some(items)) => {
+            ("Enum", Some(items)) => {
                 let items: Vec<String> = items.split(',').map(|i| i.trim().to_string()).collect();
                 if items
                     .iter()
@@ -138,18 +156,18 @@ impl Ty {
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Str => write!(f, "str"),
-            Self::Float => write!(f, "float"),
-            Self::Path => write!(f, "path"),
+            Self::Str => write!(f, "Str"),
+            Self::Float => write!(f, "Float"),
+            Self::Path => write!(f, "Path"),
             Self::Int {
                 min: None,
                 max: None,
-            } => write!(f, "int"),
+            } => write!(f, "Int"),
             Self::Int { min, max } => {
                 let b = |x: &Option<i64>| x.map(|n| n.to_string()).unwrap_or_default();
-                write!(f, "int({}..{})", b(min), b(max))
+                write!(f, "Int({}..{})", b(min), b(max))
             }
-            Self::Enum(items) => write!(f, "enum({})", items.join(", ")),
+            Self::Enum(items) => write!(f, "Enum({})", items.join(", ")),
         }
     }
 }
@@ -166,32 +184,37 @@ mod tests {
 
     #[test]
     fn types_parse_print_and_check() {
-        let int = Ty::parse("int(1..64)").unwrap();
-        assert_eq!(int.to_string(), "int(1..64)");
+        let int = Ty::parse("Int(1..64)").unwrap();
+        assert_eq!(int.to_string(), "Int(1..64)");
         assert!(int.check("8").is_ok());
-        assert!(int.check("0").unwrap_err().contains("outside int(1..64)"));
+        assert!(int.check("0").unwrap_err().contains("outside Int(1..64)"));
         assert!(int.check("8.5").unwrap_err().contains("not an integer"));
-        assert!(Ty::parse("int(..10)").unwrap().check("-5").is_ok());
-        assert!(Ty::parse("int(5..1)").unwrap_err().contains("empty"));
+        assert!(Ty::parse("Int(..10)").unwrap().check("-5").is_ok());
+        assert!(Ty::parse("Int(5..1)").unwrap_err().contains("empty"));
 
-        let f = Ty::parse("float").unwrap();
+        let f = Ty::parse("Float").unwrap();
         assert!(f.check("500").is_ok() && f.check("0.8").is_ok());
         assert!(f.check("fast").is_err());
 
-        let e = Ty::parse("enum(low, medium,high)").unwrap();
-        assert_eq!(e.to_string(), "enum(low, medium, high)");
+        let e = Ty::parse("Enum(low, medium,high)").unwrap();
+        assert_eq!(e.to_string(), "Enum(low, medium, high)");
         assert!(e.check("medium").is_ok());
         assert!(
             e.check("max")
                 .unwrap_err()
                 .contains("not one of low, medium, high")
         );
-        assert!(Ty::parse("enum(a, a)").is_err());
+        assert!(Ty::parse("Enum(a, a)").is_err());
 
-        assert!(Ty::parse("path").unwrap().check("libs/a b").is_err());
-        assert!(Ty::parse("str").unwrap().check("any thing").is_ok());
-        assert!(Ty::parse("number").unwrap_err().contains("unknown type"));
-        assert_eq!(split_typed("freq: float"), Some(("freq", "float")));
+        assert!(Ty::parse("Path").unwrap().check("libs/a b").is_err());
+        assert!(Ty::parse("Str").unwrap().check("any thing").is_ok());
+        assert!(Ty::parse("Number").unwrap_err().contains("unknown type"));
+        assert!(
+            Ty::parse("int")
+                .unwrap_err()
+                .contains("'Int' instead of 'int'")
+        );
+        assert_eq!(split_typed("freq: Float"), Some(("freq", "Float")));
         assert_eq!(split_typed("freq"), None);
     }
 }

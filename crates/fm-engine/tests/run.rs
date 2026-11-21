@@ -213,7 +213,7 @@ fn pools_limit_concurrency() {
 Pool lic = 1
 Template job
     Param
-        n: str
+        n: Str
     Pool lic
     Run
         if [ -e lock ]; then echo overlap >> bad.log; fi
@@ -252,7 +252,7 @@ ManagedTarget check
         done
     Template fix
         Param
-            module: str
+            module: Str
         Output
             out = fixed/${module}.txt
         Run
@@ -499,7 +499,7 @@ ManagedTarget gen
         done
     Template item
         Param
-            name: str
+            name: Str
         Output
             o = out/${name}.txt
         Run
@@ -571,7 +571,7 @@ ManagedTarget gen
         done
     Template item
         Param
-            name: str
+            name: Str
         Output
             o = out/${name}.txt
         Run

@@ -607,12 +607,12 @@ fn def_name<'t>(
 fn typed_name(lhs: &str, what: &str, value: Option<&str>, loc: &Loc) -> Result<(String, Ty), Diag> {
     let Some((name, ty)) = split_typed(lhs) else {
         let example = match value {
-            Some(v) => format!("{}: str = {v}", lhs.trim()),
-            None => format!("{}: str", lhs.trim()),
+            Some(v) => format!("{}: Str = {v}", lhs.trim()),
+            None => format!("{}: Str", lhs.trim()),
         };
         return Err(
             Diag::error(Some(loc), format!("{what} '{}' has no type", lhs.trim())).with_hint(
-                format!("write it as '{example}' (types: {TYPE_HELP}; str accepts anything)"),
+                format!("write it as '{example}' (types: {TYPE_HELP}; Str accepts anything)"),
             ),
         );
     };
@@ -842,15 +842,15 @@ mod tests {
     #[test]
     fn parses_structure() {
         let src = "\
-cc: str = gcc   # compiler
+cc: Str = gcc   # compiler
 Pool lic = 2
 
 Namespace chip:
-    freq: int = 500
+    freq: Int = 500
     Template synth
         Param
-            module: str
-            effort: enum(low, high) = high
+            module: Str
+            effort: Enum(low, high) = high
         Input
             rtl = src/${module}.v
         Output
@@ -876,7 +876,7 @@ Namespace chip:
         assert_eq!(def.kind, DefKind::Template);
         assert_eq!(def.params.len(), 2);
         assert_eq!(def.params[1].default.as_ref().unwrap().raw, "high");
-        assert_eq!(def.params[1].ty.to_string(), "enum(low, high)");
+        assert_eq!(def.params[1].ty.to_string(), "Enum(low, high)");
         assert_eq!(def.priority, Some(3));
         assert_eq!(
             def.run.iter().map(|v| v.raw.as_str()).collect::<Vec<_>>(),
@@ -896,8 +896,8 @@ Namespace chip:
     fn sources_files() {
         let stmts = parse(&[
             ("Flowfile", "Namespace a:\n    Source lib/b.flow\n"),
-            ("lib/b.flow", "x: int = 1\nSource c.flow\n"),
-            ("lib/c.flow", "y: int = 2\n"),
+            ("lib/b.flow", "x: Int = 1\nSource c.flow\n"),
+            ("lib/c.flow", "y: Int = 2\n"),
         ])
         .unwrap();
         let Stmt::Namespace { body, .. } = &stmts[0] else {
@@ -907,7 +907,7 @@ Namespace chip:
 
         let e = parse(&[
             ("Flowfile", "Source a.flow\nSource a.flow\n"),
-            ("a.flow", "x: int = 1\n"),
+            ("a.flow", "x: Int = 1\n"),
         ])
         .unwrap_err();
         assert!(e.message.contains("already sourced"), "{e}");
@@ -928,21 +928,22 @@ Namespace chip:
                 "appears twice",
             ),
             (
-                "Target a\n    Param\n        p: str\n",
+                "Target a\n    Param\n        p: Str\n",
                 "not allowed in a Target",
             ),
             ("Namespace a\n", "expected 'Namespace <name>:'"),
             ("Target a:\n", "takes no ':'"),
             ("Target Bad\n", "invalid name"),
             ("Frobnicate x\n", "unknown or misplaced keyword"),
-            ("CC: str = gcc\n", "invalid name"),
+            ("CC: Str = gcc\n", "invalid name"),
             ("x = 1\n", "variable 'x' has no type"),
-            ("x: number = 1\n", "unknown type"),
+            ("x: Number = 1\n", "unknown type"),
+            ("x: int = 1\n", "'Int' instead of 'int'"),
             (
                 "Template t\n    Param\n        m\n",
                 "parameter 'm' has no type",
             ),
-            ("  x: int = 1\n", "unexpected indentation"),
+            ("  x: Int = 1\n", "unexpected indentation"),
             ("Target a\n\tRun\n", "tabs"),
             ("ManagedTarget m\n    Target t\n", "only Template"),
             (

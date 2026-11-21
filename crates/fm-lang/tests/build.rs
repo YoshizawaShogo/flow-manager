@@ -38,15 +38,15 @@ fn build_err(src: &str) -> String {
 }
 
 const FLOW: &str = "\
-cc: str = gcc
+cc: Str = gcc
 
 Namespace chip:
-    freq: str = 500
+    freq: Str = 500
 
     Template synth
         Param
-            module: str
-            effort: str = high
+            module: Str
+            effort: Str = high
         Input
             rtl = src/${module}.v
         Output
@@ -57,7 +57,7 @@ Namespace chip:
             yosys -D FREQ=${freq} -e ${effort} -p \"read ${rtl}; write ${net}\"
             for f in $HOME; do echo \"$f\" $${f%.v}; done
 
-    license: str = lic.example.com
+    license: Str = lic.example.com
 
     Enable synth module=alu As alu
     Enable synth module=fpu effort=low As fpu
@@ -144,13 +144,13 @@ Target app
 #[test]
 fn reports_errors() {
     let cases = [
-        ("x: int = 1\nx: int = 2\n", "already defined"),
+        ("x: Int = 1\nx: Int = 2\n", "already defined"),
         (
-            "Namespace a:\n    x: int = 1\nNamespace a:\n    x: int = 2\n",
+            "Namespace a:\n    x: Int = 1\nNamespace a:\n    x: Int = 2\n",
             "'a.x' is already defined",
         ),
         (
-            "a: int = 1\nNamespace a:\n    x: int = 1\n",
+            "a: Int = 1\nNamespace a:\n    x: Int = 1\n",
             "already defined",
         ),
         (
@@ -158,12 +158,12 @@ fn reports_errors() {
             "'nope' is not defined",
         ),
         (
-            "a: str = ${b}\nb: str = ${a}\nTarget t\n    Run\n        echo ${a}\n",
+            "a: Str = ${b}\nb: Str = ${a}\nTarget t\n    Run\n        echo ${a}\n",
             "reference cycle",
         ),
         ("Target t\n    Run\n        echo ${f%.v}\n", "$${f%.v}"),
         (
-            "Template s\n    Param\n        m: str\nEnable s As x\n",
+            "Template s\n    Param\n        m: Str\nEnable s As x\n",
             "missing argument 'm'",
         ),
         (
@@ -199,27 +199,27 @@ fn reports_errors() {
             "dependency cycle",
         ),
         (
-            "Namespace n:\n    x: int = 1\nTarget t\n    Run\n        echo ${n}\n",
+            "Namespace n:\n    x: Int = 1\nTarget t\n    Run\n        echo ${n}\n",
             "namespace, not a value",
         ),
         // 型: 値は展開した後で確かめる。使われていない変数も、Template の既定値も。
         (
-            "jobs: int(1..64) = 0\n",
-            "'jobs' must be int(1..64): 0 is outside int(1..64)",
+            "jobs: Int(1..64) = 0\n",
+            "'jobs' must be Int(1..64): 0 is outside Int(1..64)",
         ),
         (
-            "base: str = 5x\nfreq: float = ${base}\n",
-            "'freq' must be float: '5x' is not a number",
+            "base: Str = 5x\nfreq: Float = ${base}\n",
+            "'freq' must be Float: '5x' is not a number",
         ),
         (
-            "Template s\n    Param\n        e: enum(low, high) = max\n",
-            "the default of 'e' must be enum(low, high): 'max' is not one of low, high",
+            "Template s\n    Param\n        e: Enum(low, high) = max\n",
+            "the default of 'e' must be Enum(low, high): 'max' is not one of low, high",
         ),
         (
-            "Template s\n    Param\n        e: enum(low, high)\nEnable s e=mid As x\n",
-            "'x.e' must be enum(low, high): 'mid' is not one of low, high",
+            "Template s\n    Param\n        e: Enum(low, high)\nEnable s e=mid As x\n",
+            "'x.e' must be Enum(low, high): 'mid' is not one of low, high",
         ),
-        ("lib: path = a b\n", "'lib' must be path"),
+        ("lib: Path = a b\n", "'lib' must be Path"),
     ];
     for (src, expected) in cases {
         let e = build_err(src);
@@ -232,13 +232,13 @@ fn lints() {
     let out = build_files(&[(
         "Flowfile",
         "\
-unused: str = 1
-x: str = 1
+unused: Str = 1
+x: Str = 1
 Template never
     Run
         x
 Namespace n:
-    x: str = 2
+    x: Str = 2
     Target t
         Run
             echo ${x}
@@ -271,7 +271,7 @@ fn instantiates_managed_candidates_at_run_time() {
     let g = build(
         "\
 Namespace chip:
-    level: str = warn
+    level: Str = warn
     Target synth
         Output
             log = out/synth.log
@@ -284,7 +284,7 @@ Namespace chip:
             grep -q ERROR ${log} && Enable fix module=alu As alu
         Template fix
             Param
-                module: str
+                module: Str
             Output
                 report = out/${module}.fix
             Run
@@ -353,7 +353,7 @@ fn sources_are_recorded() {
         ("Flowfile", "Namespace lib:\n    Source lib/tools.flow\n"),
         (
             "lib/tools.flow",
-            "cc: str = gcc\nTarget t\n    Run\n        ${cc} --version\n",
+            "cc: Str = gcc\nTarget t\n    Run\n        ${cc} --version\n",
         ),
     ])
     .unwrap();
@@ -368,7 +368,7 @@ fn environment_variables() {
     let home = std::env::var("HOME").unwrap();
     let g = build(
         "\
-root: str = $Env{HOME}/tools
+root: Str = $Env{HOME}/tools
 Target t
     Env
         TOOL = /opt/tool
@@ -398,7 +398,7 @@ Target t
 fn variants_override_variables() {
     let src = "\
 Namespace chip:
-    freq: int(100..1000) = 500
+    freq: Int(100..1000) = 500
     Target synth
         Run
             synth --freq ${freq}
@@ -437,7 +437,7 @@ Variant crawl
     let e = build_from("Flowfile", &loader, Path::new("/x"), Some("crawl")).unwrap_err();
     assert!(
         e[0].message
-            .contains("'chip.freq' must be int(100..1000): 10 is outside"),
+            .contains("'chip.freq' must be Int(100..1000): 10 is outside"),
         "{:?}",
         e
     );

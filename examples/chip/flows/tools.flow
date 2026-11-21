@@ -1,12 +1,12 @@
 # 共通の道具。Flowfile の `Namespace tools:` の中に Source される。
 
 # 本物の EDA ツールの代わりに、シェルで「合成したふり」をするスクリプト。
-synth_cmd: str = sh flows/fake_synth.sh
+synth_cmd: Str = sh flows/fake_synth.sh
 
 Template synth
     Param
-        module: str
-        effort: enum(low, medium, high) = medium
+        module: Str
+        effort: Enum(low, medium, high) = medium
     # ライセンスは 1 本だけ(Flowfile の Pool synth_license = 1)。
     Pool synth_license
     Input

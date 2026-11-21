@@ -1776,7 +1776,7 @@ mod tests {
             line: 1,
             key: "effort".into(),
             value: "medium".into(),
-            ty: fm_lang::types::Ty::parse("enum(low, medium, high)").unwrap(),
+            ty: fm_lang::types::Ty::parse("Enum(low, medium, high)").unwrap(),
         }];
         a.update(key(KeyCode::Enter));
         assert_eq!(a.editing.as_deref(), Some("medium"));

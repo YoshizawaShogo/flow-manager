@@ -184,16 +184,16 @@ fm tui
 ## Flowfile
 
 ```text
-cc: str = gcc                             # 変数(型を書く。単一代入。同じ名前を 2 回定義するとエラー)
+cc: Str = gcc                             # 変数(型を書く。単一代入。同じ名前を 2 回定義するとエラー)
 Pool lic = 2                              # 同時に 2 つまで
 
 Namespace chip:                           # スコープ。何度でも開き直せる
-    freq: int(100..1000) = 500            # 範囲つきの整数
+    freq: Int(100..1000) = 500            # 範囲つきの整数
 
     Template synth                        # Enable で実体化する定義
         Param
-            module: str
-            effort: enum(low, medium, high) = medium    # 既定値
+            module: Str
+            effort: Enum(low, medium, high) = medium    # 既定値
         Pool lic
         Input
             rtl = src/${module}.v
@@ -225,16 +225,16 @@ Variant slow                              # fm --variant slow …
   `Variant`)。この形の語は予約語専用。
 - **名前**(変数・ターゲット・namespace)は小文字・数字・`_` だけ(`[a-z][a-z0-9_]*`)。
   同じ階層で namespace・変数・ターゲットの名前は重複できない。
-- **型**: 変数と Template の `Param` には必ず型を書く(`name: 型 = 値`)。利用者が Params タブで値を変えても、
+- **型**: 変数と Template の `Param` には必ず型を書く(`name: 型 = 値`)。型の名前は予約語と同じく先頭だけ大文字。利用者が Params タブで値を変えても、
   間違った値を `fm build`(TUI の Reload)で弾けるように。
 
   | 型 | 書ける値 |
   |---|---|
-  | `str` | 何でもよい(制約がないときはこれを書く) |
-  | `int` / `int(1..64)` | 整数 / 範囲つきの整数(両端を含む。`int(1..)`・`int(..64)` も書ける) |
-  | `float` | 数(整数も書ける) |
-  | `path` | パス 1 つ(空白を含まない。存在するかは確かめない) |
-  | `enum(low, medium, high)` | 並べた値のどれか |
+  | `Str` | 何でもよい(制約がないときはこれを書く) |
+  | `Int` / `Int(1..64)` | 整数 / 範囲つきの整数(両端を含む。`Int(1..)`・`Int(..64)` も書ける) |
+  | `Float` | 数(整数も書ける) |
+  | `Path` | パス 1 つ(空白を含まない。存在するかは確かめない) |
+  | `Enum(low, medium, high)` | 並べた値のどれか |
 
   値は `${...}` を展開した後で確かめる。確かめるのは、変数の定義・Template の既定値(使われなくても)・
   Enable の引数(実行時に ManagedTarget が作る子も)・Variant の差し替え・Params タブでの入力。
@@ -298,7 +298,7 @@ ManagedTarget timing
         done
     Template fix                                # 候補(普通の構文で書くので fm build で検査できる)
         Param
-            module: str
+            module: Str
         Output
             eco = out/${module}.eco
         Run

@@ -258,7 +258,7 @@ mod tests {
             root.join("Flowfile"),
             "\
 Namespace chip:
-    freq: int(100..1000) = 500   # MHz
+    freq: Int(100..1000) = 500   # MHz
     Namespace tools:
         Source lib/t.flow
     Enable tools.synth module=alu effort=low As alu
@@ -267,7 +267,7 @@ Namespace chip:
         .unwrap();
         std::fs::write(
             root.join("lib/t.flow"),
-            "Template synth\n    Param\n        module: str\n        effort: enum(low, medium, high) = medium\n    Run\n        x ${module}\n",
+            "Template synth\n    Param\n        module: Str\n        effort: Enum(low, medium, high) = medium\n    Run\n        x ${module}\n",
         )
         .unwrap();
         let ps = collect(root).unwrap();
@@ -288,17 +288,17 @@ Namespace chip:
         set(root, &ps[3], "${chip.freq}").unwrap();
         // 型に合わない値は書き込まない(Enable の引数は、Template の Param の型で確かめる)。
         let e = set(root, &ps[0], "fast").unwrap_err();
-        assert!(e.contains("chip.freq must be int(100..1000)"), "{e}");
+        assert!(e.contains("chip.freq must be Int(100..1000)"), "{e}");
         assert!(set(root, &ps[0], "5000").is_err());
         assert!(
             set(root, &ps[3], "max")
                 .unwrap_err()
                 .contains("not one of low, medium, high")
         );
-        assert_eq!(ps[3].ty.to_string(), "enum(low, medium, high)");
+        assert_eq!(ps[3].ty.to_string(), "Enum(low, medium, high)");
         let flow = std::fs::read_to_string(root.join("Flowfile")).unwrap();
         assert!(
-            flow.contains("    freq: int(100..1000) = 600  # MHz\n"),
+            flow.contains("    freq: Int(100..1000) = 600  # MHz\n"),
             "{flow}"
         );
         assert!(
@@ -307,7 +307,7 @@ Namespace chip:
         );
         let lib = std::fs::read_to_string(root.join("lib/t.flow")).unwrap();
         assert!(
-            lib.contains("        effort: enum(low, medium, high) = high\n"),
+            lib.contains("        effort: Enum(low, medium, high) = high\n"),
             "{lib}"
         );
 

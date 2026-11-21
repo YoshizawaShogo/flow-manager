@@ -1,11 +1,11 @@
 # C のビルド規則。Flowfile の `Namespace c:` の中に Source される。
 
 # 変数には型を書く(制約がなければ str)。Params タブでは、enum は候補から選べる。
-cc: str = gcc
-opt: enum(-O0, -O1, -O2, -O3) = -O2
-cflags: str = -std=c11 ${opt} -Wall -Wextra -Werror
+cc: Str = gcc
+opt: Enum(-O0, -O1, -O2, -O3) = -O2
+cflags: Str = -std=c11 ${opt} -Wall -Wextra -Werror
 # 共通ライブラリのヘッダーの場所。
-includes: str = -I common
+includes: Str = -I common
 
 # 1 つのソースファイルを 1 つのオブジェクトファイルにする。
 #
@@ -14,9 +14,9 @@ includes: str = -I common
 # 読んだオブジェクトだけを作り直す)。
 Template object
     Param
-        src: path
+        src: Path
         # サンプル用: 本物のビルドのように時間がかかるふりをする秒数。
-        delay: int(0..10) = 2
+        delay: Int(0..10) = 2
     Input
         c = ${src}
     Output
