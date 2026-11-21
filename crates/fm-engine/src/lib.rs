@@ -6,6 +6,7 @@
 //! - `history`: 実行ごとの履歴(テキスト)
 //! - `events`: 実行中の通知(TUI・GUI・ソケットが購読する)
 
+pub mod branch;
 pub mod events;
 pub mod exec;
 pub mod hash;

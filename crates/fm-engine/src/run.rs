@@ -106,6 +106,7 @@ pub fn plan(
     let producers = producers(graph);
     let deps = graph.effective_deps();
     let cache = HashCache::new(state.known_sigs(&ws.root));
+    let branch = crate::branch::current(ws);
     let mut p = Plan {
         order: order.clone(),
         ..Plan::default()
@@ -137,7 +138,11 @@ pub fn plan(
             continue;
         }
         let upstream = deps[name].iter().find(|d| p.will_run.contains_key(*d));
-        let reason = if opts.force.contains(name) {
+        let frozen = branch.as_ref().is_some_and(|b| !b.targets.contains(name));
+        let reason = if frozen {
+            // ブランチの中では、スコープの外は固めた結果をそのまま使う。
+            None
+        } else if opts.force.contains(name) {
             Some("forced".to_string())
         } else if let Some(c) = forced_children.get(name.as_str()) {
             Some(format!("{c} is forced"))
@@ -329,6 +334,7 @@ pub fn execute(
         counts: Counts::default(),
         failed: Vec::new(),
         started_ms: now_ms(),
+        branch: crate::branch::current(ws),
     };
     let planned: Vec<String> = r
         .graph
@@ -384,6 +390,8 @@ struct Runner<'a> {
     counts: Counts,
     failed: Vec<String>,
     started_ms: u64,
+    /// ブランチの中で実行しているなら、その説明(スコープの外は動かさない)。
+    branch: Option<crate::branch::BranchMeta>,
 }
 
 impl Runner<'_> {
@@ -518,6 +526,16 @@ impl Runner<'_> {
         if let Some(why) = node.child_failed.clone() {
             // 子が失敗した親は、自分の Run を実行しない。
             self.skip(name, why);
+            return true;
+        }
+        if self
+            .branch
+            .as_ref()
+            .is_some_and(|b| !b.targets.contains(name))
+        {
+            // ブランチの中では、スコープの外は動かさない(固めた結果をそのまま使う)。
+            let why = "outside the branch scope; uses the frozen result".to_string();
+            self.complete(name, JobStatus::UpToDate, 0, None, Some(why), None);
             return true;
         }
         // 同じジョブを 2 つの実行が同時に動かさない。取れたら、相手が書いたかもしれない記録を

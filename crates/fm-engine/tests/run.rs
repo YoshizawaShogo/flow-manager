@@ -640,3 +640,85 @@ Target other
     assert_eq!(status_of(&b.1, "slow"), JobStatus::UpToDate);
     assert_eq!(status_of(&b.1, "other"), JobStatus::Ok);
 }
+
+#[test]
+fn a_branch_freezes_what_its_scope_reads() {
+    let flow = "\
+Target lib
+    Input
+        c = src/lib.c
+        h = shared.h
+    Output
+        o = out/lib.txt
+    Run
+        cat ${c} ${h} > ${o}
+Namespace app:
+    Target bin
+        Input
+            c = src/app.c
+            h = shared.h
+            lib = ${lib.o}
+        Output
+            o = out/app.txt
+        Run
+            echo built >> app.log
+            cat ${c} ${lib} > ${o}
+";
+    let env = setup(flow);
+    write(&env, "src/lib.c", "lib\n");
+    write(&env, "src/app.c", "app\n");
+    write(&env, "shared.h", "h\n");
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    // lib の出力がまだないので、固められない。作る側をスコープに入れるよう伝える。
+    let err = fm_engine::branch::create(&env.ws, &graph, &state, "dev", &["app".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("out/lib.txt is not built yet (made by lib)"),
+        "{err}"
+    );
+    assert!(err.contains("add lib to the scope"), "{err}");
+    drop(state);
+
+    let (ok, _) = run(&env, &[]);
+    assert!(ok);
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let meta = fm_engine::branch::create(&env.ws, &graph, &state, "dev", &["app".into()]).unwrap();
+    assert_eq!(meta.targets.iter().collect::<Vec<_>>(), ["app.bin"]);
+    // 外が作るもの・外とも共有しているものは固める。スコープの中だけが使うものは編集できる。
+    assert_eq!(
+        meta.frozen.iter().collect::<Vec<_>>(),
+        ["out/lib.txt", "shared.h"]
+    );
+    let dir = fm_engine::branch::branch_dir(&env.ws, "dev");
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().permissions().mode();
+    assert_eq!(mode("shared.h") & 0o222, 0, "frozen files are read-only");
+    assert_ne!(
+        mode("src/app.c") & 0o200,
+        0,
+        "the scope's own sources are editable"
+    );
+    assert!(
+        !dir.join("src/lib.c").exists(),
+        "what the scope does not need is not copied"
+    );
+
+    // ブランチの中: スコープのものは最新から始まり、外は動かさない。
+    let branch = Env {
+        _dir: tempfile::tempdir().unwrap(),
+        ws: Workspace::find(&dir, None).unwrap(),
+    };
+    let (ok, r) = run(&branch, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "app.bin"), JobStatus::UpToDate);
+    assert_eq!(status_of(&r, "lib"), JobStatus::UpToDate);
+    write(&branch, "src/app.c", "app v2\n");
+    let (ok, r) = run(&branch, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "app.bin"), JobStatus::Ok);
+    assert_eq!(read(&branch, "out/app.txt"), "app v2\nlib\nh\n");
+    // 本体は変わらない。
+    assert_eq!(read(&env, "out/app.txt"), "app\nlib\nh\n");
+}
