@@ -12,6 +12,7 @@ pub mod exec;
 pub mod hash;
 pub mod history;
 pub mod lock;
+pub mod merge;
 pub mod run;
 pub mod sandbox;
 pub mod session;

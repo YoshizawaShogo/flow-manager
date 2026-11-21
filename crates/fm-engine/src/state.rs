@@ -48,6 +48,11 @@ pub struct StateDb {
     _lock: crate::lock::StateLock,
 }
 
+/// 読むだけで記録を全部取り出す(ロックも作らないので、書き込めない場所のものも読める)。
+pub fn read_records(state_dir: &Path) -> HashMap<String, Record> {
+    read_all(&state_dir.join("state.jsonl")).0
+}
+
 /// 記録を全部読む: (ターゲットごとの最新の記録, 行数)。中断で壊れた最終行は読み飛ばす。
 fn read_all(path: &Path) -> (HashMap<String, Record>, usize) {
     let mut records = HashMap::new();

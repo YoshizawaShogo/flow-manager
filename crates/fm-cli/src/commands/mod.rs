@@ -7,6 +7,7 @@ mod gui;
 mod lint;
 mod log;
 mod mcp;
+mod merge;
 mod run;
 mod stats;
 mod status;
@@ -81,6 +82,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Tui { branch: None } => crate::tui::run(&ctx),
         Command::Tui { branch: Some(b) } => branch::switch(&ctx, b, &["tui".into()], true),
         Command::Branch { action } => branch::run(&ctx, action.as_ref()),
+        Command::Merge { action } => merge::run(&ctx, action.as_ref()),
         Command::Switch { name, command } => branch::switch(&ctx, name, command, false),
         Command::Gui => gui::run(&ctx),
         Command::Variants => variants::run(&ctx),

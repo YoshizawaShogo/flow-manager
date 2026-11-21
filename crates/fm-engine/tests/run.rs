@@ -721,4 +721,44 @@ Namespace app:
     assert_eq!(read(&branch, "out/app.txt"), "app v2\nlib\nh\n");
     // 本体は変わらない。
     assert_eq!(read(&env, "out/app.txt"), "app\nlib\nh\n");
+
+    // マージ依頼 → 本体で変更を見る → 取り込む。
+    use fm_engine::merge::{self, ChangeKind, Status};
+    assert_eq!(merge::status(&env.ws, "dev"), Status::None);
+    merge::request(&branch.ws, "faster app").unwrap();
+    assert_eq!(merge::status(&env.ws, "dev"), Status::Pending);
+    let changes = merge::changes(&env.ws, "dev").unwrap();
+    let paths: Vec<(&str, ChangeKind, bool)> = changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind, c.conflict))
+        .collect();
+    assert_eq!(
+        paths,
+        // app.log はブランチでも本体と同じ中身("built")になったので、変更ではない。
+        [
+            ("out/app.txt", ChangeKind::Modified, false),
+            ("src/app.c", ChangeKind::Modified, false),
+        ]
+    );
+    let merged = merge::accept(&env.ws, "dev", false).unwrap();
+    assert_eq!(merged.kept, ["app.bin"]);
+    assert_eq!(merge::status(&env.ws, "dev"), Status::Accepted);
+    assert_eq!(read(&env, "src/app.c"), "app v2\n");
+    // 記録も引き継いだので、本体で作り直さずに最新になる。
+    let (ok, r) = run(&env, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "app.bin"), JobStatus::UpToDate);
+    assert!(merge::changes(&env.ws, "dev").unwrap().is_empty());
+
+    // 衝突: 同じファイルを本体でも別の中身に変えていたら、上書きを指定しないかぎり取り込まない。
+    write(&branch, "src/app.c", "app v3\n");
+    write(&env, "src/app.c", "app main\n");
+    merge::request(&branch.ws, "").unwrap();
+    let err = merge::accept(&env.ws, "dev", false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("src/app.c"), "{err}");
+    assert_eq!(read(&env, "src/app.c"), "app main\n");
+    merge::reject(&env.ws, "dev").unwrap();
+    assert_eq!(merge::status(&env.ws, "dev"), Status::Rejected);
 }

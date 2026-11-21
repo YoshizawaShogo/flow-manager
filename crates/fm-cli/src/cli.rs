@@ -100,6 +100,11 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<BranchAction>,
     },
+    /// Merge requests: ask to merge a branch (inside it), or review, accept or reject one (in main)
+    Merge {
+        #[command(subcommand)]
+        action: Option<MergeAction>,
+    },
     /// Work inside a branch: start a shell (or COMMAND) where the work directory shows the branch
     Switch {
         /// Branch to enter
@@ -133,6 +138,29 @@ pub enum BranchAction {
     },
     /// Delete a branch
     Delete { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MergeAction {
+    /// List the branches that asked for a merge (the default)
+    List,
+    /// Ask the main work directory to merge this branch (run inside the branch)
+    Request {
+        /// What the change is about
+        #[arg(short, long, default_value = "")]
+        message: String,
+    },
+    /// Show what merging a branch would change
+    Show { name: String },
+    /// Take the branch's changes into the main work directory
+    Accept {
+        name: String,
+        /// Take the branch's version even where the main work directory changed too
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Decline a merge request
+    Reject { name: String },
 }
 
 #[derive(Debug, Args)]
