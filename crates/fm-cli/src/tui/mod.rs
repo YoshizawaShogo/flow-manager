@@ -560,8 +560,9 @@ fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
         let asked = std::fs::read_to_string(ws.fm_dir().join("request.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<merge::Request>(&t).ok());
-        return vec![app::BranchRow {
-            name: b.name,
+        // ブランチの中: 自分(依頼の状態)と、切り替えられるほかのブランチ。
+        let mut rows = vec![app::BranchRow {
+            name: b.name.clone(),
             owner: String::new(),
             scope: b.scope.join(" "),
             status: merge::Status::None,
@@ -572,6 +573,21 @@ fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
             asked_ms: asked.map(|r| r.created_ms),
             changes: Vec::new(),
         }];
+        rows.extend(
+            branch::list(ws)
+                .into_iter()
+                .filter(|o| o.name != b.name)
+                .map(|o| app::BranchRow {
+                    owner: crate::commands::branch_owner(o.owner_uid),
+                    scope: o.scope.join(" "),
+                    status: merge::Status::None,
+                    message: String::new(),
+                    asked_ms: None,
+                    changes: Vec::new(),
+                    name: o.name,
+                }),
+        );
+        return rows;
     }
     branch::list(ws)
         .into_iter()

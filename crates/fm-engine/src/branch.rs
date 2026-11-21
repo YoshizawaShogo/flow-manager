@@ -56,7 +56,17 @@ pub struct BranchPlan {
 }
 
 pub fn branches_dir(ws: &Workspace) -> PathBuf {
-    ws.fm_dir().join("branches")
+    main_root(ws).join(".fm").join("branches")
+}
+
+/// 本体のワークディレクトリが見える場所。本体ではそのまま、ブランチの中では `.fm/main`
+/// (ブランチに入るときに本体をそこに見せる)。
+pub fn main_root(ws: &Workspace) -> PathBuf {
+    if current(ws).is_some() {
+        ws.fm_dir().join("main")
+    } else {
+        ws.root.clone()
+    }
 }
 
 pub fn branch_dir(ws: &Workspace, name: &str) -> PathBuf {
@@ -254,7 +264,7 @@ pub fn create(
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
-        .create(dir.join(".fm"))
+        .create(dir.join(".fm").join("main"))
         .with_context(|| format!("cannot create {}", dir.display()))?;
     let cache = HashCache::new(state.known_sigs(&ws.root));
     let mut base = BTreeMap::new();

@@ -126,7 +126,8 @@ pub fn helper_main(args: &[String]) -> i32 {
 }
 
 /// `fm __enter ROOT BRANCH_DIR NAME -- COMMAND...` の本体: ブランチに入ってからコマンドに置き換わる。
-/// 中では `FM_BRANCH` にブランチの名前が入る(シェルのプロンプトなどに使える)。
+/// `BRANCH_DIR` が `-` なら本体に戻る。中では `FM_BRANCH` にブランチの名前が入る
+/// (シェルのプロンプトなどに使える。本体では消す)。
 pub fn enter_main(args: &[String]) -> i32 {
     let Some(sep) = args.iter().position(|a| a == "--") else {
         eprintln!("fm enter: usage: __enter ROOT BRANCH_DIR NAME -- COMMAND...");
@@ -136,7 +137,8 @@ pub fn enter_main(args: &[String]) -> i32 {
         eprintln!("fm enter: usage: __enter ROOT BRANCH_DIR NAME -- COMMAND...");
         return 125;
     };
-    if let Err(e) = ns::enter_branch(std::path::Path::new(root), std::path::Path::new(dir)) {
+    let branch = (dir != "-").then(|| std::path::Path::new(dir.as_str()));
+    if let Err(e) = ns::enter_branch(std::path::Path::new(root), branch) {
         eprintln!("fm: cannot enter the branch: {e:#}");
         return 125;
     }
@@ -146,10 +148,13 @@ pub fn enter_main(args: &[String]) -> i32 {
     }
     use std::os::unix::process::CommandExt as _;
     let (prog, rest) = cmd.split_first().expect("command");
-    let err = std::process::Command::new(prog)
-        .args(rest)
-        .env("FM_BRANCH", name)
-        .exec();
+    let mut c = std::process::Command::new(prog);
+    c.args(rest);
+    match branch {
+        Some(_) => c.env("FM_BRANCH", name),
+        None => c.env_remove("FM_BRANCH"),
+    };
+    let err = c.exec();
     eprintln!("fm: cannot run {prog}: {err}");
     127
 }

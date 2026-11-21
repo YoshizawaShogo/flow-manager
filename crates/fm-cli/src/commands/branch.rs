@@ -22,11 +22,10 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&BranchAction>) -> anyhow::Result<ExitC
 fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
     if let Some(b) = branch::current(ws) {
         info!(
-            "you are in branch {} (scope: {}); exit its shell to return to the main work directory",
+            "you are in branch {} (scope: {}); `fm switch NAME` or `fm switch main` to go elsewhere",
             b.name,
             b.scope.join(" ")
         );
-        return Ok(ExitCode::SUCCESS);
     }
     let all = branch::list(ws);
     if all.is_empty() {
@@ -89,22 +88,29 @@ pub fn switch(
     fm_args: bool,
 ) -> anyhow::Result<ExitCode> {
     let ws = ctx.workspace()?;
-    if let Some(b) = branch::current(&ws) {
-        anyhow::bail!(
-            "you are already in branch {}; exit its shell first to switch to another one",
-            b.name
-        );
-    }
-    if name == "main" {
-        info!("this is the main work directory");
-        return Ok(ExitCode::SUCCESS);
-    }
-    let dir = branch::branch_dir(&ws, name);
-    if branch::read_meta(&dir).is_none() {
-        anyhow::bail!("no branch named {name}; see `fm branch`");
-    }
+    let here = branch::current(&ws);
+    // 入る先: 本体なら "-"。
+    let dir = if name == "main" {
+        if here.is_none() && !fm_args {
+            info!("this is the main work directory");
+            return Ok(ExitCode::SUCCESS);
+        }
+        "-".into()
+    } else {
+        if branch::read_meta(&branch::branch_dir(&ws, name)).is_none() {
+            anyhow::bail!("no branch named {name}; see `fm branch`");
+        }
+        // 今見えている場所のパス(ブランチの中なら .fm/main の下)。
+        branch::branch_dir(&ws, name).to_string_lossy().into_owned()
+    };
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(&exe);
+    if here.is_none() && name == "main" {
+        // 本体で本体を開く(TUI から): そのまま動かす。
+        let err = cmd.args(command).exec();
+        warning!("cannot run fm: {err}");
+        return Ok(ExitCode::FAILURE);
+    }
     cmd.arg("__enter")
         .arg(&ws.root)
         .arg(&dir)
@@ -114,7 +120,7 @@ pub fn switch(
         cmd.arg(&exe).args(command);
     } else {
         if command.is_empty() {
-            info!("entering branch {name}; exit the shell to return to the main work directory");
+            info!("entering {name}; exit the shell to go back");
         }
         cmd.args(command);
     }

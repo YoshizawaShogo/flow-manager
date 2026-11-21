@@ -1023,10 +1023,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
             out.push((dim(format!("scope: {}", b.scope)), None));
         }
         out.push((
-            dim(
-                "Only the scope runs here; everything else is frozen. Quit to go back to main."
-                    .into(),
-            ),
+            dim("Only the scope runs here; everything else is frozen.".into()),
             None,
         ));
         out.push((Line::raw(""), None));
@@ -1041,6 +1038,25 @@ fn branch_lines(app: &App) -> Vec<Row> {
                 Color::Green,
             ),
             Some(Effect::MergeRequest),
+        ));
+        out.push((Line::raw(""), None));
+        out.push((head("Switch to".into()), None));
+        out.push((
+            button("main (the main work directory)", Color::Cyan),
+            Some(Effect::SwitchBranch("main".into())),
+        ));
+        for b in app.branches.iter().filter(|b| &b.name != name) {
+            out.push((
+                button(
+                    &format!("{}   ({} · scope: {})", b.name, b.owner, b.scope),
+                    Color::Cyan,
+                ),
+                Some(Effect::SwitchBranch(b.name.clone())),
+            ));
+        }
+        out.push((
+            dim("Quitting this TUI also goes back to where you came from.".into()),
+            None,
         ));
         return out;
     }

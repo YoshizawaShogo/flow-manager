@@ -247,7 +247,8 @@ Variant slow                              # fm --variant slow …
 
 ```bash
 fm branch create dev stats        # stats の配下を担当するブランチ dev を作る
-fm switch dev                     # dev に入ったシェル(exit で本体に戻る)。fm tui --branch dev でも
+fm switch dev                     # dev に入ったシェル(exit で戻る)。fm tui --branch dev でも
+fm switch dev2                    # ブランチの中からでも、別のブランチや本体(fm switch main)へ直接移れる
 fm merge request -m "速くした"    # dev の中で: 本体にマージを依頼する
 fm merge show dev                 # 本体で: 取り込むと変わるファイル
 fm merge accept dev               # 本体で: 取り込む(fm merge reject dev で断る)
@@ -259,7 +260,9 @@ fm merge accept dev               # 本体で: 取り込む(fm merge reject dev 
   (スコープに入れるか、先に本体で作る)。スコープのジョブの記録も引き継ぐので、最新の状態から始まる。
 - **ブランチの中**: ブランチのディレクトリ(`.fm/branches/<名前>/`)を、本体と同じパスに見せる
   (root 権限の要らない名前空間。bubblewrap と同じ仕組みを fm 自身で行う)。動くのはスコープだけで、
-  外は固めた結果をそのまま使う。`FM_BRANCH` にブランチの名前が入る。
+  外は固めた結果をそのまま使う。`FM_BRANCH` にブランチの名前が入る。本体は `.fm/main` にも見えるので、
+  ブランチの中からほかのブランチや本体へ直接切り替えられる(切り替えるたびに名前空間が 1 段深くなる。
+  Linux の上限は 32 段)。
 - **取り込み**: 作ったときの本体・ブランチ・今の本体の 3 つを比べる。両方が別々に変えたファイルは衝突として
   知らせ、`--overwrite` を付けないかぎり取り込まない。取り込むと、ファイルが本体と一致するジョブの記録も
   引き継ぐので、本体で作り直さずに最新になる(下流だけが ↻ になる)。

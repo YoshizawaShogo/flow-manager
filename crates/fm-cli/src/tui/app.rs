@@ -2033,9 +2033,20 @@ mod tests {
                 overwrite: true
             }]
         );
-        // ブランチの中では、依頼のボタンだけ。
+        // ブランチの中: 依頼と、本体・ほかのブランチへの切り替え。
         a.branch = Some("dev".into());
+        let mut other = row(false);
+        other.name = "dev2".into();
+        a.branches.push(other);
         assert_eq!(click_on(&mut a, "Ask the main"), vec![Effect::MergeRequest]);
+        assert_eq!(
+            click_on(&mut a, "main (the main"),
+            vec![Effect::SwitchBranch("main".into())]
+        );
+        assert_eq!(
+            click_on(&mut a, "dev2   ("),
+            vec![Effect::SwitchBranch("dev2".into())]
+        );
     }
 
     #[test]
