@@ -42,7 +42,6 @@ pub fn session_options(
 ) -> anyhow::Result<fm_engine::RunOptions> {
     let mut opts = fm_engine::RunOptions {
         keep_going: req.keep_going,
-        always: req.always,
         ..fm_engine::RunOptions::default()
     };
     if let Some(j) = req.jobs {

@@ -119,10 +119,6 @@ pub struct RunArgs {
     #[arg(short = 'n', long)]
     pub dry_run: bool,
 
-    /// Run every target even if it is up to date
-    #[arg(short = 'B', long)]
-    pub always: bool,
-
     /// Rerun the named targets even if they are up to date (their dependencies are
     /// checked as usual), e.g. jobs whose results depend on random numbers
     #[arg(short = 'F', long)]

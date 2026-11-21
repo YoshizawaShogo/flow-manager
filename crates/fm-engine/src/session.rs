@@ -41,8 +41,6 @@ pub struct RunRequest {
     pub targets: Vec<String>,
     #[serde(default)]
     pub keep_going: bool,
-    #[serde(default)]
-    pub always: bool,
     /// 指定したターゲット自身を、最新でも実行し直す(依存先は普通に判定する)。
     #[serde(default)]
     pub force: bool,

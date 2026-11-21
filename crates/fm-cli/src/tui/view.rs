@@ -90,7 +90,7 @@ pub fn tab_key(t: Right) -> char {
 fn tab_label(t: Right) -> &'static str {
     match t {
         Right::Console => "Console",
-        Right::Target => "Target",
+        Right::Target => "Job detail",
         Right::Shell => "Shell",
     }
 }
@@ -389,7 +389,7 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
         }
         Right::Target => {
             let name = app.selected.clone().unwrap_or_default();
-            let blk = block(format!(" target: {name} "), false);
+            let blk = block(format!(" job detail: {name} "), false);
             let inner = blk.inner(area);
             f.render_widget(blk, area);
             let lines: Vec<Line<'_>> = target_lines(app, &name)

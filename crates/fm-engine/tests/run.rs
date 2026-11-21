@@ -255,7 +255,6 @@ Target synth
         log = synth.log
     Run
         printf 'ok\\nERROR alu\\nERROR fpu\\n' > ${log}
-        exit 1
 ManagedTarget check
     Input
         log = ${synth.log}
@@ -277,26 +276,12 @@ Target report
         cat fixed/*.txt > report.txt
 ";
     let env = setup(flow);
+    // synth はエラーをログに書いて終了コード 0 で終わる。check はそのログを見て子を作る。
     let (ok, r) = run(&env, &["report"]);
-    // synth が失敗しているので全体は失敗。それでも check は起動して子を作る。
-    assert!(!ok);
-    assert_eq!(status_of(&r, "synth"), JobStatus::Failed);
+    assert!(ok, "{r:?}");
     assert_eq!(status_of(&r, "check.alu"), JobStatus::Ok);
     assert_eq!(status_of(&r, "check.fpu"), JobStatus::Ok);
     assert_eq!(status_of(&r, "check"), JobStatus::Ok);
-    // 失敗で停止中なので、失敗の処理(check とその子)以外は着手しない。
-    assert_eq!(status_of(&r, "report"), JobStatus::Skipped);
-
-    let (ok, r) = run_with(
-        &env,
-        &["report"],
-        RunOptions {
-            jobs: 4,
-            keep_going: true,
-            ..RunOptions::default()
-        },
-    );
-    assert!(!ok);
     assert_eq!(status_of(&r, "report"), JobStatus::Ok);
     assert_eq!(read(&env, "report.txt"), "fixed alu\nfixed fpu\n");
     let latest = read(&env, ".fm/runs/latest");
@@ -305,6 +290,25 @@ Target report
         &format!(".fm/runs/{}/managed/check.flow", latest.trim()),
     );
     assert!(generated.contains("check.alu"), "{generated}");
+}
+
+#[test]
+fn managed_targets_do_not_run_after_an_upstream_failure() {
+    let flow = "\
+Target synth
+    Run
+        exit 1
+ManagedTarget check
+    Input
+        s = ${synth}
+    Run
+        echo decided > decided.txt
+";
+    let env = setup(flow);
+    let (ok, r) = run(&env, &["check"]);
+    assert!(!ok);
+    assert_eq!(status_of(&r, "check"), JobStatus::Skipped);
+    assert_eq!(read(&env, "decided.txt"), "");
 }
 
 #[test]
@@ -536,31 +540,5 @@ ManagedTarget gen
     write(&env, "items.txt", "a c\n");
     let (_, r) = run(&env, &[]);
     assert_eq!(status_of(&r, "gen.c"), JobStatus::Ok);
-    assert_eq!(read(&env, "decisions.log"), "decided\ndecided\n");
-}
-
-#[test]
-fn managed_targets_rerun_after_upstream_failure_only_if_inputs_changed() {
-    let flow = "\
-Target synth
-    Output
-        log = synth.log
-    Run
-        cat seed.txt > ${log}
-        exit 1
-ManagedTarget check
-    Input
-        log = ${synth.log}
-    Run
-        echo decided >> decisions.log
-";
-    let env = setup(flow);
-    write(&env, "seed.txt", "one\n");
-    run(&env, &["check"]);
-    run(&env, &["check"]);
-    // 上流は毎回失敗するが、ログの内容が同じなので判定はやり直さない。
-    assert_eq!(read(&env, "decisions.log"), "decided\n");
-    write(&env, "seed.txt", "two\n");
-    run(&env, &["check"]);
     assert_eq!(read(&env, "decisions.log"), "decided\ndecided\n");
 }

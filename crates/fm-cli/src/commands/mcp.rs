@@ -217,7 +217,7 @@ fn call(ws: &Workspace, name: &str, args: &Value) -> anyhow::Result<String> {
                     let now = if t.run.is_empty() {
                         json!("group")
                     } else if t.kind == fm_graph::Kind::Managed {
-                        json!("managed (always runs)")
+                        json!("managed")
                     } else {
                         match decide(ws, t, state.get(&t.name), &cache) {
                             Decision::UpToDate => json!("up to date"),

@@ -5,7 +5,6 @@
 //! - 実行直前に、前回の記録と内容ハッシュで再実行の要否を判定する(early cutoff)
 //! - 親は子が全部終わってから完了する。ManagedTarget は自分の Run の後に子を生成し、
 //!   子が全部終わってから完了する(下流はそこで合流する)
-//! - ManagedTarget は上流が失敗していても起動する(失敗の処理がおもな用途のため)
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -38,8 +37,6 @@ pub type AfterJobFn = Arc<dyn Fn(&Target, &RunDir) -> Vec<String> + Send + Sync>
 pub struct RunOptions {
     pub jobs: usize,
     pub keep_going: bool,
-    /// 判定を無視してすべて実行する。
-    pub always: bool,
     /// 判定を無視して実行するターゲット(依存先は普通に判定する)。乱数で結果が変わるジョブを
     /// やり直すときなど。
     pub force: std::collections::BTreeSet<String>,
@@ -56,7 +53,6 @@ impl std::fmt::Debug for RunOptions {
         f.debug_struct("RunOptions")
             .field("jobs", &self.jobs)
             .field("keep_going", &self.keep_going)
-            .field("always", &self.always)
             .field("force", &self.force)
             .field("wrapper", &self.wrapper.is_some())
             .field("after_job", &self.after_job.is_some())
@@ -70,7 +66,6 @@ impl Default for RunOptions {
         Self {
             jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
             keep_going: false,
-            always: false,
             force: std::collections::BTreeSet::new(),
             wrapper: None,
             after_job: None,
@@ -138,9 +133,7 @@ pub fn plan(
             continue;
         }
         let upstream = deps[name].iter().find(|d| p.will_run.contains_key(*d));
-        let reason = if opts.always {
-            Some("forced by --always".to_string())
-        } else if opts.force.contains(name) {
+        let reason = if opts.force.contains(name) {
             Some("forced".to_string())
         } else if let Some(d) = upstream {
             Some(format!("dependency {d} will run"))
@@ -239,7 +232,6 @@ struct Node {
     status: Option<JobStatus>,
     remaining: usize,
     dependents: Vec<String>,
-    forced: Option<String>,
     ran: bool,
     /// ManagedTarget の Run が終わり、子の完了を待っている。
     own_done: bool,
@@ -247,9 +239,6 @@ struct Node {
     reused: bool,
     /// 子の失敗(ManagedTarget・親ジョブの完了時の結果に使う)。
     child_failed: Option<String>,
-    /// 失敗を処理する側(上流の失敗で起動した ManagedTarget と、その子)。
-    /// 失敗で停止中でも着手する。
-    handler: bool,
 }
 
 struct Running {
@@ -325,7 +314,6 @@ pub fn execute(
         pool_use: HashMap::new(),
         last_input_check: Instant::now(),
         stopping: false,
-        stop_on_failure: false,
         counts: Counts::default(),
         failed: Vec::new(),
         started_ms: now_ms(),
@@ -374,7 +362,6 @@ struct Runner<'a> {
     last_input_check: Instant,
     stopping: bool,
     /// 停止の理由がジョブの失敗か(利用者の停止なら false)。
-    stop_on_failure: bool,
     counts: Counts,
     failed: Vec<String>,
     started_ms: u64,
@@ -432,13 +419,10 @@ impl Runner<'_> {
                 self.message("warning", "interrupted; stopping running jobs");
                 self.stop_all();
             }
-            if !self.stopping || self.stop_on_failure {
+            if !self.stopping {
                 self.start_ready();
             }
-            let blocked = self.stopping
-                && !(self.stop_on_failure
-                    && self.ready.iter().any(|(_, _, n)| self.nodes[n].handler));
-            if self.running.is_empty() && (self.ready.is_empty() || blocked) {
+            if self.running.is_empty() && (self.ready.is_empty() || self.stopping) {
                 break;
             }
             match self.rx.recv_timeout(Duration::from_millis(200)) {
@@ -456,9 +440,6 @@ impl Runner<'_> {
                 return;
             }
             let pick = self.ready.iter().find(|(_, _, n)| {
-                if self.stopping && !self.nodes[n.as_str()].handler {
-                    return false;
-                }
                 let t = self.target(n);
                 match &t.pool {
                     Some(p) => {
@@ -503,11 +484,7 @@ impl Runner<'_> {
             self.skip(name, why);
             return;
         }
-        let reason = if let Some(f) = node.forced.clone() {
-            Some(f)
-        } else if self.opts.always {
-            Some("forced by --always".into())
-        } else if self.opts.force.contains(name) {
+        let reason = if self.opts.force.contains(name) {
             Some("forced".into())
         } else {
             match decide(self.ws, &t, self.state.get(name), &self.cache) {
@@ -670,7 +647,6 @@ impl Runner<'_> {
 
     fn stop_all(&mut self) {
         self.stopping = true;
-        self.stop_on_failure = false;
         for r in self.running.values_mut() {
             exec::kill(&r.spawned, false);
             r.cancel_at = Some(Instant::now());
@@ -921,17 +897,12 @@ impl Runner<'_> {
         node.remaining = names.len();
         node.dependents.retain(|d| !names.contains(d));
         self.add_nodes(&extra);
-        let handler = self.nodes[name].handler;
         for c in &names {
-            let cn = self.nodes.get_mut(c).expect("child");
-            cn.dependents.push(name.to_string());
-            cn.handler |= handler;
-        }
-        if handler {
-            // 子の依存(ManagedTarget の外のもの)も、失敗の処理に必要なので着手を許す。
-            for n in &extra {
-                self.nodes.get_mut(n).expect("node").handler = true;
-            }
+            self.nodes
+                .get_mut(c)
+                .expect("child")
+                .dependents
+                .push(name.to_string());
         }
         true
     }
@@ -982,7 +953,6 @@ impl Runner<'_> {
             self.failed.push(name.to_string());
             if !self.opts.keep_going && !self.stopping {
                 self.stopping = true;
-                self.stop_on_failure = true;
             }
         }
         self.bus.emit(Event::JobFinished {
@@ -999,29 +969,24 @@ impl Runner<'_> {
     fn release(&mut self, name: &str, status: JobStatus) {
         let dependents = std::mem::take(&mut self.nodes.get_mut(name).expect("node").dependents);
         let t = self.target(name).clone();
-        let ran = self.nodes[name].ran;
         for d in dependents {
             let parent_of_me = t.parent.as_deref() == Some(d.as_str());
-            let dt = self.target(&d).clone();
             let dn = self.nodes.get_mut(&d).expect("dependent");
             if dn.status.is_some_and(JobStatus::is_done) {
                 continue;
             }
-            if status.is_success() {
-                if t.outputs.is_empty() && ran && !t.run.is_empty() && !parent_of_me {
-                    dn.forced
-                        .get_or_insert_with(|| format!("dependency {name} ran"));
+            if !status.is_success() {
+                if parent_of_me || dn.own_done {
+                    // 親は子が全部終わってから「失敗」として終わる。
+                    dn.child_failed
+                        .get_or_insert_with(|| format!("child {name} {}", status.as_str()));
+                } else {
+                    // 上流が失敗したら、下流は実行しない。
+                    dn.remaining = dn.remaining.saturating_sub(1);
+                    let reason = format!("dependency {name} {}", status.as_str());
+                    self.skip(&d, reason);
+                    continue;
                 }
-            } else if parent_of_me || dn.own_done {
-                dn.child_failed
-                    .get_or_insert_with(|| format!("child {name} {}", status.as_str()));
-            } else if dt.kind != Kind::Managed {
-                dn.remaining = dn.remaining.saturating_sub(1);
-                let reason = format!("dependency {name} {}", status.as_str());
-                self.skip(&d, reason);
-                continue;
-            } else {
-                dn.handler = true;
             }
             dn.remaining = dn.remaining.saturating_sub(1);
             if dn.remaining == 0 {
