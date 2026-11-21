@@ -11,6 +11,7 @@ text=$3
 
 echo "== whole text"
 "$words" < "$text"
+echo "top: $("$words" --top < "$text")"
 
 echo "== words per line"
 while IFS= read -r line; do

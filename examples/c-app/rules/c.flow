@@ -1,0 +1,21 @@
+# C のビルド規則。Flowfile の `Namespace c:` の中に Source される。
+
+cc = gcc
+cflags = -std=c11 -O2 -Wall -Wextra -Werror
+# 共通ライブラリのヘッダーの場所。
+includes = -I common
+
+# 1 つのソースファイルを 1 つのオブジェクトファイルにする。
+#
+# Input には .c だけを書く。#include したヘッダーは、fm の監視がコンパイラの読んだファイルを
+# 記録して次回の判定に使うので、-MD の依存ファイルは要らない(ヘッダーを変えると、それを
+# 読んだオブジェクトだけを作り直す)。
+Template object
+    Param
+        src
+    Input
+        c = ${src}
+    Output
+        o = build/obj/${src}.o
+    Run
+        ${cc} ${cflags} ${includes} -c ${c} -o ${o}

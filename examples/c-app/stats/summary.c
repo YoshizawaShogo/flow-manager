@@ -1,6 +1,6 @@
-#include "stats.h"
+#include "summary.h"
 
-void stats_init(struct stats *s)
+void summary_init(struct summary *s)
 {
     s->count = 0;
     s->sum = 0.0;
@@ -8,7 +8,7 @@ void stats_init(struct stats *s)
     s->max = 0.0;
 }
 
-void stats_add(struct stats *s, double x)
+void summary_add(struct summary *s, double x)
 {
     if (s->count == 0 || x < s->min) {
         s->min = x;
@@ -20,7 +20,7 @@ void stats_add(struct stats *s, double x)
     s->sum += x;
 }
 
-double stats_mean(const struct stats *s)
+double summary_mean(const struct summary *s)
 {
     return s->count == 0 ? 0.0 : s->sum / (double)s->count;
 }
