@@ -473,9 +473,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     if app.menu {
         draw_menu(f, app);
     }
-    if let Some(c) = &app.confirm {
-        draw_confirm(f, app, c, f.area());
-    }
+    draw_confirm(f, app);
 }
 
 /// More のメニューの位置(下の列の More ボタンの上)。描画とクリックの判定で共有する。
@@ -1291,16 +1289,181 @@ fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_confirm(f: &mut Frame<'_>, app: &App, c: &super::app::Confirm, area: Rect) {
-    let w = 60.min(area.width);
-    let h = 9.min(area.height);
-    let r = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
+/// 実行の確認の窓: 何が動くか(報告)・設定・押すところの 3 つに分ける。
+/// 描画とクリックの判定で同じものを使う。
+pub struct ConfirmLayout {
+    pub area: Rect,
+    pub lines: Vec<Line<'static>>,
+    pub title: String,
+    pub minus: Rect,
+    pub plus: Rect,
+    pub run: Rect,
+    pub cancel: Rect,
+}
+
+/// 窓に出すまとまりの数の上限(超えた分は「… ほか」にまとめる)。
+const CONFIRM_GROUPS: usize = 6;
+const CONFIRM_REASONS: usize = 3;
+
+/// 動くジョブを namespace ごとにまとめた行(`chip  4 of 6: alu, fpu, …`)。
+fn confirm_groups(app: &App, c: &super::app::Confirm, width: usize) -> Vec<String> {
+    let ns_of = |n: &str| {
+        n.rsplit_once('.')
+            .map_or(String::new(), |(p, _)| p.to_string())
+    };
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for n in c.changed.keys() {
+        let leaf = n
+            .rsplit_once('.')
+            .map_or(n.as_str(), |(_, l)| l)
+            .to_string();
+        groups.entry(ns_of(n)).or_default().push(leaf);
+    }
+    let total = |ns: &str| {
+        app.infos
+            .iter()
+            .filter(|i| i.has_run && ns_of(&i.name) == ns)
+            .count()
+    };
+    let name_w = groups
+        .keys()
+        .map(|k| k.chars().count().max(5))
+        .max()
+        .unwrap_or(5);
+    let mut out: Vec<String> = groups
+        .iter()
+        .take(CONFIRM_GROUPS)
+        .map(|(ns, jobs)| {
+            let label = if ns.is_empty() { "(top)" } else { ns.as_str() };
+            let all = total(ns);
+            let count = if jobs.len() >= all {
+                format!("all {}", jobs.len())
+            } else {
+                format!("{} of {all}", jobs.len())
+            };
+            let line = format!("  {label:<name_w$}  {count}: {}", jobs.join(", "));
+            fit_head(&line, width).trim_end().to_string()
+        })
+        .collect();
+    if groups.len() > CONFIRM_GROUPS {
+        let rest: usize = groups.values().skip(CONFIRM_GROUPS).map(Vec::len).sum();
+        out.push(format!(
+            "  … {} more namespace(s), {rest} job(s)",
+            groups.len() - CONFIRM_GROUPS
+        ));
+    }
+    out
+}
+
+pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
+    let c = app.confirm.as_ref()?;
+    let screen = Rect::new(0, 0, app.size.0, app.size.1);
+    let w = 74.min(screen.width);
+    // 枠と、左右 1 文字の余白を除いた幅。
+    let inner_w = usize::from(w.saturating_sub(4));
+    let head =
+        |s: String| Line::styled(s, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // 1. 何が動くか(報告)
+    let mut summary = format!("Will run {} job(s)", c.will_run);
+    if c.up_to_date > 0 {
+        summary.push_str(&format!(" · {} up to date (skipped)", c.up_to_date));
+    }
+    if c.estimate_ms > 0 {
+        summary.push_str(&format!(
+            " · about {}",
+            crate::commands::util::duration(c.estimate_ms)
+        ));
+    }
+    lines.push(head(summary));
+    for g in confirm_groups(app, c, inner_w) {
+        lines.push(Line::raw(g));
+    }
+    // 動く元になった変更(上流が動くから、というものは除く)。
+    let causes: Vec<String> = c
+        .changed
+        .iter()
+        .filter(|(_, r)| !r.starts_with("dependency "))
+        .map(|(n, r)| format!("  {n}: {r}"))
+        .collect();
+    if !causes.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(head("Because".into()));
+        for cause in causes.iter().take(CONFIRM_REASONS) {
+            lines.push(Line::styled(
+                fit_head(cause, inner_w).trim_end().to_string(),
+                dim,
+            ));
+        }
+        if causes.len() > CONFIRM_REASONS {
+            lines.push(Line::styled(
+                format!("  … and {} more", causes.len() - CONFIRM_REASONS),
+                dim,
+            ));
+        }
+    }
+
+    // 2. 設定
+    lines.push(Line::raw(""));
+    lines.push(head("Setting".into()));
+    let label = "  Jobs at a time  ";
+    let button = Style::new().bg(Color::DarkGray).fg(Color::White);
+    let value = format!(" {:>3} ", app.run_jobs);
+    let setting_row = lines.len();
+    lines.push(Line::from(vec![
+        Span::raw(label),
+        Span::styled(" - ", button),
+        Span::styled(value.clone(), Style::new().add_modifier(Modifier::BOLD)),
+        Span::styled(" + ", button),
+        Span::styled("   -j; kept until you close the TUI", dim),
+    ]));
+
+    // 3. 押すところ
+    lines.push(Line::raw(""));
+    let run_label = if c.request.force {
+        " Force rerun (y) "
+    } else {
+        " Run (y) "
+    };
+    let cancel_label = " Cancel (Esc) ";
+    let buttons_row = lines.len();
+    let run_w = run_label.chars().count();
+    let cancel_w = cancel_label.chars().count();
+    let gap = 3;
+    let pad = inner_w.saturating_sub(run_w + gap + cancel_w) / 2;
+    lines.push(Line::from(vec![
+        Span::raw(" ".repeat(pad)),
+        Span::styled(
+            run_label,
+            Style::new()
+                .bg(Color::Green)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(cancel_label, button),
+    ]));
+
+    let h = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - w) / 2,
+        screen.y + (screen.height - h) / 2,
         w,
         h,
     );
-    f.render_widget(Clear, r);
+    let at = |row: usize, col: usize, width: usize| {
+        Rect::new(
+            area.x + 2 + u16::try_from(col).unwrap_or(0),
+            area.y + 1 + u16::try_from(row).unwrap_or(0),
+            u16::try_from(width).unwrap_or(0),
+            1,
+        )
+    };
+    let lw = label.chars().count();
     let target = if c.request.targets.is_empty() {
         "all targets".to_string()
     } else {
@@ -1311,46 +1474,24 @@ fn draw_confirm(f: &mut Frame<'_>, app: &App, c: &super::app::Confirm, area: Rec
     } else {
         "Run"
     };
-    let mut text = vec![
-        Line::raw(format!("{verb} {target}?")),
-        Line::raw(format!(
-            "{} job(s) to run, {} up to date",
-            c.will_run, c.up_to_date
-        )),
-    ];
-    if c.estimate_ms > 0 {
-        text.push(Line::raw(format!(
-            "estimated {}",
-            crate::commands::util::duration(c.estimate_ms)
-        )));
-    }
-    let setting = |label: &str, value: String, keys: &str| {
-        Line::from(vec![
-            Span::raw(format!("{label:<22}")),
-            Span::styled(
-                format!("{value:<4}"),
-                Style::new().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" {keys}"), Style::new().fg(Color::DarkGray)),
-        ])
+    Some(ConfirmLayout {
+        area,
+        title: format!(" {verb} {target}? "),
+        minus: at(setting_row, lw, 3),
+        plus: at(setting_row, lw + 3 + value.chars().count(), 3),
+        run: at(buttons_row, pad, run_w),
+        cancel: at(buttons_row, pad + run_w + gap, cancel_w),
+        lines,
+    })
+}
+
+fn draw_confirm(f: &mut Frame<'_>, app: &App) {
+    let Some(l) = confirm_layout(app) else {
+        return;
     };
-    text.push(Line::raw(""));
-    text.push(setting(
-        "jobs at a time (-j)",
-        app.run_jobs.to_string(),
-        "+ / -",
-    ));
-    text.push(Line::raw(""));
-    text.push(Line::styled(
-        "[y] run   [other keys] cancel",
-        Style::new().fg(Color::DarkGray),
-    ));
-    f.render_widget(
-        Paragraph::new(text)
-            .wrap(Wrap { trim: true })
-            .block(block(" confirm ".into(), true)),
-        r,
-    );
+    f.render_widget(Clear, l.area);
+    let blk = block(l.title, true).padding(ratatui::widgets::Padding::horizontal(1));
+    f.render_widget(Paragraph::new(l.lines).block(blk), l.area);
 }
 
 #[cfg(test)]
@@ -1396,6 +1537,15 @@ mod tests {
             request: RunRequest::default(),
             will_run: 3,
             up_to_date: 2,
+            estimate_ms: 1100,
+            changed: [
+                ("chip.alu", "input src/alu.v changed"),
+                ("chip.top", "dependency chip.alu will run"),
+                ("stats", "no previous result"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
             ..Default::default()
         });
         let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
@@ -1405,12 +1555,31 @@ mod tests {
             .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
         let text = rows.join("\n");
+        for want in [
+            "Will run 3 job(s)",
+            "Setting",
+            "Jobs at a time",
+            "Run (y)",
+            "Cancel (Esc)",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
         assert!(
             rows.iter()
-                .any(|r| r.contains("jobs at a time (-j)") && r.contains(" 6 ")),
+                .any(|r| r.contains(" - ") && r.contains("   6 ")),
             "{text}"
         );
-        assert!(text.contains("[y] run"), "{text}");
+        // ボタンの当たり判定は、描画した文字の位置と一致する。
+        let l = confirm_layout(&app).unwrap();
+        let at = |r: Rect| -> String {
+            (r.x..r.x + r.width)
+                .map(|x| buf[(x, r.y)].symbol())
+                .collect()
+        };
+        assert_eq!(at(l.minus), " - ");
+        assert_eq!(at(l.plus), " + ");
+        assert_eq!(at(l.run), " Run (y) ");
+        assert_eq!(at(l.cancel), " Cancel (Esc) ");
     }
 
     #[test]

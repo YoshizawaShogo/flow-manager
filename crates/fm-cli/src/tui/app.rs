@@ -641,22 +641,8 @@ impl App {
                 // 実行の設定は、窓を開いたまま変える。
                 KeyCode::Char('+' | '=') => self.run_jobs = (self.run_jobs + 1).min(1024),
                 KeyCode::Char('-') => self.run_jobs = self.run_jobs.saturating_sub(1).max(1),
-                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
-                    if let Some(c) = self.confirm.take() {
-                        self.message = Some(format!(
-                            "starting {} job(s), up to {} at a time",
-                            c.will_run, self.run_jobs
-                        ));
-                        fx.push(Effect::Submit(RunRequest {
-                            jobs: Some(self.run_jobs),
-                            ..c.request
-                        }));
-                    }
-                }
-                _ => {
-                    self.confirm = None;
-                    self.message = Some("cancelled".into());
-                }
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.confirm_run(fx),
+                _ => self.confirm_cancel(),
             }
             return;
         }
@@ -863,6 +849,24 @@ impl App {
     /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
     pub fn page_len(&self) -> Option<usize> {
         matches!(self.right, Right::Target | Right::Help).then(|| view::page_rows(self).len())
+    }
+
+    fn confirm_run(&mut self, fx: &mut Vec<Effect>) {
+        if let Some(c) = self.confirm.take() {
+            self.message = Some(format!(
+                "starting {} job(s), up to {} at a time",
+                c.will_run, self.run_jobs
+            ));
+            fx.push(Effect::Submit(RunRequest {
+                jobs: Some(self.run_jobs),
+                ..c.request
+            }));
+        }
+    }
+
+    fn confirm_cancel(&mut self) {
+        self.confirm = None;
+        self.message = Some("cancelled".into());
     }
 
     fn planned(&mut self, c: Confirm) {
@@ -1110,7 +1114,17 @@ impl App {
         };
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.confirm.is_some() {
+                if let Some(l) = view::confirm_layout(self) {
+                    // 確認の窓: ボタンだけが効く(外をクリックしても閉じない)。
+                    if inside(l.run) {
+                        self.confirm_run(fx);
+                    } else if inside(l.cancel) {
+                        self.confirm_cancel();
+                    } else if inside(l.plus) {
+                        self.run_jobs = (self.run_jobs + 1).min(1024);
+                    } else if inside(l.minus) {
+                        self.run_jobs = self.run_jobs.saturating_sub(1).max(1);
+                    }
                     return;
                 }
                 if self.menu {
@@ -1737,6 +1751,44 @@ mod tests {
         })));
         assert_eq!(a.outdated_reason("rtl.a"), None);
         assert_eq!(a.outdated_reason("cpu.alu"), Some("input changed"));
+    }
+
+    #[test]
+    fn confirm_buttons_can_be_clicked() {
+        let mut a = app();
+        a.run_jobs = 4;
+        a.confirm = Some(Confirm {
+            will_run: 1,
+            ..Confirm::default()
+        });
+        let click = |r: ratatui::layout::Rect| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x + 1,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let l = view::confirm_layout(&a).unwrap();
+        a.update(click(l.plus));
+        a.update(click(l.plus));
+        a.update(click(l.minus));
+        assert_eq!(a.run_jobs, 5);
+        // 窓の中の、ボタンでないところを押しても閉じない。
+        a.update(click(l.area));
+        assert!(a.confirm.is_some());
+        let fx = a.update(click(l.run));
+        assert_eq!(
+            fx,
+            vec![Effect::Submit(RunRequest {
+                jobs: Some(5),
+                ..RunRequest::default()
+            })]
+        );
+        a.confirm = Some(Confirm::default());
+        let l = view::confirm_layout(&a).unwrap();
+        assert!(a.update(click(l.cancel)).is_empty());
+        assert!(a.confirm.is_none());
     }
 
     #[test]
