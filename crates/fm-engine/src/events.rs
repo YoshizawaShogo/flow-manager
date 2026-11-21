@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
+    /// 依存の完了を待っている。
     Waiting,
+    /// 依存は終わり、`-j` やプールの空きを待っている。
+    Queued,
     Running,
     Ok,
     UpToDate,
@@ -21,7 +24,7 @@ pub enum JobStatus {
 
 impl JobStatus {
     pub fn is_done(self) -> bool {
-        !matches!(self, Self::Waiting | Self::Running)
+        !matches!(self, Self::Waiting | Self::Queued | Self::Running)
     }
 
     pub fn is_success(self) -> bool {
@@ -31,6 +34,7 @@ impl JobStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Waiting => "waiting",
+            Self::Queued => "queued",
             Self::Running => "running",
             Self::Ok => "ok",
             Self::UpToDate => "up_to_date",
@@ -82,7 +86,7 @@ impl Counts {
             JobStatus::Failed => self.failed += 1,
             JobStatus::Skipped => self.skipped += 1,
             JobStatus::Cancelled => self.cancelled += 1,
-            JobStatus::Waiting | JobStatus::Running => {}
+            JobStatus::Waiting | JobStatus::Queued | JobStatus::Running => {}
         }
     }
 }
@@ -102,6 +106,10 @@ pub enum Event {
     TargetsAdded {
         parent: String,
         targets: Vec<TargetInfo>,
+    },
+    /// 依存が終わり、実行の順番を待ち始めた。
+    JobQueued {
+        name: String,
     },
     JobStarted {
         name: String,

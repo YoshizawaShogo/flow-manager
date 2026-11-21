@@ -77,7 +77,13 @@ impl Button {
 }
 
 /// 右ペインのタブ。
-pub const TABS: [Right; 4] = [Right::Console, Right::Target, Right::Params, Right::Shell];
+pub const TABS: [Right; 5] = [
+    Right::Console,
+    Right::Target,
+    Right::Params,
+    Right::Shell,
+    Right::Help,
+];
 
 pub fn tab_key(t: Right) -> char {
     match t {
@@ -85,6 +91,7 @@ pub fn tab_key(t: Right) -> char {
         Right::Target => 'd',
         Right::Params => 'p',
         Right::Shell => 't',
+        Right::Help => 'h',
     }
 }
 
@@ -93,6 +100,7 @@ fn tab_label(t: Right) -> &'static str {
         Right::Console => "Console",
         Right::Target => "Job detail",
         Right::Params => "Params",
+        Right::Help => "Help",
         Right::Shell => "Shell",
     }
 }
@@ -177,16 +185,34 @@ fn button_width(b: Button) -> u16 {
 
 fn status_style(s: JobStatus) -> Style {
     let c = match s {
-        JobStatus::Ok | JobStatus::UpToDate => Color::Green,
+        JobStatus::Ok => Color::Green,
+        JobStatus::UpToDate => Color::Rgb(70, 130, 70),
         JobStatus::Waiting => Color::DarkGray,
+        JobStatus::Queued | JobStatus::Skipped => Color::Yellow,
         JobStatus::Failed | JobStatus::Cancelled => Color::Red,
-        JobStatus::Skipped => Color::Yellow,
         JobStatus::Running => Color::Blue,
     };
     Style::new().fg(c)
 }
 
-fn mark(app: &App, name: Option<&str>, s: JobStatus) -> (String, Style) {
+/// 状態ごとの行(名前)の見た目。記号だけでなく、明るさ・太さ・色でも区別する。
+fn row_style(app: &App, name: Option<&str>, s: Option<JobStatus>) -> Style {
+    if name.is_some_and(|n| app.waiting_input.contains(n)) {
+        return Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    }
+    match s {
+        None
+        | Some(
+            JobStatus::Waiting | JobStatus::UpToDate | JobStatus::Skipped | JobStatus::Cancelled,
+        ) => Style::new().fg(Color::DarkGray),
+        Some(JobStatus::Running) => Style::new().add_modifier(Modifier::BOLD),
+        Some(JobStatus::Failed) => Style::new().fg(Color::Red),
+        Some(JobStatus::Queued | JobStatus::Ok) => Style::new(),
+    }
+}
+
+/// 状態の記号と色。`None` は今回の実行の対象外(結果が分からない)。
+fn mark(app: &App, name: Option<&str>, s: Option<JobStatus>) -> (String, Style) {
     if let Some(n) = name
         && app.waiting_input.contains(n)
     {
@@ -195,6 +221,9 @@ fn mark(app: &App, name: Option<&str>, s: JobStatus) -> (String, Style) {
         let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
         return (if on { "⌨".into() } else { " ".into() }, style);
     }
+    let Some(s) = s else {
+        return ("·".into(), Style::new().fg(Color::DarkGray));
+    };
     let m = match s {
         JobStatus::Ok | JobStatus::UpToDate => "✔",
         JobStatus::Failed => "✘",
@@ -202,8 +231,136 @@ fn mark(app: &App, name: Option<&str>, s: JobStatus) -> (String, Style) {
         JobStatus::Skipped => "⊘",
         JobStatus::Running => SPINNER[usize::try_from(app.tick % 4).unwrap_or(0)],
         JobStatus::Waiting => "○",
+        JobStatus::Queued => "◌",
     };
     (m.into(), status_style(s))
+}
+
+/// Help タブ: 状態の記号の凡例と、キー操作。
+fn help_lines() -> Vec<Line<'static>> {
+    let head = |s: &str| {
+        Line::styled(
+            s.to_string(),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )
+    };
+    let state = |m: &str, style: Style, row: Style, text: &str, meaning: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {m} "), style),
+            Span::styled(format!("{text:<12}"), row),
+            Span::styled(meaning.to_string(), Style::new().fg(Color::Gray)),
+        ])
+    };
+    let dim = Style::new().fg(Color::DarkGray);
+    let key = |k: &str, text: &str| {
+        Line::from(vec![
+            Span::styled(
+                format!("  {k:<14}"),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(text.to_string(), Style::new().fg(Color::Gray)),
+        ])
+    };
+    vec![
+        head("Job states"),
+        state("·", dim, dim, "not in run", "no result yet in this run"),
+        state(
+            "○",
+            status_style(JobStatus::Waiting),
+            dim,
+            "waiting",
+            "waiting for its dependencies",
+        ),
+        state(
+            "◌",
+            status_style(JobStatus::Queued),
+            Style::new(),
+            "queued",
+            "ready; waiting for a free slot (-j / pool)",
+        ),
+        state(
+            "◐",
+            status_style(JobStatus::Running),
+            Style::new().add_modifier(Modifier::BOLD),
+            "running",
+            "running now",
+        ),
+        state(
+            "⌨",
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            "input",
+            "waiting for input (blinks); type it in Console",
+        ),
+        state(
+            "✔",
+            status_style(JobStatus::Ok),
+            Style::new(),
+            "done",
+            "ran and succeeded",
+        ),
+        state(
+            "✔",
+            status_style(JobStatus::UpToDate),
+            dim,
+            "up to date",
+            "nothing changed, so it did not run",
+        ),
+        state(
+            "✘",
+            status_style(JobStatus::Failed),
+            Style::new().fg(Color::Red),
+            "failed",
+            "exited with a non-zero code",
+        ),
+        state(
+            "⊘",
+            status_style(JobStatus::Skipped),
+            dim,
+            "skipped",
+            "not run because something upstream failed",
+        ),
+        state(
+            "■",
+            status_style(JobStatus::Cancelled),
+            dim,
+            "stopped",
+            "stopped by you",
+        ),
+        Line::raw(""),
+        head("Commands (bottom bar)"),
+        key(
+            "r / a",
+            "run the selection / everything (skips what is up to date)",
+        ),
+        key("F", "rerun the selection even if it is up to date"),
+        key("f", "rerun what failed"),
+        key("s / S", "stop the selected job / the whole run"),
+        key("q", "close (the run continues in the background)"),
+        Line::raw(""),
+        head("Tabs (right pane)"),
+        key(
+            "c Console",
+            "output of the selected job; click or i to type into it",
+        ),
+        key(
+            "d Job detail",
+            "what the job runs, its inputs, outputs and dependencies",
+        ),
+        key(
+            "p Params",
+            "values the flow uses; Enter to edit, a to show all",
+        ),
+        key("t Shell", "a normal shell (you can run fm commands here)"),
+        key("h Help", "this page"),
+        Line::raw(""),
+        head("Moving around"),
+        key("↑ ↓  j k", "select a job"),
+        key("← → Enter", "fold / unfold a group"),
+        key("Tab", "switch between jobs and notices"),
+        key("[ ]  wheel", "scroll the right pane"),
+        key("Ctrl-O", "leave the right pane (stop typing / editing)"),
+    ]
 }
 
 fn block(title: String, focused: bool) -> Block<'static> {
@@ -291,6 +448,9 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 "▸ "
             };
+            let known = (node.is_target && !group)
+                .then(|| app.status.get(&node.path).copied())
+                .flatten();
             let (status, detail) = if node.is_target && !group {
                 let s = app.status_of(&node.path);
                 let started = app
@@ -307,7 +467,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                     }
                     JobStatus::UpToDate => Some("up to date".into()),
                     JobStatus::Skipped => Some("skipped".into()),
-                    JobStatus::Waiting => None,
+                    JobStatus::Waiting | JobStatus::Queued => None,
                 };
                 let detail = format!(
                     "{:>8} {:>8}",
@@ -319,7 +479,9 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 let (done, total, rep) = app.summary(node);
                 (rep, format!("{:>17}", format!("{done}/{total}")))
             };
-            let (m, mstyle) = mark(app, (!group).then_some(node.path.as_str()), status);
+            let job = (!group).then_some(node.path.as_str());
+            let shown = if group { Some(status) } else { known };
+            let (m, mstyle) = mark(app, job, shown);
             let indent = "  ".repeat(*depth);
             let label_w = name_w.saturating_sub(indent.len() + 4);
             let label: String = if node.label.chars().count() > label_w {
@@ -329,10 +491,11 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 node.label.clone()
             };
-            let mut style = Style::new();
-            if group {
-                style = style.add_modifier(Modifier::BOLD);
-            }
+            let mut style = if group {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                row_style(app, job, known)
+            };
             if app.selected.as_deref() == Some(node.path.as_str()) {
                 style = style.add_modifier(Modifier::REVERSED);
             }
@@ -388,6 +551,13 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
             if let Some(sh) = &app.shell {
                 draw_screen(f, sh.parser.screen(), inner, focused);
             }
+        }
+        Right::Help => {
+            let blk = block(" help ".into(), false);
+            let inner = blk.inner(area);
+            f.render_widget(blk, area);
+            let lines: Vec<Line<'_>> = help_lines().into_iter().skip(app.log_scroll).collect();
+            f.render_widget(Paragraph::new(lines), inner);
         }
         Right::Params => {
             let shown = app.visible_params().len();
@@ -607,7 +777,54 @@ fn target_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     out
 }
 
-/// Params タブ: 罫線つきの表(種類・名前・値・定義の場所)。編集中の値は入力欄になる。
+/// 名前に共通する先頭の階層(`chip.`)。各名前の最後の段は残す。
+fn common_prefix(names: &[&str]) -> String {
+    let split: Vec<Vec<&str>> = names.iter().map(|n| n.split('.').collect()).collect();
+    let Some(first) = split.first() else {
+        return String::new();
+    };
+    let mut n = 0;
+    'outer: while n + 1 < first.len() {
+        for s in &split {
+            if s.len() <= n + 1 || s[n] != first[n] {
+                break 'outer;
+            }
+        }
+        n += 1;
+    }
+    if n == 0 {
+        String::new()
+    } else {
+        format!("{}.", first[..n].join("."))
+    }
+}
+
+/// 幅に収まらなければ先頭側を「…」で省く(名前は末尾ほど具体的なので末尾を残す)。
+fn fit_tail(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n > w {
+        let tail: String = s.chars().skip(n + 1 - w.max(1)).collect();
+        format!("…{tail}")
+    } else {
+        format!("{s:<w$}")
+    }
+}
+
+/// 幅に収まらなければ末尾側を「…」で省く。
+fn fit_head(s: &str, w: usize) -> String {
+    if s.chars().count() > w {
+        let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    } else {
+        format!("{s:<w$}")
+    }
+}
+
+/// Params タブ: 罫線つきの表(種類・名前・値・定義の場所)。
+///
+/// 名前に共通する先頭の階層は見出しにまとめ、入りきらない名前は先頭側を省く。
+/// 表の下には、選んでいる行を省略せずに出す。編集中の値は入力欄になる。
 fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
     use fm_lang::params::ParamKind;
     let visible = app.visible_params();
@@ -623,46 +840,48 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
         );
         return;
     }
+    let labels: Vec<&str> = visible
+        .iter()
+        .map(|&i| app.params[i].label.as_str())
+        .collect();
+    let prefix = common_prefix(&labels);
+    let short = |l: &str| l.strip_prefix(prefix.as_str()).unwrap_or(l).to_string();
     let width = usize::from(area.width);
     let kind_w = 7;
     let loc = |p: &fm_lang::params::Param| format!("{}:{}", p.file, p.line);
-    // 定義の場所と名前は省略せずに出し、値の列に残りを使う。
+    let name_head = if prefix.is_empty() {
+        "name".to_string()
+    } else {
+        format!("name ({prefix}…)")
+    };
+    // 定義の場所と名前は(上限まで)省略せずに出し、値の列に残りを使う。
     let loc_w = visible
         .iter()
         .map(|&i| loc(&app.params[i]).chars().count())
         .max()
         .unwrap_or(10)
         .max(10)
-        .min(width / 3);
-    let name_w = visible
+        .min(width / 4);
+    let name_w = labels
         .iter()
-        .map(|&i| app.params[i].label.chars().count())
+        .map(|l| short(l).chars().count())
+        .chain(std::iter::once(name_head.chars().count()))
         .max()
         .unwrap_or(4)
-        .max(4)
         .min(width / 3);
-    // 先頭の空白 1 と区切り " │ " 3 つぶん(9)を除いた残り。
+    // 先頭の空白 1 と区切り " │ " 3 つぶんを除いた残り。
     let value_w = width.saturating_sub(kind_w + name_w + loc_w + 10).max(5);
-    let fit = |s: &str, w: usize| -> String {
-        if s.chars().count() > w {
-            let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
-            t.push('…');
-            t
-        } else {
-            format!("{s:<w$}")
-        }
-    };
     let sep = Span::styled(" │ ", Style::new().fg(Color::DarkGray));
     let head_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(format!(" {}", fit("kind", kind_w)), head_style),
+            Span::styled(format!(" {}", fit_head("kind", kind_w)), head_style),
             sep.clone(),
-            Span::styled(fit("name", name_w), head_style),
+            Span::styled(fit_head(&name_head, name_w), head_style),
             sep.clone(),
-            Span::styled(fit("value", value_w), head_style),
+            Span::styled(fit_head("value", value_w), head_style),
             sep.clone(),
-            Span::styled(fit("defined at", loc_w), head_style),
+            Span::styled(fit_head("defined at", loc_w), head_style),
         ]),
         Line::styled(
             format!(
@@ -676,7 +895,8 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
         ),
     ];
     let mut cursor = None;
-    let rows = usize::from(area.height).saturating_sub(2);
+    // 見出し 2 行と、下の 1 行(選んでいる行の全文)を除いた行数。
+    let rows = usize::from(area.height).saturating_sub(3);
     for (pos, &i) in visible.iter().enumerate().skip(app.param_scroll).take(rows) {
         let p = &app.params[i];
         let (tag, color) = match p.kind {
@@ -686,42 +906,58 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
         };
         let selected = pos == app.param_selected;
         let editing = selected && app.editing.is_some();
-        let value = if editing {
-            app.editing.clone().unwrap_or_default()
-        } else {
-            p.value.clone()
-        };
         let mut row_style = Style::new();
         if selected && focused && !editing {
             row_style = row_style.add_modifier(Modifier::REVERSED);
         }
-        let value_style = if editing {
-            Style::new().fg(Color::Black).bg(Color::White)
-        } else {
-            row_style
-        };
-        if editing {
-            let col = 1 + kind_w + 3 + name_w + 3 + value.chars().count().min(value_w);
-            let row = 2 + pos - app.param_scroll;
+        let value_cell = if editing {
+            // 編集中は、入りきらなければ末尾(カーソル側)を見せる。
+            let v = app.editing.clone().unwrap_or_default();
+            let shown = fit_tail(&v, value_w.saturating_sub(1));
+            let col = 1 + kind_w + 3 + name_w + 3 + shown.trim_end().chars().count();
             cursor = Some((
                 area.x
                     + u16::try_from(col)
                         .unwrap_or(0)
                         .min(area.width.saturating_sub(1)),
-                area.y + u16::try_from(row).unwrap_or(0),
+                area.y + u16::try_from(2 + pos - app.param_scroll).unwrap_or(0),
             ));
-        }
+            Span::styled(
+                format!("{shown:<value_w$}"),
+                Style::new().fg(Color::Black).bg(Color::White),
+            )
+        } else {
+            Span::styled(fit_head(&p.value, value_w), row_style)
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {}", fit(tag, kind_w)), Style::new().fg(color)),
+            Span::styled(
+                format!(" {}", fit_head(tag, kind_w)),
+                Style::new().fg(color),
+            ),
             sep.clone(),
-            Span::styled(fit(&p.label, name_w), row_style),
+            Span::styled(fit_tail(&short(&p.label), name_w), row_style),
             sep.clone(),
-            Span::styled(fit(&value, value_w), value_style),
+            value_cell,
             sep.clone(),
-            Span::styled(fit(&loc(p), loc_w), Style::new().fg(Color::DarkGray)),
+            Span::styled(fit_tail(&loc(p), loc_w), Style::new().fg(Color::DarkGray)),
         ]));
     }
     f.render_widget(Paragraph::new(lines), area);
+    // 選んでいる行を省略せずに出す。
+    if let Some(p) = visible.get(app.param_selected).map(|&i| &app.params[i])
+        && area.height > 3
+    {
+        let full = Line::from(vec![
+            Span::styled(
+                format!(" {}", p.label),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" = {}", p.value)),
+            Span::styled(format!("   {}", loc(p)), Style::new().fg(Color::DarkGray)),
+        ]);
+        let r = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+        f.render_widget(Paragraph::new(full).wrap(Wrap { trim: false }), r);
+    }
     if let Some(pos) = cursor {
         f.set_cursor_position(pos);
     }
@@ -849,6 +1085,20 @@ mod tests {
     use fm_engine::TargetInfo;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn long_names_keep_their_tail() {
+        assert_eq!(
+            common_prefix(&["chip.cpu.freq", "chip.cpu.alu.module"]),
+            "chip.cpu."
+        );
+        assert_eq!(common_prefix(&["chip.freq", "lib.x"]), "");
+        // 最後の段は必ず残す。
+        assert_eq!(common_prefix(&["chip.freq"]), "chip.");
+        assert_eq!(fit_tail("tools.synth.effort", 10), "…th.effort");
+        assert_eq!(fit_tail("abc", 5), "abc  ");
+        assert_eq!(fit_head("abcdef", 4), "abc…");
+    }
 
     #[test]
     fn renders_panes_and_buttons() {

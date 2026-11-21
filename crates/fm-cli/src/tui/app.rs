@@ -38,6 +38,8 @@ pub enum Right {
     Shell,
     /// 利用者が変える値(変数・Template の既定値・Enable の引数)の一覧と編集。
     Params,
+    /// 状態の記号の凡例と、キー操作の一覧。
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -228,6 +230,8 @@ impl App {
             JobStatus::Failed
         } else if statuses.contains(&JobStatus::Running) {
             JobStatus::Running
+        } else if statuses.contains(&JobStatus::Queued) {
+            JobStatus::Queued
         } else if done == statuses.len() && statuses.iter().all(|s| *s == JobStatus::UpToDate) {
             JobStatus::UpToDate
         } else if done == statuses.len() && statuses.contains(&JobStatus::Skipped) {
@@ -408,6 +412,8 @@ impl App {
                 self.running = true;
                 for t in &targets {
                     self.status.insert(t.name.clone(), JobStatus::Waiting);
+                    self.start_ms.remove(&t.name);
+                    self.took_ms.remove(&t.name);
                     self.output.remove(&t.name);
                     self.partial.remove(&t.name);
                     self.history_logs.remove(&t.name);
@@ -434,6 +440,15 @@ impl App {
                 );
                 if let Some(id) = &self.run_id {
                     fx.push(Effect::LoadChildren { run_id: id.clone() });
+                }
+            }
+            Event::JobQueued { name } => {
+                if !self
+                    .status
+                    .get(&name)
+                    .is_some_and(|s| s.is_done() || *s == JobStatus::Running)
+                {
+                    self.status.insert(name, JobStatus::Queued);
                 }
             }
             Event::JobStarted { name, at_ms } => {
@@ -612,7 +627,7 @@ impl App {
                         }));
                     }
                 }
-                Right::Target => self.focus = Focus::Tree,
+                Right::Target | Right::Help => self.focus = Focus::Tree,
             }
             return;
         }
@@ -912,8 +927,8 @@ impl App {
             KeyCode::Esc => self.focus = Focus::Tree,
             _ => {}
         }
-        // 表の見出し 2 行ぶんを除いた高さ。
-        let height = usize::from(view::areas(self).right.height.saturating_sub(4)).max(1);
+        // 枠・表の見出し 2 行・下の全文 1 行を除いた高さ。
+        let height = usize::from(view::areas(self).right.height.saturating_sub(5)).max(1);
         if self.param_selected < self.param_scroll {
             self.param_scroll = self.param_selected;
         } else if self.param_selected >= self.param_scroll + height {
@@ -924,7 +939,7 @@ impl App {
     /// 右ペインのタブを切り替える。
     pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
         match tab {
-            Right::Console | Right::Target => {
+            Right::Console | Right::Target | Right::Help => {
                 self.right = tab;
                 self.focus = Focus::Tree;
                 self.log_scroll = 0;
@@ -1008,7 +1023,7 @@ impl App {
                                 self.param_selected = row;
                             }
                         }
-                        Right::Target => {}
+                        Right::Target | Right::Help => {}
                     }
                 }
             }

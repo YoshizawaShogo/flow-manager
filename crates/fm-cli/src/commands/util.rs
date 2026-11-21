@@ -21,12 +21,13 @@ pub fn duration(ms: u64) -> String {
 pub fn status_mark(s: JobStatus) -> String {
     match s {
         JobStatus::Ok => paint(Style::Green, "✔"),
-        JobStatus::UpToDate => paint(Style::Dim, "·"),
+        JobStatus::UpToDate => paint(Style::Dim, "✔"),
         JobStatus::Failed => paint(Style::Red, "✘"),
         JobStatus::Skipped => paint(Style::Yellow, "⊘"),
         JobStatus::Cancelled => paint(Style::Red, "■"),
         JobStatus::Running => paint(Style::Blue, "●"),
         JobStatus::Waiting => paint(Style::Dim, "○"),
+        JobStatus::Queued => paint(Style::Yellow, "◌"),
     }
 }
 
@@ -39,6 +40,7 @@ pub fn status_word(s: JobStatus) -> &'static str {
         JobStatus::Cancelled => "cancelled",
         JobStatus::Running => "running",
         JobStatus::Waiting => "waiting",
+        JobStatus::Queued => "queued",
     }
 }
 

@@ -318,7 +318,6 @@ pub fn execute(
         failed: Vec::new(),
         started_ms: now_ms(),
     };
-    r.add_nodes(&closure);
     let planned: Vec<String> = r
         .graph
         .targets
@@ -340,6 +339,8 @@ pub fn execute(
         jobs: opts.jobs,
         at_ms: now_ms(),
     });
+    // 開始を知らせてから、着手できるものを順番待ちにする(順番待ちの知らせが開始より後に届くように)。
+    r.add_nodes(&closure);
     r.main_loop(&interrupt);
     r.finish(targets)
 }
@@ -409,8 +410,14 @@ impl Runner<'_> {
 
     fn push_ready(&mut self, name: &str) {
         let t = self.target(name);
+        let has_run = !t.run.is_empty();
         self.ready
             .insert((Reverse(t.priority), t.order, name.to_string()));
+        if has_run {
+            self.bus.emit(Event::JobQueued {
+                name: name.to_string(),
+            });
+        }
     }
 
     fn main_loop(&mut self, interrupt: &AtomicBool) {

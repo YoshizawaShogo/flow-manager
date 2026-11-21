@@ -191,6 +191,9 @@ impl Model {
                 infos.extend(targets);
                 self.set_infos(infos);
             }
+            Event::JobQueued { name } => {
+                self.status.insert(name, JobStatus::Queued);
+            }
             Event::JobStarted { name, at_ms } => {
                 self.status.insert(name.clone(), JobStatus::Running);
                 self.start_ms.insert(name, at_ms);

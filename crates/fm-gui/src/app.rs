@@ -62,6 +62,7 @@ fn color(s: JobStatus) -> Color32 {
         JobStatus::Skipped => Color32::from_rgb(255, 179, 0),
         JobStatus::Running => Color32::from_rgb(30, 136, 229),
         JobStatus::Waiting => Color32::from_rgb(97, 97, 97),
+        JobStatus::Queued => Color32::from_rgb(253, 216, 53),
     }
 }
 
@@ -81,6 +82,7 @@ fn mark(s: JobStatus) -> &'static str {
         JobStatus::Skipped => "⊘",
         JobStatus::Running => "●",
         JobStatus::Waiting => "○",
+        JobStatus::Queued => "◌",
     }
 }
 
