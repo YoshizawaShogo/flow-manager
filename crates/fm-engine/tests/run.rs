@@ -538,3 +538,29 @@ ManagedTarget gen
     assert_eq!(status_of(&r, "gen.c"), JobStatus::Ok);
     assert_eq!(read(&env, "decisions.log"), "decided\ndecided\n");
 }
+
+#[test]
+fn managed_targets_rerun_after_upstream_failure_only_if_inputs_changed() {
+    let flow = "\
+Target synth
+    Output
+        log = synth.log
+    Run
+        cat seed.txt > ${log}
+        exit 1
+ManagedTarget check
+    Input
+        log = ${synth.log}
+    Run
+        echo decided >> decisions.log
+";
+    let env = setup(flow);
+    write(&env, "seed.txt", "one\n");
+    run(&env, &["check"]);
+    run(&env, &["check"]);
+    // 上流は毎回失敗するが、ログの内容が同じなので判定はやり直さない。
+    assert_eq!(read(&env, "decisions.log"), "decided\n");
+    write(&env, "seed.txt", "two\n");
+    run(&env, &["check"]);
+    assert_eq!(read(&env, "decisions.log"), "decided\ndecided\n");
+}

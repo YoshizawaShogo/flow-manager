@@ -509,8 +509,6 @@ impl Runner<'_> {
             Some("forced by --always".into())
         } else if self.opts.force.contains(name) {
             Some("forced".into())
-        } else if t.kind == Kind::Managed && node.handler {
-            Some("handling an upstream failure".into())
         } else {
             match decide(self.ws, &t, self.state.get(name), &self.cache) {
                 Decision::UpToDate => None,
