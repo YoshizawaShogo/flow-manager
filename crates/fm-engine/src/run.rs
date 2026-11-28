@@ -157,7 +157,7 @@ pub fn plan(
         } else {
             match decide(ws, t, state.get(name), &cache) {
                 Decision::UpToDate => None,
-                Decision::Run(r) => Some(r),
+                Decision::Run(r) => Some(explain(graph, t, state.get(name), r)),
             }
         };
         let own = match reason {
@@ -596,7 +596,7 @@ impl Runner<'_> {
         } else {
             match decide(self.ws, &t, self.state.get(name), &self.cache) {
                 Decision::UpToDate => None,
-                Decision::Run(r) => Some(r),
+                Decision::Run(r) => Some(explain(&self.graph, &t, self.state.get(name), r)),
             }
         };
         if reason.is_none()
@@ -981,7 +981,8 @@ impl Runner<'_> {
     fn succeed(&mut self, name: &str, r: Running, duration: u64, code: Option<i32>) {
         let t = self.target(name).clone();
         if t.kind != Kind::Managed {
-            let rec = make_record(self.ws, &t, &self.cache, duration);
+            let mut rec = make_record(self.ws, &t, &self.cache, duration);
+            rec.params = crate::state::param_values(&self.graph, &t);
             if let Err(e) = self.state.put(name, rec) {
                 self.message("error", &format!("cannot write state: {e:#}"));
             }
@@ -1010,6 +1011,7 @@ impl Runner<'_> {
             // 次回、入力が変わっていなければこの要求を使う。
             let t = self.target(name).clone();
             let mut rec = make_record(self.ws, &t, &self.cache, duration);
+            rec.params = crate::state::param_values(&self.graph, &t);
             rec.enables = lines;
             if let Err(e) = self.state.put(name, rec) {
                 self.message("error", &format!("cannot write state: {e:#}"));
@@ -1318,6 +1320,7 @@ pub fn accept(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result
         state.refresh(&t.name);
         let old = state.get(&t.name).cloned();
         let mut rec = make_record(ws, t, &cache, old.as_ref().map_or(0, |r| r.duration_ms));
+        rec.params = crate::state::param_values(graph, t);
         if let Some(o) = old {
             rec.finished_ms = o.finished_ms;
             rec.enables = o.enables;
@@ -1327,6 +1330,22 @@ pub fn accept(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result
     }
     drop(locks);
     Ok(done)
+}
+
+/// 実行する理由を、分かる範囲で具体的にする(コマンドが変わったなら、どのパラメータか)。
+fn explain(
+    graph: &Graph,
+    t: &Target,
+    rec: Option<&crate::state::Record>,
+    reason: String,
+) -> String {
+    if reason == crate::state::COMMAND_CHANGED
+        && let Some(r) = rec
+        && let Some(why) = crate::state::changed_params(graph, t, r)
+    {
+        return why;
+    }
+    reason
 }
 
 pub fn load_or_compile(ws: &Workspace) -> Result<(Graph, bool), Vec<fm_lang::Diag>> {

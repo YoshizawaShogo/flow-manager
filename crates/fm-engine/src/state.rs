@@ -3,7 +3,7 @@
 //! 1 行が 1 件の JSON で、同じターゲットは後の行が勝つ。完了するたびに追記するので、
 //! 途中で中断しても完了済みの記録は残る。行が増えすぎたら開くときに書き直す。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,44 @@ pub struct Record {
     /// 入力が変わっていなければ、判定のスクリプトを実行せずにこれで子を作る。
     #[serde(default)]
     pub enables: Vec<String>,
+    /// ジョブが使った変数・Param の値(展開した後)。パラメータも依存の一つなので、コマンドの
+    /// ハッシュが変わったときに、どれが変わったのかを示すのに使う。
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+}
+
+/// 「コマンドや宣言が変わった」の理由(どのパラメータかが分からないとき)。
+pub const COMMAND_CHANGED: &str = "command or declarations changed";
+
+/// ジョブが使う変数・Param の、今の値。
+pub fn param_values(graph: &fm_graph::Graph, t: &Target) -> BTreeMap<String, String> {
+    t.uses
+        .iter()
+        .filter_map(|u| {
+            graph
+                .symbols
+                .iter()
+                .find(|s| &s.name == u)
+                .map(|s| (u.clone(), s.value.clone()))
+        })
+        .collect()
+}
+
+/// コマンドのハッシュが変わったとき、変わったパラメータを言葉にする(分からなければ `None`)。
+pub fn changed_params(graph: &fm_graph::Graph, t: &Target, rec: &Record) -> Option<String> {
+    if rec.params.is_empty() {
+        return None;
+    }
+    let now = param_values(graph, t);
+    let changes: Vec<String> = now
+        .iter()
+        .filter(|(k, v)| rec.params.get(*k) != Some(v))
+        .map(|(k, v)| match rec.params.get(k) {
+            Some(old) => format!("parameter {k} changed ({old} → {v})"),
+            None => format!("parameter {k} is new ({v})"),
+        })
+        .collect();
+    (!changes.is_empty()).then(|| changes.join(", "))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -228,7 +266,7 @@ pub fn decide(ws: &Workspace, t: &Target, rec: Option<&Record>, cache: &HashCach
         return Decision::Run("never run successfully".into());
     };
     if rec.cmd != command_hash(t) {
-        return Decision::Run("command or declarations changed".into());
+        return Decision::Run(COMMAND_CHANGED.into());
     }
     for (_, o) in &t.outputs {
         match cache.sig(&ws.view(o)) {
@@ -307,6 +345,7 @@ pub fn make_record(ws: &Workspace, t: &Target, cache: &HashCache, duration_ms: u
         duration_ms,
         finished_ms: crate::hash::now_ms(),
         enables: Vec::new(),
+        params: BTreeMap::new(),
     }
 }
 
@@ -367,6 +406,7 @@ mod tests {
             duration_ms: 1,
             finished_ms: 2,
             enables: Vec::new(),
+            params: BTreeMap::new(),
         };
         {
             let mut db = StateDb::open(dir.path()).unwrap();

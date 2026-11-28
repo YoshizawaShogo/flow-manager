@@ -921,3 +921,30 @@ Target after
         .to_string();
     assert!(err.contains("no output out/after.txt"), "{err}");
 }
+
+#[test]
+fn a_changed_parameter_reruns_and_says_which() {
+    let env = setup(
+        "level: Int = 1\nunused: Int = 1\nTarget t\n    Output\n        o = out.txt\n    Run\n        echo ${level} > ${o}\n",
+    );
+    let (ok, _) = run(&env, &[]);
+    assert!(ok);
+    // 使っていない変数を変えても再実行しない。
+    write(
+        &env,
+        "Flowfile",
+        "level: Int = 1\nunused: Int = 2\nTarget t\n    Output\n        o = out.txt\n    Run\n        echo ${level} > ${o}\n",
+    );
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "t"), JobStatus::UpToDate);
+    // 使っている変数を変えると再実行し、理由にどれが変わったかを出す。
+    write(
+        &env,
+        "Flowfile",
+        "level: Int = 2\nunused: Int = 2\nTarget t\n    Output\n        o = out.txt\n    Run\n        echo ${level} > ${o}\n",
+    );
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let p = plan(&env.ws, &graph, &state, &[], &RunOptions::default()).unwrap();
+    assert_eq!(p.will_run["t"], "parameter level changed (1 → 2)");
+}
