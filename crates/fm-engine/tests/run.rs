@@ -846,3 +846,78 @@ Target other
     .to_string();
     assert!(err.contains("unknown target 'other'"), "{err}");
 }
+
+#[test]
+fn touched_files_stay_up_to_date_and_accept_skips_a_rerun() {
+    let flow = "\
+Target app
+    Input
+        c = src/app.c
+    Output
+        o = out/app.txt
+    Run
+        echo built >> runs.log
+        cat ${c} > ${o}
+Target after
+    Input
+        a = ${app.o}
+    Output
+        o = out/after.txt
+    Run
+        cat ${a} > ${o}
+";
+    let env = setup(flow);
+    write(&env, "src/app.c", "int x;\n");
+    let (ok, _) = run(&env, &[]);
+    assert!(ok);
+    let state_lines = || read(&env, ".fm/state.jsonl").lines().count();
+
+    // タイムスタンプだけ変わった: 再実行しない。記録の側を合わせるので、次からはハッシュを計算し直さない。
+    let p = env.ws.root.join("src/app.c");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let (ok, r) = run(&env, &[]);
+    assert!(ok);
+    assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
+    let after_refresh = state_lines();
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
+    assert_eq!(
+        state_lines(),
+        after_refresh,
+        "the record is only rewritten once"
+    );
+    let rec = StateDb::open(&env.ws.state_dir()).unwrap();
+    let mtime = rec.get("app").unwrap().inputs[0].1.mtime_ns;
+    drop(rec);
+    let on_disk = std::fs::metadata(&p)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    assert_eq!(i128::from(mtime), i128::try_from(on_disk).unwrap());
+
+    // 中身は変わったが意味は同じ: accept すると、実行せずに最新として扱う。
+    write(&env, "src/app.c", "int  x;\n");
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let done = fm_engine::accept(&env.ws, &graph, &["app".into()]).unwrap();
+    assert_eq!(done, ["app"]);
+    let (ok, r) = run(&env, &[]);
+    assert!(ok);
+    assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
+    assert_eq!(status_of(&r, "after"), JobStatus::UpToDate);
+    assert_eq!(read(&env, "runs.log"), "built\n", "app ran only once");
+    // 出力がないジョブは受け付けない。
+    std::fs::remove_file(env.ws.root.join("out/after.txt")).unwrap();
+    let err = fm_engine::accept(&env.ws, &graph, &["after".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no output out/after.txt"), "{err}");
+}

@@ -21,6 +21,8 @@ pub mod tree;
 pub mod workspace;
 
 pub use events::{Bus, Counts, Event, JobStatus, TargetInfo};
-pub use run::{Outcome, Plan, RunHandle, RunOptions, execute, load_or_compile, plan, prepare};
+pub use run::{
+    Outcome, Plan, RunHandle, RunOptions, accept, execute, load_or_compile, plan, prepare,
+};
 pub use state::StateDb;
 pub use workspace::{Compiled, FLOWFILE, Workspace, compile, load_graph, stale_reasons};

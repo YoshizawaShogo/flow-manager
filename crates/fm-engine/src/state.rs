@@ -257,6 +257,35 @@ pub fn decide(ws: &Workspace, t: &Target, rec: Option<&Record>, cache: &HashCach
     Decision::UpToDate
 }
 
+/// 最新と判定した記録のうち、mtime やサイズは変わったが中身(ハッシュ)が同じファイルの状態を、
+/// 今のものに書き換えた記録。何も変わっていなければ `None`。ファイル自体の mtime には触らない
+/// (次回からハッシュを計算し直さずに済むように、記録の側を合わせる)。
+pub fn refreshed(ws: &Workspace, rec: &Record, cache: &HashCache) -> Option<Record> {
+    let mut changed = false;
+    let mut fix = |items: &[(String, FileSig)]| -> Vec<(String, FileSig)> {
+        items
+            .iter()
+            .map(|(p, prev)| match cache.sig(&ws.view(p)) {
+                Ok(Some(now))
+                    if now.hash == prev.hash
+                        && (now.mtime_ns, now.size) != (prev.mtime_ns, prev.size) =>
+                {
+                    changed = true;
+                    (p.clone(), now)
+                }
+                _ => (p.clone(), prev.clone()),
+            })
+            .collect()
+    };
+    let inputs = fix(&rec.inputs);
+    let outputs = fix(&rec.outputs);
+    changed.then(|| Record {
+        inputs,
+        outputs,
+        ..rec.clone()
+    })
+}
+
 /// 成功したジョブの記録を作る(宣言した入出力だけ)。
 pub fn make_record(ws: &Workspace, t: &Target, cache: &HashCache, duration_ms: u64) -> Record {
     let mut inputs = Vec::new();

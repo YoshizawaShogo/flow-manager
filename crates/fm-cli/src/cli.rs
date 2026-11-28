@@ -77,6 +77,13 @@ pub enum Command {
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
+    /// Treat the current files of TARGETS as up to date without running them
+    /// (after a change that does not matter, such as added whitespace)
+    Accept {
+        /// Targets or namespaces (globs allowed)
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Check the Flowfile for problems
     Lint {
         /// Fail on warnings too

@@ -70,6 +70,25 @@ pub fn session_options(
     Ok(opts)
 }
 
+/// `fm accept`: 今のファイルの状態を、ジョブの前回の結果として記録し直す。
+fn accept(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
+    let ws = ctx.workspace()?;
+    let graph = match fm_engine::load_or_compile(&ws) {
+        Ok((g, _)) => g,
+        Err(diags) => {
+            report_diags(&diags);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let done = fm_engine::accept(&ws, &graph, targets)?;
+    crate::info!(
+        "accepted {} job(s) as up to date without running: {}",
+        done.len(),
+        done.join(", ")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 /// ブランチの持ち主の名前。
 pub fn branch_owner(uid: u32) -> String {
     branch::user_name(uid)
@@ -79,6 +98,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
     let ctx = Ctx { cli };
     match &cli.command {
         Command::Build => build::run(&ctx),
+        Command::Accept { targets } => accept(&ctx, targets),
         Command::Run(args) => run::run(&ctx, args),
         Command::Status { targets } => status::run(&ctx, targets),
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),

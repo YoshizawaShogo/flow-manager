@@ -599,6 +599,15 @@ impl Runner<'_> {
                 Decision::Run(r) => Some(r),
             }
         };
+        if reason.is_none()
+            && let Some(rec) = self
+                .state
+                .get(name)
+                .and_then(|r| crate::state::refreshed(self.ws, r, &self.cache))
+        {
+            // タイムスタンプだけ変わったファイルは、記録の側を今の状態に合わせる。
+            let _ = self.state.put(name, rec);
+        }
         if reason.is_none() && t.kind == Kind::Managed {
             // 入力が変わっていない: 判定のスクリプトは実行せず、前回の要求で子を作る。
             let lines = self
@@ -1277,6 +1286,49 @@ impl Runner<'_> {
 }
 
 /// 中間表現を読み、なければコンパイルする。(グラフ, 新たにコンパイルしたか)
+/// 今のファイルの状態を、ジョブの「前回の結果」として記録し直す(実行はしない)。
+///
+/// 中身は変わったが意味は同じ(空白を足しただけ、など)ときに、利用者が明示して使う。`names` は
+/// ターゲット名・namespace 名・glob(namespace なら配下の全部)。所要時間と「最後に実行した時刻」は、
+/// 実際に実行したときのものを残す。ほかの実行が動かしているジョブと、出力がないジョブは受け付けない。
+pub fn accept(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result<Vec<String>> {
+    let selected = crate::branch::scope_targets(graph, names)?;
+    let mut state = StateDb::open(&ws.state_dir())?;
+    let cache = HashCache::new(state.known_sigs(&ws.root));
+    let mut locks = Vec::new();
+    let mut jobs = Vec::new();
+    for name in &selected {
+        let Some(t) = graph.target(name) else {
+            continue;
+        };
+        if t.run.is_empty() {
+            continue;
+        }
+        match crate::lock::JobLock::try_acquire(ws, name, "fm accept")? {
+            crate::lock::TryLock::Acquired(l) => locks.push(l),
+            crate::lock::TryLock::Held(by) => anyhow::bail!("{name} is running in {by}"),
+        }
+        if let Some((_, o)) = t.outputs.iter().find(|(_, o)| !ws.view(o).exists()) {
+            anyhow::bail!("{name} has no output {o} yet; run it instead");
+        }
+        jobs.push(t);
+    }
+    let mut done = Vec::new();
+    for t in jobs {
+        state.refresh(&t.name);
+        let old = state.get(&t.name).cloned();
+        let mut rec = make_record(ws, t, &cache, old.as_ref().map_or(0, |r| r.duration_ms));
+        if let Some(o) = old {
+            rec.finished_ms = o.finished_ms;
+            rec.enables = o.enables;
+        }
+        state.put(&t.name, rec)?;
+        done.push(t.name.clone());
+    }
+    drop(locks);
+    Ok(done)
+}
+
 pub fn load_or_compile(ws: &Workspace) -> Result<(Graph, bool), Vec<fm_lang::Diag>> {
     match crate::workspace::load_graph(ws) {
         Ok(Some(g)) => Ok((g, false)),

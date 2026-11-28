@@ -171,6 +171,8 @@ pub enum Effect {
     CheckOutdated,
     /// ブランチの一覧を読み直す。
     LoadBranches,
+    /// 選んだもの(ジョブか namespace)の今の状態を、前回の結果として記録し直す。
+    Accept(String),
     /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
@@ -1087,6 +1089,10 @@ impl App {
                 fx.push(Effect::Session(Request::Stop));
             }
             Button::More => self.menu = true,
+            Button::Accept => match self.selected.clone() {
+                Some(s) => fx.push(Effect::Accept(s)),
+                None => self.message = Some("select a job or a namespace to accept".into()),
+            },
             Button::Reload => {
                 self.message = Some("reloading…".into());
                 fx.push(Effect::Reload);
@@ -2167,6 +2173,18 @@ mod tests {
         assert_eq!(a.log_scroll, 0);
         out(&mut a, "newer");
         assert_eq!(a.log_scroll, 0);
+    }
+
+    #[test]
+    fn accept_applies_to_the_selection() {
+        let mut a = app();
+        a.selected = None;
+        assert!(a.update(key(KeyCode::Char('A'))).is_empty());
+        a.selected = Some("cpu".into());
+        assert_eq!(
+            a.update(key(KeyCode::Char('A'))),
+            vec![Effect::Accept("cpu".into())]
+        );
     }
 
     #[test]

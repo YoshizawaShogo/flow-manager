@@ -217,6 +217,33 @@ fn execute_effect(
         // 端末を渡す必要があるので、event_loop で扱う。
         Effect::Open(_) | Effect::SwitchBranch(_) => {}
         Effect::LoadBranches => app.branches = load_branches(ws),
+        Effect::Accept(name) => {
+            let result = fm_engine::load_or_compile(ws)
+                .map_err(|d| {
+                    anyhow::anyhow!(
+                        "{}",
+                        d.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                })
+                .and_then(|(g, _)| fm_engine::accept(ws, &g, std::slice::from_ref(&name)));
+            match result {
+                Ok(done) => {
+                    app.message = Some(format!(
+                        "accepted {} job(s) as up to date without running",
+                        done.len()
+                    ));
+                    let mut more = Vec::new();
+                    app.check_outdated(&mut more);
+                    for e in more {
+                        execute_effect(e, app, tx, ws, link);
+                    }
+                }
+                Err(e) => app.notify(Level::Error, None, format!("cannot accept {name}: {e:#}")),
+            }
+        }
         Effect::MergeRequest => {
             match fm_engine::merge::request(ws, "") {
                 Ok(b) => {
