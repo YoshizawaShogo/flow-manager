@@ -87,6 +87,8 @@ pub struct Target {
     pub lookup: Vec<String>,
     /// 値を決めるのに使った変数・引数(完全修飾名)。TUI で関係する値だけを見せるのに使う。
     pub uses: Vec<String>,
+    /// 入力のうち、ファイル一覧(`FileList` 型)のもの。書かれたファイルも入力として扱う。
+    pub filelists: Vec<String>,
 }
 
 impl Target {
@@ -108,6 +110,7 @@ impl Target {
             candidates: Vec::new(),
             lookup: Vec::new(),
             uses: Vec::new(),
+            filelists: Vec::new(),
         }
     }
 
@@ -404,6 +407,9 @@ impl Graph {
             for u in &t.uses {
                 field("use", u);
             }
+            for l in &t.filelists {
+                field("filelist", l);
+            }
             if !t.lookup.is_empty() {
                 field("lookup", &t.lookup.join(" "));
             }
@@ -465,6 +471,7 @@ impl Graph {
                     "env" => t.env.push(pair()?),
                     "run" => t.run.push(value.to_string()),
                     "use" => t.uses.push(value.to_string()),
+                    "filelist" => t.filelists.push(value.to_string()),
                     "lookup" => t.lookup = value.split(' ').map(String::from).collect(),
                     "candidate" => t.candidates.push(value.to_string()),
                     _ => return Err(err(&format!("unknown field '{key}'"))),

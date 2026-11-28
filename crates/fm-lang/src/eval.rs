@@ -85,6 +85,8 @@ struct Resolved {
     files: BTreeSet<String>,
     /// 値を決めるのに使った変数・引数(完全修飾名)。間接的に使ったものも含む。
     vars: BTreeSet<String>,
+    /// 値に含まれる、ファイル一覧(`FileList` 型の値)のパス。
+    lists: BTreeSet<String>,
 }
 
 /// 実行時の Enable の引数。
@@ -532,19 +534,31 @@ impl<'r> Ev<'r> {
                 let mut r = self.expand(v, ent.parent.unwrap_or(ROOT), Some(id))?;
                 self.check_type(id, ty, &r.text, &v.loc)?;
                 r.vars.insert(self.fq(id));
+                if *ty == Ty::FileList {
+                    r.lists.insert(normalize_path(r.text.trim()));
+                }
                 Ok(r)
             }
             EKind::Param(ParamValue::Expr { value, scope }, ty) => {
                 let mut r = self.expand(value, *scope, Some(id))?;
                 self.check_type(id, ty, &r.text, &value.loc)?;
                 r.vars.insert(self.fq(id));
+                if *ty == Ty::FileList {
+                    r.lists.insert(normalize_path(r.text.trim()));
+                }
                 Ok(r)
             }
             EKind::Param(ParamValue::Literal(s), ty) => {
                 self.check_type(id, ty, s, at)?;
+                let lists = if *ty == Ty::FileList {
+                    [normalize_path(s.trim())].into()
+                } else {
+                    BTreeSet::new()
+                };
                 Ok(Resolved {
                     text: s.clone(),
                     vars: [self.fq(id)].into(),
+                    lists,
                     ..Resolved::default()
                 })
             }
@@ -561,6 +575,7 @@ impl<'r> Ev<'r> {
                     deps,
                     files: refs,
                     vars: r.vars,
+                    lists: r.lists,
                 })
             }
             EKind::Def { concrete: true, .. } => {
@@ -570,6 +585,7 @@ impl<'r> Ev<'r> {
                     deps: [self.fq(id)].into(),
                     files: BTreeSet::new(),
                     vars: BTreeSet::new(),
+                    lists: BTreeSet::new(),
                 })
             }
             EKind::Def { .. } => Err(Diag::error(
@@ -588,6 +604,7 @@ impl<'r> Ev<'r> {
                     BTreeSet::new()
                 },
                 vars: BTreeSet::new(),
+                lists: BTreeSet::new(),
             }),
             EKind::Frozen { value: None, .. } | EKind::Namespace | EKind::Root => Err(Diag::error(
                 Some(at),
@@ -666,6 +683,7 @@ impl<'r> Ev<'r> {
                     r.deps.extend(v.deps);
                     r.files.extend(v.files);
                     r.vars.extend(v.vars);
+                    r.lists.extend(v.lists);
                 }
                 Piece::Env(name) => {
                     let v = self.env_value(scope, &name, &value.loc)?;
@@ -797,6 +815,9 @@ impl<'r> Ev<'r> {
                     if outputs {
                         t.outputs.push(pair);
                     } else {
+                        if r.lists.contains(f) && !t.filelists.iter().any(|l| l == f) {
+                            t.filelists.push(f.to_string());
+                        }
                         t.inputs.push(pair);
                     }
                 }

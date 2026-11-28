@@ -279,8 +279,8 @@ pub fn decide(ws: &Workspace, t: &Target, rec: Option<&Record>, cache: &HashCach
             Err(e) => return Decision::Run(format!("cannot read output {o}: {e}")),
         }
     }
-    for (_, i) in &t.inputs {
-        if !rec.inputs.iter().any(|(p, _)| p == i) {
+    for i in input_files(ws, t) {
+        if !rec.inputs.iter().any(|(p, _)| *p == i) {
             return Decision::Run(format!("input {i} is new"));
         }
     }
@@ -324,12 +324,31 @@ pub fn refreshed(ws: &Workspace, rec: &Record, cache: &HashCache) -> Option<Reco
     })
 }
 
+/// ジョブの入力のファイル: 宣言した入力と、ファイル一覧(`FileList` 型)に書かれたファイル。
+/// 一覧は判定のたびに読み直す。
+pub fn input_files(ws: &Workspace, t: &Target) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, p) in &t.inputs {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    for l in &t.filelists {
+        for p in crate::filelist::extract(ws, l) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// 成功したジョブの記録を作る(宣言した入出力だけ)。
 pub fn make_record(ws: &Workspace, t: &Target, cache: &HashCache, duration_ms: u64) -> Record {
     let mut inputs = Vec::new();
-    for (_, p) in &t.inputs {
-        if let Ok(Some(sig)) = cache.sig(&ws.view(p)) {
-            inputs.push((p.clone(), sig));
+    for p in input_files(ws, t) {
+        if let Ok(Some(sig)) = cache.sig(&ws.view(&p)) {
+            inputs.push((p, sig));
         }
     }
     let mut outputs = Vec::new();

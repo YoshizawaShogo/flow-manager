@@ -12,6 +12,7 @@
 //! Float               数(整数も書ける)
 //! Path                パス 1 つ(空白を含まない。存在するかは確かめない)
 //! Enum(low, high)     並べた値のどれか
+//! FileList            ファイル一覧のファイル 1 つ。Input で参照すると、一覧に書かれたファイルも入力になる
 //! ```
 
 use std::fmt;
@@ -19,17 +20,22 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Str,
-    Int { min: Option<i64>, max: Option<i64> },
+    Int {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
     Float,
     Path,
     Enum(Vec<String>),
+    /// ファイル一覧のファイル(値はそのパス)。
+    FileList,
 }
 
 /// 型の一覧(エラーの案内に使う)。
-pub const TYPE_HELP: &str = "Str, Int, Int(MIN..MAX), Float, Path, Enum(a, b, ...)";
+pub const TYPE_HELP: &str = "Str, Int, Int(MIN..MAX), Float, Path, Enum(a, b, ...), FileList";
 
 /// 型の名前(予約語と同じく、先頭だけ大文字)。
-const NAMES: [&str; 5] = ["Str", "Int", "Float", "Path", "Enum"];
+const NAMES: [&str; 6] = ["Str", "Int", "Float", "Path", "Enum", "FileList"];
 
 impl Ty {
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -60,6 +66,7 @@ impl Ty {
             ("Str", None) => Ok(Self::Str),
             ("Float", None) => Ok(Self::Float),
             ("Path", None) => Ok(Self::Path),
+            ("FileList", None) => Ok(Self::FileList),
             ("Int", None) => Ok(Self::Int {
                 min: None,
                 max: None,
@@ -125,7 +132,7 @@ impl Ty {
                 Ok(x) if x.is_finite() => Ok(()),
                 _ => Err(format!("'{v}' is not a number")),
             },
-            Self::Path => {
+            Self::Path | Self::FileList => {
                 if v.is_empty() {
                     Err("a path cannot be empty".into())
                 } else if v.contains(char::is_whitespace) {
@@ -159,6 +166,7 @@ impl fmt::Display for Ty {
             Self::Str => write!(f, "Str"),
             Self::Float => write!(f, "Float"),
             Self::Path => write!(f, "Path"),
+            Self::FileList => write!(f, "FileList"),
             Self::Int {
                 min: None,
                 max: None,
@@ -207,6 +215,12 @@ mod tests {
         assert!(Ty::parse("Enum(a, a)").is_err());
 
         assert!(Ty::parse("Path").unwrap().check("libs/a b").is_err());
+        assert_eq!(Ty::parse("FileList").unwrap(), Ty::FileList);
+        assert!(
+            Ty::parse("filelist")
+                .unwrap_err()
+                .contains("'FileList' instead")
+        );
         assert!(Ty::parse("Str").unwrap().check("any thing").is_ok());
         assert!(Ty::parse("Number").unwrap_err().contains("unknown type"));
         assert!(

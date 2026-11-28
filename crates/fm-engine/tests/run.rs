@@ -948,3 +948,56 @@ fn a_changed_parameter_reruns_and_says_which() {
     let p = plan(&env.ws, &graph, &state, &[], &RunOptions::default()).unwrap();
     assert_eq!(p.will_run["t"], "parameter level changed (1 → 2)");
 }
+
+#[test]
+fn files_in_a_file_list_are_inputs() {
+    let flow = "\
+rtl: FileList = rtl/chip.f
+Target sim
+    Input
+        files = ${rtl}
+    Output
+        o = out/sim.txt
+    Run
+        echo sim >> sims.log
+        cat ${files} > ${o}
+";
+    let env = setup(flow);
+    write(
+        &env,
+        "rtl/chip.f",
+        "+incdir+inc\ntop.v\n-v lib.v  // cells\n",
+    );
+    write(&env, "rtl/top.v", "top\n");
+    write(&env, "rtl/lib.v", "lib\n");
+    write(&env, "rtl/other.v", "not listed\n");
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    assert_eq!(graph.target("sim").unwrap().filelists, ["rtl/chip.f"]);
+    let (ok, _) = run(&env, &[]);
+    assert!(ok);
+    // 一覧に書かれていないファイルは関係ない。
+    write(&env, "rtl/other.v", "changed\n");
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "sim"), JobStatus::UpToDate);
+    // 一覧に書かれたファイルを変えると再実行する。
+    write(&env, "rtl/lib.v", "lib v2\n");
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    let p = plan(&env.ws, &graph, &state, &[], &RunOptions::default()).unwrap();
+    assert_eq!(p.will_run["sim"], "input rtl/lib.v changed");
+    drop(state);
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "sim"), JobStatus::Ok);
+    // 一覧にファイルを足すと、それも入力になる。
+    write(
+        &env,
+        "rtl/chip.f",
+        "+incdir+inc\ntop.v\n-v lib.v\nother.v\n",
+    );
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "sim"), JobStatus::Ok);
+    write(&env, "rtl/other.v", "changed again\n");
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "sim"), JobStatus::Ok);
+    assert_eq!(read(&env, "sims.log"), "sim\nsim\nsim\nsim\n");
+}

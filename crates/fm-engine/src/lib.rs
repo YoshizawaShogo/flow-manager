@@ -9,6 +9,7 @@
 pub mod branch;
 pub mod events;
 pub mod exec;
+pub mod filelist;
 pub mod hash;
 pub mod history;
 pub mod lock;
