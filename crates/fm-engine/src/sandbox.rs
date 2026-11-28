@@ -88,7 +88,9 @@ pub fn configure(ws: &Workspace, opts: &mut RunOptions, settings: &Settings) -> 
             return Vec::new();
         };
         let is_file = |rel: &str| view_ws.view(rel).is_file();
-        let (reads, writes) = undeclared(&root, t, &result, &is_file);
+        // ファイル一覧(FileList)に書かれたファイルも、宣言した入力として扱う。
+        let listed = crate::state::input_files(&view_ws, t);
+        let (reads, writes) = undeclared(&root, t, &listed, &result, &is_file);
         if !reads.is_empty() || !writes.is_empty() {
             let s = Suggestion {
                 target: t.name.clone(),
@@ -116,10 +118,15 @@ fn trace_path(run: &RunDir, target: &str) -> PathBuf {
 pub fn undeclared(
     root: &Path,
     t: &Target,
+    listed: &[String],
     r: &fm_sandbox::TraceResult,
     is_file: &dyn Fn(&str) -> bool,
 ) -> (Vec<String>, Vec<String>) {
-    let declared: BTreeSet<&str> = t.input_paths().chain(t.output_paths()).collect();
+    let declared: BTreeSet<&str> = t
+        .input_paths()
+        .chain(t.output_paths())
+        .chain(listed.iter().map(String::as_str))
+        .collect();
     let rel = |p: &str| -> Option<String> {
         let r = Path::new(p)
             .strip_prefix(root)
@@ -198,7 +205,7 @@ mod tests {
             ..Default::default()
         };
         let is_file = |p: &str| root.join(p).is_file();
-        let (reads, writes) = undeclared(root, &t, &r, &is_file);
+        let (reads, writes) = undeclared(root, &t, &[], &r, &is_file);
         assert_eq!(reads, vec!["inc.vh"]);
         assert_eq!(writes, vec!["extra.log"]);
     }

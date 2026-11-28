@@ -11,18 +11,21 @@ Pool synth_license = 1
 Namespace chip:
     # 周波数(MHz)。Params タブで変えられる。範囲の外の値は fm build が弾く。
     freq: Int(100..1000) = 500
+    # RTL のファイル一覧。FileList 型の値を Input で参照すると、一覧ファイルと、
+    # その中に書かれたファイル(alu.v など)が全部 lint の入力になる。
+    rtl_list: FileList = src/chip.f
 
     Namespace tools:
         Source flows/tools.flow
 
     Target lint
         Input
-            rtl = src/*.v
+            tool = flows/fake_lint.sh
+            rtl = ${rtl_list}
         Output
             report = out/lint.txt
         Run
-            sleep 2
-            grep -n TODO ${rtl} > ${report} || true
+            sh ${tool} -f ${rtl} > ${report}
 
     Enable tools.synth module=alu As alu
     Enable tools.synth module=fpu effort=high As fpu

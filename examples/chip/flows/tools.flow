@@ -10,6 +10,8 @@ Template synth
     # ライセンスは 1 本だけ(Flowfile の Pool synth_license = 1)。
     Pool synth_license
     Input
+        # ツールのスクリプトも入力に書く(変われば結果が変わりうるので)。
+        tool = flows/fake_synth.sh
         rtl = src/${module}.v
     Output
         net = out/${module}.net

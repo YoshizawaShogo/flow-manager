@@ -82,7 +82,7 @@ cp target/release/fm target/release/fm-gui ~/.local/bin/
   - `#include` するヘッダーも Input に書く(共通のヘッダーと、`headers=stats/*.h` で渡す自分のヘッダー)。
     fm は書いてある入力だけで判定する。書き忘れは実行時に知らせ、`fm complete -n` で一覧できる。
 - `examples/chip`: 回路設計の流れ(合成 → タイミング違反の処理 → 結合)を、シェルの「ふり」で再現したもの。
-  ManagedTarget(実行時にジョブを作る)、Pool、Variant の例。
+  ManagedTarget(実行時にジョブを作る)、Pool、Variant、ファイル一覧(`src/chip.f` を FileList 型で lint に渡す)の例。
 
 ```bash
 cd examples/c-app
