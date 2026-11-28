@@ -9,19 +9,19 @@ includes: Str = -I common
 
 # 1 つのソースファイルを 1 つのオブジェクトファイルにする。
 #
-# #include するヘッダーも Input に書く(fm は書いてある入力だけで判定する)。共通のヘッダーと、
-# headers に渡した自分のプロジェクトのヘッダー(glob)。書き忘れたヘッダーは、実行すると fm が
-# 知らせ、`fm complete -n` で一覧できる。
+# #include するヘッダーも入力にする(fm は書いてある入力だけで判定する)。ヘッダーはプロジェクトごとの
+# ファイル一覧(headers.f)に書き、FileList 型の headers で渡す。一覧に書かれたヘッダーのどれかが
+# 変わると、その .o を作り直す。書き忘れたヘッダーは、実行すると fm が知らせ、`fm complete -n` で
+# 一覧できる。
 Template object
     Param
         src: Path
-        headers: Str = common/*.h
+        headers: FileList = common/headers.f
         # サンプル用: 本物のビルドのように時間がかかるふりをする秒数。
         delay: Int(0..10) = 2
     Input
         c = ${src}
-        common = common/*.h
-        own = ${headers}
+        hdr = ${headers}
     Output
         o = build/obj/${src}.o
     Run

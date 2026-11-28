@@ -33,8 +33,8 @@ Namespace common:
 
 # プログラム 1
 Namespace stats:
-    Enable c.object src=stats/main.c headers=stats/*.h delay=5 As main
-    Enable c.object src=stats/summary.c headers=stats/*.h delay=4 As summary
+    Enable c.object src=stats/main.c headers=stats/headers.f delay=5 As main
+    Enable c.object src=stats/summary.c headers=stats/headers.f delay=4 As summary
 
     Target bin
         Input
@@ -48,9 +48,9 @@ Namespace stats:
 
 # プログラム 2
 Namespace words:
-    Enable c.object src=words/main.c headers=words/*.h delay=6 As main
-    Enable c.object src=words/count.c headers=words/*.h delay=3 As count
-    Enable c.object src=words/freq.c headers=words/*.h delay=8 As freq
+    Enable c.object src=words/main.c headers=words/headers.f delay=6 As main
+    Enable c.object src=words/count.c headers=words/headers.f delay=3 As count
+    Enable c.object src=words/freq.c headers=words/headers.f delay=8 As freq
 
     Target bin
         Input
