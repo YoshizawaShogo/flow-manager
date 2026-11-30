@@ -1,0 +1,2205 @@
+//! TUI の状態と、イベントによる更新。
+//!
+//! `App::update` は I/O をしない。状態を変え、実行してほしい処理([`Effect`])を返すだけ。
+//! 描画は `view` が状態から行う。テストはイベントを流して状態と Effect を確かめる。
+
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use fm_engine::events::{Event, JobStatus, TargetInfo};
+use fm_engine::session::{Notice as SessionNotice, Request, RunRequest};
+use fm_engine::tree::{self, TreeNode};
+use ratatui::crossterm::event::{
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+
+use super::keys;
+use super::shell::Shell;
+use super::view::{self, Areas, Button};
+
+/// ジョブごとに覚えておく出力の行数。
+const KEEP_LINES: usize = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Tree,
+    Notices,
+    /// 右ペイン(入力・シェル)にキーを渡す。
+    Terminal,
+}
+
+/// 右ペインの表示。種類ごとに 1 つだけ(ありえない組み合わせを作らない)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Right {
+    /// 選んだジョブの端末: 出力を見て、右ペインにフォーカスすると入力もできる。
+    Console,
+    /// 選んだターゲットの定義(入出力・依存・展開済みの Run など)。
+    Target,
+    Shell,
+    /// 利用者が変える値(変数・Template の既定値・Enable の引数)の一覧と編集。
+    Params,
+    /// 状態の記号の凡例と、キー操作の一覧。
+    Help,
+    /// ブランチ: 開く(切り替える)・マージを依頼する・本体で取り込むか決める。
+    Branches,
+}
+
+/// Branches タブの 1 つのブランチ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRow {
+    pub name: String,
+    pub owner: String,
+    pub scope: String,
+    pub status: fm_engine::merge::Status,
+    pub message: String,
+    pub asked_ms: Option<u64>,
+    /// 取り込むと変わるファイル(本体で見たときだけ)。
+    pub changes: Vec<fm_engine::merge::Change>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Error,
+    Warning,
+    Info,
+}
+
+/// 左下のお知らせ。選ぶと該当するジョブに飛ぶ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeItem {
+    pub level: Level,
+    pub target: Option<String>,
+    pub text: String,
+    /// 入力待ちの知らせ(解除されたら消す)。
+    pub input_wait: bool,
+}
+
+/// 実行の確認(TUI の中で出す)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Confirm {
+    pub request: RunRequest,
+    pub will_run: usize,
+    pub up_to_date: usize,
+    pub estimate_ms: u64,
+    /// 計画で調べたジョブと、そのうち動くものの理由(↻ の表示もこれで新しくする)。
+    pub checked: Vec<String>,
+    pub changed: BTreeMap<String, String>,
+}
+
+/// ジョブの、画面に出す状態。記号・色・所要時間の欄・行の明るさ・階層のまとめは、すべてこれ 1 つで決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// 標準入力を待っている。
+    Input,
+    /// 今回の実行の状態か、前回の結果。
+    Status(JobStatus),
+    /// 前回は成功したが、そのあとで入力・コマンドが変わった(または上流が動く)。次の実行で動く。
+    Changed,
+    /// 結果がない(一度も実行していない)。
+    Unknown,
+}
+
+impl Shown {
+    /// 階層のまとめで、どれを代表にするか(大きいほど目立たせる)。
+    fn rank(self) -> u8 {
+        match self {
+            Shown::Input => 9,
+            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 8,
+            Shown::Status(JobStatus::Running) => 7,
+            Shown::Status(JobStatus::Queued) => 6,
+            Shown::Status(JobStatus::Waiting) => 5,
+            Shown::Status(JobStatus::Skipped) => 4,
+            Shown::Changed => 3,
+            Shown::Unknown => 2,
+            Shown::Status(JobStatus::Ok) => 1,
+            Shown::Status(JobStatus::UpToDate) => 0,
+        }
+    }
+}
+
+/// 状態を確かめた結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// 今実行したら動くジョブと理由。
+    pub outdated: BTreeMap<String, String>,
+    /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。`.fm/state.jsonl` の記録から。
+    pub last_ran: HashMap<String, (u64, u64)>,
+}
+
+/// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Open {
+    /// 編集する。`line` があれば、その行から(`+行` を渡す)。
+    Edit { file: String, line: Option<usize> },
+    /// 読むだけ。
+    View { file: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// 実行計画を立てる(結果は `AppEvent::Planned` で戻る)。
+    Plan(RunRequest),
+    Submit(RunRequest),
+    /// 動いているセッションへの依頼(停止・入力)。
+    Session(Request),
+    SpawnShell {
+        rows: u16,
+        cols: u16,
+    },
+    ShellWrite(Vec<u8>),
+    ShellResize {
+        rows: u16,
+        cols: u16,
+    },
+    /// 履歴のログを読む(結果は `AppEvent::LogLoaded`)。
+    LoadLog(String),
+    /// ManagedTarget が生成した子の中身を読む(結果は `AppEvent::DetailsLoaded`)。
+    LoadChildren {
+        run_id: String,
+    },
+    /// Params タブの一覧を読み直す。
+    LoadParams,
+    /// 値を Flowfile に書き、`fm build` をやり直す。
+    SetParam {
+        param: fm_lang::params::Param,
+        value: String,
+    },
+    /// 画面をいったん外のプログラムに渡してファイルを開く。定義を編集したら作り直す。
+    Open(Open),
+    /// どのジョブが最新でないかを確かめる(結果は `AppEvent::Outdated`)。
+    CheckOutdated,
+    /// ブランチの一覧を読み直す。
+    LoadBranches,
+    /// 選んだもの(ジョブか namespace)の今の状態を、前回の結果として記録し直す。
+    Accept(String),
+    /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
+    SwitchBranch(String),
+    /// ブランチの中から、本体にマージを依頼する。
+    MergeRequest,
+    /// 本体で、ブランチの変更を取り込む(`overwrite` なら衝突したファイルもブランチの中身にする)。
+    MergeAccept {
+        name: String,
+        overwrite: bool,
+    },
+    MergeReject(String),
+    /// 読み直す: Flowfile が変わっていれば `fm build` し、値の一覧と ↻ も新しくする。
+    Reload,
+    Quit,
+}
+
+pub struct App {
+    pub infos: Vec<TargetInfo>,
+    /// ターゲットの中身(Job detail で見せる)。中間表現のものと、実行時に生成された子。
+    pub targets: HashMap<String, fm_graph::Target>,
+    /// namespace の変数 (完全修飾名, 値)。namespace を選んだときに見せる。
+    pub vars: Vec<(String, String)>,
+    /// Params タブの一覧・選択・編集中の値。
+    pub params: Vec<fm_lang::params::Param>,
+    pub param_selected: usize,
+    pub param_scroll: usize,
+    pub editing: Option<String>,
+    /// 選んだものに関係なく、すべての値を見せる。
+    pub params_all: bool,
+    /// 同時に実行する数(`-j`)。確認の窓で変え、TUI を閉じるまで覚えておく。
+    pub run_jobs: usize,
+    pub nodes: Vec<TreeNode>,
+    pub status: HashMap<String, JobStatus>,
+    pub start_ms: HashMap<String, u64>,
+    pub took_ms: HashMap<String, u64>,
+    pub reasons: HashMap<String, String>,
+    pub waiting_input: HashSet<String>,
+    pub output: HashMap<String, VecDeque<String>>,
+    pub partial: HashMap<String, String>,
+    /// 履歴から読んだログ(実行中の出力がないジョブ用)。
+    pub history_logs: HashMap<String, Vec<String>>,
+    pub notices: Vec<NoticeItem>,
+    pub run_id: Option<String>,
+    pub live: bool,
+    pub running: bool,
+    pub folds: HashMap<String, bool>,
+    pub selected: Option<String>,
+    pub tree_scroll: usize,
+    pub notice_selected: usize,
+    pub notice_scroll: usize,
+    pub focus: Focus,
+    pub right: Right,
+    /// 出力の表示位置(末尾から何行遡っているか)。0 なら末尾に追従。
+    pub log_scroll: usize,
+    /// Job detail と Help の、先頭から飛ばす行数(上から読む文章なので、ログとは向きが逆)。
+    pub page_scroll: usize,
+    pub shell: Option<Shell>,
+    pub left_width: u16,
+    pub dragging: bool,
+    pub size: (u16, u16),
+    pub tick: u64,
+    pub message: Option<String>,
+    pub confirm: Option<Confirm>,
+    /// 動いている実行(セッションの ticket)。
+    pub active_runs: std::collections::BTreeSet<u64>,
+    /// ブランチの中で動いているなら、その名前。
+    pub branch: Option<String>,
+    pub branches: Vec<BranchRow>,
+    /// 今実行したら動くジョブと、その理由(入力・コマンドが変わった、上流が動く)。
+    /// 実行していない間に確かめ直す。
+    pub outdated: BTreeMap<String, String>,
+    /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。
+    pub last_ran: HashMap<String, (u64, u64)>,
+    /// 確かめている最中(重ねて頼まない)。
+    pub checking: bool,
+    /// More のメニューを開いている。
+    pub menu: bool,
+    /// 時刻の表示に使う、UTC からのずれ(秒)。
+    pub tz_offset: i64,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(infos: Vec<TargetInfo>, tz_offset: i64) -> Self {
+        let mut app = Self {
+            infos: Vec::new(),
+            targets: HashMap::new(),
+            vars: Vec::new(),
+            params: Vec::new(),
+            param_selected: 0,
+            param_scroll: 0,
+            editing: None,
+            params_all: false,
+            run_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            nodes: Vec::new(),
+            status: HashMap::new(),
+            start_ms: HashMap::new(),
+            took_ms: HashMap::new(),
+            reasons: HashMap::new(),
+            waiting_input: HashSet::new(),
+            output: HashMap::new(),
+            partial: HashMap::new(),
+            history_logs: HashMap::new(),
+            notices: Vec::new(),
+            run_id: None,
+            live: false,
+            running: false,
+            folds: HashMap::new(),
+            selected: None,
+            tree_scroll: 0,
+            notice_selected: 0,
+            notice_scroll: 0,
+            focus: Focus::Tree,
+            right: Right::Console,
+            log_scroll: 0,
+            page_scroll: 0,
+            shell: None,
+            left_width: 48,
+            dragging: false,
+            size: (120, 40),
+            tick: 0,
+            message: None,
+            confirm: None,
+            active_runs: std::collections::BTreeSet::new(),
+            branch: None,
+            branches: Vec::new(),
+            outdated: BTreeMap::new(),
+            last_ran: HashMap::new(),
+            checking: false,
+            menu: false,
+            tz_offset,
+            quit: false,
+        };
+        app.set_infos(infos);
+        app
+    }
+
+    pub fn set_infos(&mut self, infos: Vec<TargetInfo>) {
+        self.nodes = tree::build(&tree::display_order(&infos));
+        self.infos = infos;
+        if self.selected.is_none() {
+            self.selected = self.rows().first().map(|(_, n)| n.path.clone());
+        }
+    }
+
+    pub fn notify(&mut self, level: Level, target: Option<String>, text: String) {
+        // 同じ知らせは重ねず、新しいものとして末尾に移す。
+        self.notices
+            .retain(|n| !(n.level == level && n.target == target && n.text == text));
+        self.notices.push(NoticeItem {
+            level,
+            target,
+            text,
+            input_wait: false,
+        });
+    }
+
+    pub fn status_of(&self, name: &str) -> JobStatus {
+        self.status.get(name).copied().unwrap_or(JobStatus::Waiting)
+    }
+
+    /// ノード配下のターゲットの状態をまとめる: (完了数, 総数, 代表の状態)。
+    /// ジョブの、画面に出す状態。失敗などの結果は「変わった」より優先する(失敗したものは、
+    /// どのみち次の実行で動くので)。「変わった」は、前回成功したものにだけ出す。
+    pub fn shown(&self, name: &str) -> Shown {
+        if self.waiting_input.contains(name) {
+            return Shown::Input;
+        }
+        match self.status.get(name).copied() {
+            Some(s @ (JobStatus::Ok | JobStatus::UpToDate)) => {
+                if self.outdated_reason(name).is_some() {
+                    Shown::Changed
+                } else {
+                    Shown::Status(s)
+                }
+            }
+            Some(s) => Shown::Status(s),
+            None => Shown::Unknown,
+        }
+    }
+
+    /// ノード配下のジョブのまとめ: (完了数, 総数, 代表の状態)。代表は `Shown::rank` のいちばん大きいもの。
+    pub fn summary(&self, node: &TreeNode) -> (usize, usize, Shown) {
+        let targets = node.targets();
+        let done = targets
+            .iter()
+            .filter(|t| self.status_of(t).is_done())
+            .count();
+        let rep = targets
+            .iter()
+            .map(|t| self.shown(t))
+            .max_by_key(|s| s.rank())
+            .unwrap_or(Shown::Unknown);
+        (done, targets.len(), rep)
+    }
+
+    pub fn expanded(&self, node: &TreeNode) -> bool {
+        if let Some(open) = self.folds.get(&node.path) {
+            return *open;
+        }
+        // 自動: 配下が全部成功して終わったら畳む(最上位は畳まない。全体が 1 行になってしまうため)。
+        if !node.path.contains('.') {
+            return true;
+        }
+        let (done, total, rep) = self.summary(node);
+        !(done == total
+            && done > 0
+            && matches!(rep, Shown::Status(JobStatus::Ok | JobStatus::UpToDate)))
+    }
+
+    pub fn rows(&self) -> Vec<(usize, &TreeNode)> {
+        tree::flatten(&self.nodes, &|n| self.expanded(n))
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        let sel = self.selected.as_deref()?;
+        self.rows().iter().position(|(_, n)| n.path == sel)
+    }
+
+    /// 選んでいるのがターゲット(実行できるもの)ならその名前。
+    pub fn selected_target(&self) -> Option<String> {
+        let sel = self.selected.as_ref()?;
+        self.infos
+            .iter()
+            .any(|i| &i.name == sel)
+            .then(|| sel.clone())
+    }
+
+    /// 出力を表示するジョブ。
+    pub fn log_target(&self) -> Option<String> {
+        self.selected.clone()
+    }
+
+    /// `target` を選び、祖先を開き、見える位置までスクロールする。
+    pub fn jump_to(&mut self, target: &str) {
+        let mut prefix = String::new();
+        for seg in target.split('.') {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(seg);
+            if prefix != target {
+                self.folds.insert(prefix.clone(), true);
+            }
+        }
+        self.selected = Some(target.to_string());
+        self.log_scroll = 0;
+        self.page_scroll = 0;
+        self.reset_params_view();
+        self.focus = Focus::Tree;
+        self.ensure_visible();
+    }
+
+    fn ensure_visible(&mut self) {
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        // 枠(2 行)と表の見出しを除いた高さ。
+        let height = usize::from(
+            view::areas(self)
+                .tree
+                .height
+                .saturating_sub(2 + view::TREE_HEADER),
+        )
+        .max(1);
+        if row < self.tree_scroll {
+            self.tree_scroll = row;
+        } else if row >= self.tree_scroll + height {
+            self.tree_scroll = row + 1 - height;
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let rows: Vec<String> = self.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        if rows.is_empty() {
+            return;
+        }
+        let cur = self.selected_row().unwrap_or(0);
+        let next = cur.saturating_add_signed(delta).min(rows.len() - 1);
+        self.selected = Some(rows[next].clone());
+        self.log_scroll = 0;
+        self.page_scroll = 0;
+        self.reset_params_view();
+        self.ensure_visible();
+    }
+
+    /// 選んだジョブの出力を、履歴から読む必要があれば Effect を返す(1 回だけ)。
+    fn log_effect(&mut self) -> Option<Effect> {
+        let t = self.selected_target()?;
+        if self.output.contains_key(&t) || self.history_logs.contains_key(&t) {
+            return None;
+        }
+        // 読み終わるまでの間は空として扱い、何度も読みに行かない。
+        self.history_logs.insert(t.clone(), Vec::new());
+        Some(Effect::LoadLog(t))
+    }
+
+    /// 表示する出力の行(末尾の未確定の行も含む)。
+    pub fn log_lines(&self, target: &str) -> Vec<String> {
+        let mut lines: Vec<String> = match self.output.get(target) {
+            Some(buf) => buf.iter().cloned().collect(),
+            None => self.history_logs.get(target).cloned().unwrap_or_default(),
+        };
+        if let Some(p) = self.partial.get(target) {
+            lines.push(p.clone());
+        }
+        lines
+    }
+
+    pub fn update(&mut self, event: super::AppEvent) -> Vec<Effect> {
+        use super::AppEvent as E;
+        let mut fx = Vec::new();
+        match event {
+            E::Term(t) => self.term_event(t, &mut fx),
+            E::Notice(env) => {
+                if let SessionNotice::Run { event } = env.event {
+                    // 複数の端末から頼んだ実行が同時に動くことがあるので、実行ごとに数える。
+                    if let Some(t) = env.ticket {
+                        match &event {
+                            Event::RunStarted { .. } => {
+                                self.active_runs.insert(t);
+                            }
+                            Event::RunFinished { .. } => {
+                                self.active_runs.remove(&t);
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.run_event(event, &mut fx);
+                }
+            }
+            E::Connected => self.live = true,
+            E::Disconnected => {
+                self.live = false;
+                self.running = false;
+                self.active_runs.clear();
+            }
+            E::Shell(bytes) => {
+                if let Some(s) = &mut self.shell {
+                    s.parser.process(&bytes);
+                }
+            }
+            E::ShellExited => {
+                self.shell = None;
+                if self.right == Right::Shell {
+                    self.right = Right::Console;
+                    self.focus = Focus::Tree;
+                }
+                self.message = Some("the shell exited".into());
+            }
+            E::Planned(result) => match result {
+                Ok(c) if !c.request.force && !self.running => {
+                    // 計画を立てたついでに、調べたジョブの ↻ を新しくする。
+                    for n in &c.checked {
+                        self.outdated.remove(n);
+                    }
+                    self.outdated.extend(c.changed.clone());
+                    self.planned(c);
+                }
+                Ok(c) => self.planned(c),
+                Err(e) => self.notify(Level::Error, None, e),
+            },
+            E::LogLoaded { target, lines } => {
+                self.history_logs.insert(target, lines);
+            }
+            E::DetailsLoaded(targets) => {
+                for t in targets {
+                    self.targets.insert(t.name.clone(), t);
+                }
+            }
+            E::Message(m) => self.message = Some(m),
+            E::Tick => self.tick += 1,
+            E::Checked(result) => {
+                self.checking = false;
+                if let Ok(c) = result {
+                    self.last_ran = c.last_ran;
+                    if !self.running {
+                        self.outdated = c.outdated;
+                    }
+                }
+            }
+        }
+        if self.right == Right::Console
+            && let Some(e) = self.log_effect()
+        {
+            fx.push(e);
+        }
+        fx
+    }
+
+    fn run_event(&mut self, event: Event, fx: &mut Vec<Effect>) {
+        match event {
+            Event::RunStarted {
+                run_id, targets, ..
+            } => {
+                self.run_id = Some(run_id);
+                self.running = true;
+                for t in &targets {
+                    self.status.insert(t.name.clone(), JobStatus::Waiting);
+                    self.start_ms.remove(&t.name);
+                    self.took_ms.remove(&t.name);
+                    self.output.remove(&t.name);
+                    self.partial.remove(&t.name);
+                    self.history_logs.remove(&t.name);
+                    self.reasons.remove(&t.name);
+                }
+                let mut infos = self.infos.clone();
+                for t in targets {
+                    if !infos.iter().any(|i| i.name == t.name) {
+                        infos.push(t);
+                    }
+                }
+                self.set_infos(infos);
+            }
+            Event::TargetsAdded { parent, targets } => {
+                let names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+                let mut infos = self.infos.clone();
+                infos.retain(|i| !names.contains(&i.name));
+                infos.extend(targets);
+                self.set_infos(infos);
+                self.notify(
+                    Level::Info,
+                    Some(parent.clone()),
+                    format!("{parent} added {}", names.join(", ")),
+                );
+                if let Some(id) = &self.run_id {
+                    fx.push(Effect::LoadChildren { run_id: id.clone() });
+                }
+            }
+            Event::JobQueued { name } => {
+                if !self
+                    .status
+                    .get(&name)
+                    .is_some_and(|s| s.is_done() || *s == JobStatus::Running)
+                {
+                    self.status.insert(name, JobStatus::Queued);
+                }
+            }
+            Event::JobStarted { name, at_ms } => {
+                self.status.insert(name.clone(), JobStatus::Running);
+                self.start_ms.insert(name, at_ms);
+            }
+            Event::JobOutput { name, line } => {
+                // さかのぼって読んでいる間は、新しい行が来ても見ている場所を動かさない。
+                if self.log_scroll > 0 && self.log_target().as_deref() == Some(name.as_str()) {
+                    self.log_scroll += 1;
+                }
+                self.partial.remove(&name);
+                let buf = self.output.entry(name).or_default();
+                buf.push_back(strip_ansi(&line));
+                if buf.len() > KEEP_LINES {
+                    buf.pop_front();
+                }
+            }
+            Event::JobPartial { name, text } => {
+                self.partial.insert(name, strip_ansi(&text));
+            }
+            Event::JobFinished {
+                name,
+                status,
+                duration_ms,
+                reason,
+                ..
+            } => {
+                self.status.insert(name.clone(), status);
+                self.took_ms.insert(name.clone(), duration_ms);
+                self.waiting_input.remove(&name);
+                self.notices
+                    .retain(|n| !(n.input_wait && n.target.as_deref() == Some(&name)));
+                if let Some(r) = &reason {
+                    self.reasons.insert(name.clone(), r.clone());
+                }
+                if matches!(status, JobStatus::Failed | JobStatus::Cancelled) {
+                    let why = reason.unwrap_or_else(|| "failed".into());
+                    self.notify(Level::Error, Some(name.clone()), format!("{name}: {why}"));
+                }
+                // 入力していたジョブが終わったら、入力をやめる(表示は Console のまま)。
+                if self.right == Right::Console
+                    && self.selected.as_deref() == Some(&name)
+                    && self.focus == Focus::Terminal
+                {
+                    self.focus = Focus::Tree;
+                }
+            }
+            Event::InputWait {
+                name,
+                waiting,
+                detail,
+            } => {
+                if waiting {
+                    self.waiting_input.insert(name.clone());
+                    self.notices.push(NoticeItem {
+                        level: Level::Warning,
+                        target: Some(name.clone()),
+                        text: format!("{name} is waiting for input ({detail}); Enter here to type"),
+                        input_wait: true,
+                    });
+                } else {
+                    self.waiting_input.remove(&name);
+                    self.notices
+                        .retain(|n| !(n.input_wait && n.target.as_deref() == Some(&name)));
+                }
+            }
+            Event::Silent { name, for_ms } => {
+                self.notify(
+                    Level::Warning,
+                    Some(name.clone()),
+                    format!(
+                        "{name}: no new output for {}",
+                        crate::commands::util::duration(for_ms)
+                    ),
+                );
+            }
+            Event::Message { level, text } => {
+                let lv = match level.as_str() {
+                    "error" => Level::Error,
+                    "warning" => Level::Warning,
+                    "info" => Level::Info,
+                    _ => return,
+                };
+                self.notify(lv, None, text);
+            }
+            Event::RunFinished { ok, .. } => {
+                self.running = !self.active_runs.is_empty();
+                self.check_outdated(fx);
+                self.message = Some(if ok {
+                    "run finished".into()
+                } else {
+                    "run finished with errors".into()
+                });
+                let _ = fx;
+            }
+        }
+    }
+
+    fn term_event(&mut self, ev: TermEvent, fx: &mut Vec<Effect>) {
+        match ev {
+            TermEvent::Key(k) if k.kind != KeyEventKind::Release => self.key(k, fx),
+            TermEvent::Mouse(m) => self.mouse(m, fx),
+            TermEvent::Paste(text) => match (self.focus, self.right) {
+                (Focus::Terminal, Right::Shell) => {
+                    let bracketed = self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.parser.screen().bracketed_paste());
+                    let mut data = Vec::new();
+                    if bracketed {
+                        data.extend_from_slice(b"\x1b[200~");
+                    }
+                    data.extend_from_slice(text.as_bytes());
+                    if bracketed {
+                        data.extend_from_slice(b"\x1b[201~");
+                    }
+                    fx.push(Effect::ShellWrite(data));
+                }
+                (Focus::Terminal, Right::Console) => {
+                    if let Some(t) = self.selected_target() {
+                        fx.push(Effect::Session(Request::Input {
+                            name: t,
+                            data: text,
+                        }));
+                    }
+                }
+                _ => {}
+            },
+            TermEvent::Resize(w, h) => {
+                self.size = (w, h);
+                let r = view::areas(self).right;
+                fx.push(Effect::ShellResize {
+                    rows: r.height.saturating_sub(2),
+                    cols: r.width.saturating_sub(2),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // 確認の窓。
+        if self.confirm.is_some() {
+            match k.code {
+                // 実行の設定は、窓を開いたまま変える。
+                KeyCode::Char('+' | '=') => self.run_jobs = (self.run_jobs + 1).min(1024),
+                KeyCode::Char('-') => self.run_jobs = self.run_jobs.saturating_sub(1).max(1),
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.confirm_run(fx),
+                _ => self.confirm_cancel(),
+            }
+            return;
+        }
+        // More のメニュー: コマンドのキーで実行し、ほかのキーで閉じる。
+        if self.menu {
+            self.menu = false;
+            if let KeyCode::Char(c) = k.code
+                && let Some(b) = self.button_for_key(c)
+                && b != view::Button::More
+            {
+                self.press(b, fx);
+            }
+            return;
+        }
+        // 右ペインにフォーカスがあるときは、Ctrl-O 以外のキーをすべて渡す。
+        if self.focus == Focus::Terminal {
+            if ctrl && k.code == KeyCode::Char('o') {
+                self.focus = Focus::Tree;
+                return;
+            }
+            match self.right {
+                Right::Params => self.params_key(k, fx),
+                Right::Shell => {
+                    let app_cursor = self
+                        .shell
+                        .as_ref()
+                        .is_some_and(|s| s.parser.screen().application_cursor());
+                    if let Some(s) = self.shell.as_mut() {
+                        s.parser.screen_mut().set_scrollback(0);
+                    }
+                    if let Some(bytes) = keys::encode(k, app_cursor) {
+                        fx.push(Effect::ShellWrite(bytes));
+                    }
+                }
+                Right::Console => {
+                    if let (Some(t), Some(bytes)) = (self.selected_target(), keys::encode(k, false))
+                    {
+                        self.log_scroll = 0;
+                        self.page_scroll = 0;
+                        fx.push(Effect::Session(Request::Input {
+                            name: t,
+                            data: String::from_utf8_lossy(&bytes).into_owned(),
+                        }));
+                    }
+                }
+                Right::Target | Right::Help | Right::Branches => self.focus = Focus::Tree,
+            }
+            return;
+        }
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            fx.push(Effect::Quit);
+            return;
+        }
+        match k.code {
+            KeyCode::Char('q') => {
+                self.quit = true;
+                fx.push(Effect::Quit);
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = if self.focus == Focus::Tree && !self.notices.is_empty() {
+                    Focus::Notices
+                } else {
+                    Focus::Tree
+                };
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Char('j' | 'k' | 'c')
+                if self.focus == Focus::Notices =>
+            {
+                self.notice_key(k);
+            }
+            KeyCode::Char('i') => self.start_typing(),
+            KeyCode::Char('e') => match self.definition() {
+                Some(o) => fx.push(Effect::Open(o)),
+                None => self.message = Some("select a job to edit its definition".into()),
+            },
+            KeyCode::Char(c) if view::TABS.iter().any(|t| view::tab_key(*t) == c) => {
+                if let Some(t) = view::TABS.into_iter().find(|t| view::tab_key(*t) == c) {
+                    self.select_tab(t, fx);
+                }
+            }
+            KeyCode::Char(c) if self.button_for_key(c).is_some() => {
+                if let Some(b) = self.button_for_key(c) {
+                    self.press(b, fx);
+                }
+            }
+            _ if self.focus == Focus::Notices => self.notice_key(k),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home => self.move_selection(isize::MIN / 2),
+            KeyCode::End => self.move_selection(isize::MAX / 2),
+            KeyCode::Left => self.set_fold(false),
+            KeyCode::Right => self.set_fold(true),
+            KeyCode::Enter | KeyCode::Char(' ') => self.toggle_fold(),
+            KeyCode::Char('[') => self.scroll_log(5),
+            KeyCode::Char(']') => self.scroll_log(-5),
+            _ => {}
+        }
+    }
+
+    fn notice_key(&mut self, k: KeyEvent) {
+        let n = self.notices.len();
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.notice_selected = self.notice_selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.notice_selected = (self.notice_selected + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Enter => self.open_notice(self.notice_selected),
+            KeyCode::Char('c') => {
+                self.notices.retain(|x| x.input_wait);
+                self.notice_selected = 0;
+                self.notice_scroll = 0;
+                self.focus = Focus::Tree;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_notice(&mut self, idx: usize) {
+        self.notice_selected = idx;
+        let Some(n) = self.notices.get(idx).cloned() else {
+            return;
+        };
+        if let Some(t) = &n.target {
+            self.jump_to(t);
+            if n.input_wait {
+                self.right = Right::Console;
+                self.start_typing();
+            }
+        }
+    }
+
+    /// Console で、選んだジョブの標準入力にキーを送り始める。
+    pub fn start_typing(&mut self) {
+        match self.selected_target() {
+            Some(t) if self.status_of(&t) == JobStatus::Running => {
+                self.right = Right::Console;
+                self.focus = Focus::Terminal;
+                self.log_scroll = 0;
+                self.page_scroll = 0;
+                self.message = Some(format!("typing into {t}; Ctrl-O to stop"));
+            }
+            _ => self.message = Some("select a running job to type into it".into()),
+        }
+    }
+
+    fn set_fold(&mut self, open: bool) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        let rows = self.rows();
+        let Some((_, node)) = rows.iter().find(|(_, n)| n.path == sel) else {
+            return;
+        };
+        if !node.children.is_empty() {
+            let path = node.path.clone();
+            self.folds.insert(path, open);
+        } else if !open && let Some((parent, _)) = sel.rsplit_once('.') {
+            // 子で ← を押したら親へ。
+            self.selected = Some(parent.to_string());
+            self.ensure_visible();
+        }
+    }
+
+    fn toggle_fold(&mut self) {
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        let rows = self.rows();
+        if let Some((_, node)) = rows.iter().find(|(_, n)| n.path == sel)
+            && !node.children.is_empty()
+        {
+            let open = self.expanded(node);
+            self.folds.insert(sel, !open);
+        }
+    }
+
+    /// 右ペインを動かす。`delta` が正なら古い方(上)へ。
+    fn scroll_log(&mut self, delta: isize) {
+        if let Some(total) = self.page_len() {
+            self.page_scroll = self
+                .page_scroll
+                .saturating_add_signed(-delta)
+                .min(total.saturating_sub(1));
+            return;
+        }
+        if self.right == Right::Shell {
+            if let Some(s) = self.shell.as_mut() {
+                let cur = s.parser.screen().scrollback();
+                s.parser
+                    .screen_mut()
+                    .set_scrollback(cur.saturating_add_signed(delta));
+            }
+            return;
+        }
+        // いちばん上までさかのぼったら、ログの先頭が画面の先頭に来るところで止める。
+        let total = self.log_target().map_or(0, |t| self.log_lines(&t).len());
+        let height = usize::from(view::areas(self).right.height.saturating_sub(2));
+        self.log_scroll = self
+            .log_scroll
+            .saturating_add_signed(delta)
+            .min(total.saturating_sub(height));
+    }
+
+    /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
+    pub fn page_len(&self) -> Option<usize> {
+        matches!(self.right, Right::Target | Right::Help | Right::Branches)
+            .then(|| view::page_rows(self).len())
+    }
+
+    fn confirm_run(&mut self, fx: &mut Vec<Effect>) {
+        if let Some(c) = self.confirm.take() {
+            self.message = Some(format!(
+                "starting {} job(s), up to {} at a time",
+                c.will_run, self.run_jobs
+            ));
+            fx.push(Effect::Submit(RunRequest {
+                jobs: Some(self.run_jobs),
+                ..c.request
+            }));
+        }
+    }
+
+    fn confirm_cancel(&mut self) {
+        self.confirm = None;
+        self.message = Some("cancelled".into());
+    }
+
+    fn planned(&mut self, c: Confirm) {
+        if c.will_run == 0 {
+            self.message = Some(format!(
+                "everything is up to date ({} target(s)); F to force a rerun",
+                c.up_to_date
+            ));
+        } else {
+            self.confirm = Some(c);
+        }
+    }
+
+    /// 最新でないジョブを確かめ直す(実行中と、確かめている最中は何もしない)。
+    pub fn check_outdated(&mut self, fx: &mut Vec<Effect>) {
+        if !self.running && !self.checking {
+            self.checking = true;
+            fx.push(Effect::CheckOutdated);
+        }
+    }
+
+    /// 今実行したら動くなら、その理由(実行中は出さない)。
+    pub fn outdated_reason(&self, name: &str) -> Option<&str> {
+        if self.running {
+            return None;
+        }
+        self.outdated.get(name).map(String::as_str)
+    }
+
+    /// ジョブが最後に実際に動いたとき: (開始時刻, 所要時間)。今回の実行や履歴に実行の記録があれば
+    /// それを、なければ(前回の結果をそのまま使っているなら)前回成功したときの記録を使う。
+    pub fn ran(&self, name: &str) -> Option<(u64, Option<u64>)> {
+        match self.start_ms.get(name) {
+            Some(s) => Some((*s, self.took_ms.get(name).copied())),
+            None => self.last_ran.get(name).map(|(s, d)| (*s, Some(*d))),
+        }
+    }
+
+    /// 選んでいるジョブを定義している場所(Flowfile などの行)。
+    pub fn definition(&self) -> Option<Open> {
+        let t = self.targets.get(self.selected.as_deref()?)?;
+        let l = t.location.as_ref()?;
+        Some(Open::Edit {
+            file: l.file.clone(),
+            line: Some(l.line),
+        })
+    }
+
+    fn button_for_key(&self, c: char) -> Option<Button> {
+        Button::ALL.into_iter().find(|b| b.key() == c)
+    }
+
+    pub fn press(&mut self, b: Button, fx: &mut Vec<Effect>) {
+        match b {
+            Button::Run => {
+                let targets: Vec<String> = self.selected.clone().into_iter().collect();
+                fx.push(Effect::Plan(RunRequest {
+                    targets,
+                    ..RunRequest::default()
+                }));
+            }
+            Button::RunAll => fx.push(Effect::Plan(RunRequest::default())),
+            Button::ForceRerun => match self.selected.clone() {
+                // 選んだターゲット(グループなら配下)を、最新でもやり直す。依存先は普通に判定する。
+                Some(sel) => fx.push(Effect::Plan(RunRequest {
+                    targets: vec![sel],
+                    force: true,
+                    ..RunRequest::default()
+                })),
+                None => self.message = Some("select what to rerun".into()),
+            },
+            Button::RerunFailed => {
+                let failed: Vec<String> = self
+                    .status
+                    .iter()
+                    .filter(|(_, s)| matches!(s, JobStatus::Failed | JobStatus::Cancelled))
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| self.infos.iter().any(|i| &i.name == n && i.has_run))
+                    .collect();
+                if failed.is_empty() {
+                    self.message = Some("nothing has failed".into());
+                } else {
+                    fx.push(Effect::Plan(RunRequest {
+                        targets: failed,
+                        ..RunRequest::default()
+                    }));
+                }
+            }
+            Button::StopJob => match self.selected_target() {
+                Some(t) if self.status_of(&t) == JobStatus::Running => {
+                    self.message = Some(format!("stopping {t}"));
+                    fx.push(Effect::Session(Request::StopJob { name: t }));
+                }
+                _ => self.message = Some("select a running job to stop it".into()),
+            },
+            Button::StopAll => {
+                self.message = Some("stopping the run".into());
+                fx.push(Effect::Session(Request::Stop));
+            }
+            Button::More => self.menu = true,
+            Button::Accept => match self.selected.clone() {
+                Some(s) => fx.push(Effect::Accept(s)),
+                None => self.message = Some("select a job or a namespace to accept".into()),
+            },
+            Button::Reload => {
+                self.message = Some("reloading…".into());
+                fx.push(Effect::Reload);
+            }
+            Button::Quit => {
+                self.quit = true;
+                fx.push(Effect::Quit);
+            }
+        }
+    }
+
+    fn reset_params_view(&mut self) {
+        self.param_selected = 0;
+        self.param_scroll = 0;
+        self.editing = None;
+    }
+
+    /// Params タブに見せる値(`params` の添字)。
+    ///
+    /// - ジョブを選んでいれば、そのジョブが使う変数と引数、効いている Template の既定値
+    /// - namespace を選んでいれば、その中で定義された値
+    /// - 何も選んでいないか「すべて」なら全部
+    pub fn visible_params(&self) -> Vec<usize> {
+        use fm_lang::params::ParamKind;
+        let all = 0..self.params.len();
+        let Some(sel) = self.selected.as_deref().filter(|_| !self.params_all) else {
+            return all.collect();
+        };
+        if let Some(t) = self.targets.get(sel) {
+            let uses: HashSet<&str> = t.uses.iter().map(String::as_str).collect();
+            return all
+                .filter(|&i| {
+                    let p = &self.params[i];
+                    match p.kind {
+                        ParamKind::Variable | ParamKind::Argument => {
+                            uses.contains(p.label.as_str())
+                        }
+                        ParamKind::Default => {
+                            let mine = format!("{sel}.{}", p.key);
+                            let overridden = self
+                                .params
+                                .iter()
+                                .any(|q| q.kind == ParamKind::Argument && q.label == mine);
+                            t.template
+                                .as_deref()
+                                .is_some_and(|tp| p.label == format!("{tp}.{}", p.key))
+                                && uses.contains(mine.as_str())
+                                && !overridden
+                        }
+                    }
+                })
+                .collect();
+        }
+        let prefix = format!("{sel}.");
+        all.filter(|&i| self.params[i].label.starts_with(&prefix))
+            .collect()
+    }
+
+    /// Params タブのキー。編集中は文字を受け取り、Enter で確定、Esc で取り消す。
+    fn params_key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
+        if let Some(buf) = self.editing.as_mut() {
+            match k.code {
+                KeyCode::Enter => {
+                    let value = buf.clone();
+                    self.editing = None;
+                    let visible = self.visible_params();
+                    if let Some(p) = visible
+                        .get(self.param_selected)
+                        .and_then(|&i| self.params.get(i))
+                        .cloned()
+                    {
+                        fx.push(Effect::SetParam { param: p, value });
+                    }
+                }
+                KeyCode::Esc => self.editing = None,
+                KeyCode::Tab | KeyCode::BackTab => {
+                    // enum なら、候補を順に切り替える。
+                    let visible = self.visible_params();
+                    if let Some(choices) = visible
+                        .get(self.param_selected)
+                        .and_then(|&i| self.params.get(i))
+                        .and_then(|p| p.ty.choices())
+                        .filter(|c| !c.is_empty())
+                        .map(<[String]>::to_vec)
+                    {
+                        let n = choices.len();
+                        let now = self.editing.clone().unwrap_or_default();
+                        let cur = choices.iter().position(|c| *c == now);
+                        let next = match (cur, k.code == KeyCode::BackTab) {
+                            (Some(i), false) => (i + 1) % n,
+                            (Some(i), true) => (i + n - 1) % n,
+                            (None, _) => 0,
+                        };
+                        if let Some(b) = self.editing.as_mut() {
+                            *b = choices[next].clone();
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
+                _ => {}
+            }
+            return;
+        }
+        let visible = self.visible_params();
+        let n = visible.len();
+        match k.code {
+            KeyCode::Char('a') => {
+                self.params_all = !self.params_all;
+                self.reset_params_view();
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.param_selected = self.param_selected.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.param_selected = (self.param_selected + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(p) = visible
+                    .get(self.param_selected)
+                    .and_then(|&i| self.params.get(i))
+                {
+                    self.editing = Some(p.value.clone());
+                }
+            }
+            KeyCode::Esc => self.focus = Focus::Tree,
+            _ => {}
+        }
+        // 枠・表の見出し 2 行・下の全文 1 行を除いた高さ。
+        let height = usize::from(view::areas(self).right.height.saturating_sub(5)).max(1);
+        if self.param_selected < self.param_scroll {
+            self.param_scroll = self.param_selected;
+        } else if self.param_selected >= self.param_scroll + height {
+            self.param_scroll = self.param_selected + 1 - height;
+        }
+    }
+
+    /// 右ペインのタブを切り替える。
+    pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
+        match tab {
+            Right::Console | Right::Target | Right::Help => {
+                self.right = tab;
+                self.focus = Focus::Tree;
+                self.log_scroll = 0;
+                self.page_scroll = 0;
+            }
+            Right::Branches => {
+                self.right = tab;
+                self.focus = Focus::Tree;
+                self.page_scroll = 0;
+                fx.push(Effect::LoadBranches);
+            }
+            Right::Params => {
+                self.right = Right::Params;
+                self.focus = Focus::Terminal;
+                self.editing = None;
+                fx.push(Effect::LoadParams);
+                self.message = Some("↑↓ select, Enter edit, Ctrl-O leave".into());
+            }
+            Right::Shell => {
+                self.right = Right::Shell;
+                self.focus = Focus::Terminal;
+                if self.shell.is_none() {
+                    let r = view::areas(self).right;
+                    fx.push(Effect::SpawnShell {
+                        rows: r.height.saturating_sub(2),
+                        cols: r.width.saturating_sub(2),
+                    });
+                }
+                self.message = Some("shell; Ctrl-O to leave".into());
+            }
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent, fx: &mut Vec<Effect>) {
+        let a: Areas = view::areas(self);
+        let (x, y) = (m.column, m.row);
+        let inside = |r: ratatui::layout::Rect| {
+            x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+        };
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(l) = view::confirm_layout(self) {
+                    // 確認の窓: ボタンだけが効く(外をクリックしても閉じない)。
+                    if inside(l.run) {
+                        self.confirm_run(fx);
+                    } else if inside(l.cancel) {
+                        self.confirm_cancel();
+                    } else if inside(l.plus) {
+                        self.run_jobs = (self.run_jobs + 1).min(1024);
+                    } else if inside(l.minus) {
+                        self.run_jobs = self.run_jobs.saturating_sub(1).max(1);
+                    }
+                    return;
+                }
+                if self.menu {
+                    // メニューの中ならそのコマンド、外なら閉じるだけ。
+                    self.menu = false;
+                    if inside(view::menu_area(self))
+                        && let Some(b) = view::menu_item_at(self, y)
+                    {
+                        self.press(b, fx);
+                    }
+                    return;
+                }
+                if x == a.divider && y < a.bar.y {
+                    self.dragging = true;
+                } else if inside(a.bar) {
+                    if let Some(b) = view::button_at(self, x) {
+                        self.press(b, fx);
+                    }
+                } else if inside(a.tabs) {
+                    if let Some(t) = view::tab_at(self, x) {
+                        self.select_tab(t, fx);
+                    }
+                } else if inside(a.tree) {
+                    self.focus = Focus::Tree;
+                    // 枠と表の見出しの下が、見えている先頭の行。
+                    let first = a.tree.y + 1 + view::TREE_HEADER;
+                    if y < first {
+                        return;
+                    }
+                    let row = usize::from(y - first) + self.tree_scroll;
+                    let rows: Vec<(usize, String, bool)> = self
+                        .rows()
+                        .iter()
+                        .map(|(d, n)| (*d, n.path.clone(), !n.children.is_empty()))
+                        .collect();
+                    if let Some((_, path, group)) = rows.get(row).cloned() {
+                        let same = self.selected.as_deref() == Some(path.as_str());
+                        self.selected = Some(path);
+                        self.log_scroll = 0;
+                        self.page_scroll = 0;
+                        if !same {
+                            self.reset_params_view();
+                        }
+                        if group && same {
+                            self.toggle_fold();
+                        }
+                    }
+                } else if inside(a.notices) {
+                    let row = usize::from(y.saturating_sub(a.notices.y + 1)) + self.notice_scroll;
+                    if row < self.notices.len() {
+                        self.open_notice(row);
+                    }
+                } else if inside(a.right) {
+                    match self.right {
+                        Right::Console => self.start_typing(),
+                        Right::Shell => self.focus = Focus::Terminal,
+                        Right::Params => {
+                            self.focus = Focus::Terminal;
+                            // 枠(1 行)と表の見出し(2 行)の下が、見えている先頭の行。
+                            let first = a.right.y + 3;
+                            if y >= first {
+                                let row = usize::from(y - first) + self.param_scroll;
+                                if let Some(p) = self
+                                    .visible_params()
+                                    .get(row)
+                                    .and_then(|&i| self.params.get(i))
+                                {
+                                    // クリックした行を、そのまま編集する。
+                                    self.param_selected = row;
+                                    self.editing = Some(p.value.clone());
+                                }
+                            }
+                        }
+                        Right::Target | Right::Branches => {
+                            // 行に結びついた操作(ファイルを開く・ブランチの操作)をする。
+                            let row =
+                                usize::from(y.saturating_sub(a.right.y + 1)) + self.page_scroll;
+                            if let Some((_, Some(e))) = view::page_rows(self).into_iter().nth(row) {
+                                fx.push(e);
+                            }
+                        }
+                        Right::Help => {}
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                self.left_width =
+                    x.clamp(view::MIN_LEFT, self.size.0.saturating_sub(view::MIN_RIGHT));
+                let r = view::areas(self).right;
+                fx.push(Effect::ShellResize {
+                    rows: r.height.saturating_sub(2),
+                    cols: r.width.saturating_sub(2),
+                });
+            }
+            MouseEventKind::Up(_) => self.dragging = false,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let delta: isize = if m.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                if inside(a.tree) {
+                    let max = self.rows().len().saturating_sub(1);
+                    self.tree_scroll = self.tree_scroll.saturating_add_signed(delta).min(max);
+                } else if inside(a.notices) {
+                    let max = self.notices.len().saturating_sub(1);
+                    self.notice_scroll = self.notice_scroll.saturating_add_signed(delta).min(max);
+                } else if inside(a.right) {
+                    self.scroll_log(-delta);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 表示用に、端末の制御文字(色・カーソル移動)を取り除く。`\r` で上書きされる進捗表示は最後の部分を残す。
+pub fn strip_ansi(s: &str) -> String {
+    let s = s.rsplit('\r').find(|p| !p.is_empty()).unwrap_or("");
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\t' {
+            out.push_str("    ");
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::AppEvent;
+    use fm_engine::session::Envelope;
+
+    fn info(name: &str, order: usize, deps: &[&str]) -> TargetInfo {
+        TargetInfo {
+            name: name.into(),
+            parent: None,
+            deps: deps.iter().map(|s| s.to_string()).collect(),
+            order,
+            managed: false,
+            has_run: true,
+        }
+    }
+
+    fn app() -> App {
+        App::new(
+            vec![
+                info("rtl.a", 0, &[]),
+                info("rtl.b", 1, &[]),
+                info("cpu.alu", 2, &["rtl.a"]),
+            ],
+            0,
+        )
+    }
+
+    fn run(event: Event) -> AppEvent {
+        AppEvent::Notice(Envelope {
+            ticket: Some(1),
+            event: SessionNotice::Run { event },
+        })
+    }
+
+    fn key(c: KeyCode) -> AppEvent {
+        AppEvent::Term(TermEvent::Key(KeyEvent::new(c, KeyModifiers::NONE)))
+    }
+
+    fn finished(name: &str, status: JobStatus) -> AppEvent {
+        run(Event::JobFinished {
+            name: name.into(),
+            status,
+            at_ms: 0,
+            duration_ms: 1000,
+            exit_code: Some(0),
+            reason: Some("exit code 1".into()),
+        })
+    }
+
+    #[test]
+    fn finished_groups_fold_and_failures_become_notices() {
+        let mut a = app();
+        a.update(finished("rtl.a", JobStatus::Ok));
+        a.update(finished("rtl.b", JobStatus::Ok));
+        a.update(finished("cpu.alu", JobStatus::Failed));
+        let paths: Vec<String> = a.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        // 最上位の階層は、全部成功しても畳まない。
+        assert_eq!(paths, vec!["rtl", "rtl.a", "rtl.b", "cpu", "cpu.alu"]);
+
+        // それより下の階層は、全部成功したら畳む。失敗があれば開いたまま。
+        let mut b = App::new(
+            vec![
+                info("top.rtl.a", 0, &[]),
+                info("top.rtl.b", 1, &[]),
+                info("top.cpu.alu", 2, &[]),
+            ],
+            0,
+        );
+        b.update(finished("top.rtl.a", JobStatus::Ok));
+        b.update(finished("top.rtl.b", JobStatus::Ok));
+        b.update(finished("top.cpu.alu", JobStatus::Failed));
+        let paths: Vec<String> = b.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        assert_eq!(paths, vec!["top", "top.rtl", "top.cpu", "top.cpu.alu"]);
+        assert_eq!(a.notices.len(), 1);
+        assert_eq!(a.notices[0].target.as_deref(), Some("cpu.alu"));
+    }
+
+    #[test]
+    fn clicking_a_notice_jumps_to_its_job() {
+        let mut a = app();
+        a.update(finished("rtl.a", JobStatus::Ok));
+        a.update(finished("rtl.b", JobStatus::Ok));
+        a.notify(Level::Warning, Some("rtl.b".into()), "look".into());
+        a.selected = Some("cpu.alu".into());
+        let notices = view::areas(&a).notices;
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: notices.x + 2,
+            row: notices.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.update(AppEvent::Term(TermEvent::Mouse(click)));
+        assert_eq!(a.selected.as_deref(), Some("rtl.b"));
+        // 畳まれていた rtl が開いている。
+        assert!(a.rows().iter().any(|(_, n)| n.path == "rtl.b"));
+    }
+
+    #[test]
+    fn input_mode_sends_keys_to_the_job() {
+        let mut a = app();
+        a.update(run(Event::JobStarted {
+            name: "cpu.alu".into(),
+            at_ms: 0,
+        }));
+        a.update(run(Event::InputWait {
+            name: "cpu.alu".into(),
+            waiting: true,
+            detail: "sh".into(),
+        }));
+        assert!(a.notices[0].input_wait);
+        a.selected = Some("cpu.alu".into());
+        a.update(key(KeyCode::Char('i')));
+        assert_eq!(a.focus, Focus::Terminal);
+        let fx = a.update(key(KeyCode::Char('y')));
+        assert_eq!(
+            fx,
+            vec![Effect::Session(Request::Input {
+                name: "cpu.alu".into(),
+                data: "y".into()
+            })]
+        );
+        // q もジョブへの入力になる(TUI は終了しない)。
+        let fx = a.update(key(KeyCode::Char('q')));
+        assert!(
+            !a.quit
+                && matches!(&fx[0], Effect::Session(Request::Input { data, .. }) if data == "q")
+        );
+        a.update(run(Event::InputWait {
+            name: "cpu.alu".into(),
+            waiting: false,
+            detail: String::new(),
+        }));
+        assert!(a.notices.is_empty());
+        let ctrl_o = AppEvent::Term(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        a.update(ctrl_o);
+        assert_eq!(a.focus, Focus::Tree);
+    }
+
+    #[test]
+    fn run_asks_for_confirmation() {
+        let mut a = app();
+        a.selected = Some("cpu".into());
+        let fx = a.update(key(KeyCode::Char('r')));
+        assert_eq!(
+            fx,
+            vec![Effect::Plan(RunRequest {
+                targets: vec!["cpu".into()],
+                ..RunRequest::default()
+            })]
+        );
+        let c = Confirm {
+            request: RunRequest::default(),
+            will_run: 2,
+            up_to_date: 1,
+            ..Confirm::default()
+        };
+        a.update(AppEvent::Planned(Ok(c)));
+        // 確認の窓で、同時実行数を変えられる。
+        a.run_jobs = 4;
+        a.update(key(KeyCode::Char('+')));
+        assert!(a.confirm.is_some());
+        let fx = a.update(key(KeyCode::Char('y')));
+        assert_eq!(
+            fx,
+            vec![Effect::Submit(RunRequest {
+                jobs: Some(5),
+                ..RunRequest::default()
+            })]
+        );
+
+        // Force rerun は、選んだものを最新でもやり直す依頼になる。
+        let fx = a.update(key(KeyCode::Char('F')));
+        assert_eq!(
+            fx,
+            vec![Effect::Plan(RunRequest {
+                targets: vec!["cpu".into()],
+                force: true,
+                ..RunRequest::default()
+            })]
+        );
+    }
+
+    #[test]
+    fn tabs_are_separate_from_commands() {
+        let mut a = app();
+        a.selected = Some("cpu.alu".into());
+        a.update(key(KeyCode::Char('d')));
+        assert_eq!(a.right, Right::Target);
+        let tabs = view::areas(&a).tabs;
+        let mut x = tabs.x;
+        while view::tab_at(&a, x) != Some(Right::Console) {
+            x += 1;
+        }
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: tabs.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        a.update(AppEvent::Term(TermEvent::Mouse(click)));
+        assert_eq!(a.right, Right::Console);
+    }
+
+    #[test]
+    fn params_tab_edits_a_value() {
+        let mut a = app();
+        let fx = a.update(key(KeyCode::Char('p')));
+        assert_eq!(fx, vec![Effect::LoadParams]);
+        assert_eq!(a.focus, Focus::Terminal);
+        let p = fm_lang::params::Param {
+            kind: fm_lang::params::ParamKind::Variable,
+            label: "chip.freq".into(),
+            file: "Flowfile".into(),
+            line: 2,
+            key: "freq".into(),
+            value: "500".into(),
+            ty: fm_lang::types::Ty::Int {
+                min: None,
+                max: None,
+            },
+        };
+        a.params = vec![p.clone()];
+        a.params_all = true;
+        a.update(key(KeyCode::Enter));
+        assert_eq!(a.editing.as_deref(), Some("500"));
+        a.update(key(KeyCode::Backspace));
+        a.update(key(KeyCode::Backspace));
+        a.update(key(KeyCode::Backspace));
+        for c in "600".chars() {
+            a.update(key(KeyCode::Char(c)));
+        }
+        let fx = a.update(key(KeyCode::Enter));
+        assert_eq!(
+            fx,
+            vec![Effect::SetParam {
+                param: p,
+                value: "600".into()
+            }]
+        );
+        assert!(a.editing.is_none());
+    }
+
+    #[test]
+    fn params_follow_the_selected_job() {
+        use fm_lang::params::{Param, ParamKind};
+        let mut a = app();
+        let p = |kind, label: &str, key: &str| Param {
+            kind,
+            label: label.into(),
+            file: "Flowfile".into(),
+            line: 1,
+            key: key.into(),
+            value: "v".into(),
+            ty: fm_lang::types::Ty::Str,
+        };
+        a.params = vec![
+            p(ParamKind::Variable, "cpu.freq", "freq"),
+            p(ParamKind::Variable, "rtl.width", "width"),
+            p(ParamKind::Default, "lib.synth.effort", "effort"),
+            p(ParamKind::Default, "lib.synth.module", "module"),
+            p(ParamKind::Argument, "cpu.alu.module", "module"),
+        ];
+        let mut t = fm_graph::Target::new("cpu.alu");
+        t.template = Some("lib.synth".into());
+        t.uses = vec![
+            "cpu.freq".into(),
+            "cpu.alu.module".into(),
+            "cpu.alu.effort".into(),
+        ];
+        a.targets.insert("cpu.alu".into(), t);
+        a.selected = Some("cpu.alu".into());
+        let labels = |a: &App| -> Vec<String> {
+            a.visible_params()
+                .iter()
+                .map(|&i| a.params[i].label.clone())
+                .collect()
+        };
+        // 使う変数・自分の引数・引数で上書きされていない既定値だけ。
+        assert_eq!(
+            labels(&a),
+            vec!["cpu.freq", "lib.synth.effort", "cpu.alu.module"]
+        );
+        a.selected = Some("rtl".into());
+        assert_eq!(labels(&a), vec!["rtl.width"]);
+        a.params_all = true;
+        assert_eq!(labels(&a).len(), 5);
+    }
+
+    #[test]
+    fn clicking_a_params_row_selects_that_row() {
+        use fm_lang::params::{Param, ParamKind};
+        let mut a = app();
+        a.params_all = true;
+        a.params = (0..5)
+            .map(|i| Param {
+                kind: ParamKind::Variable,
+                label: format!("v{i}"),
+                file: "Flowfile".into(),
+                line: i + 1,
+                key: format!("v{i}"),
+                value: "x".into(),
+                ty: fm_lang::types::Ty::Str,
+            })
+            .collect();
+        a.right = Right::Params;
+        let right = view::areas(&a).right;
+        let click = |row: u16| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 5,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        // 描画では、枠の下に見出し 2 行があり、その下から各行が並ぶ。
+        // クリックした行が選ばれ、そのまま編集が始まる。
+        a.update(click(right.y + 3 + 2));
+        assert_eq!(a.param_selected, 2);
+        assert_eq!(a.editing.as_deref(), Some("x"));
+        a.update(click(right.y + 3));
+        assert_eq!(a.param_selected, 0);
+        // 見出しをクリックしても選び直さない。
+        a.update(click(right.y + 1));
+        assert_eq!(a.param_selected, 0);
+    }
+
+    #[test]
+    fn enum_values_are_picked_with_tab() {
+        use fm_lang::params::{Param, ParamKind};
+        let mut a = app();
+        a.params_all = true;
+        a.right = Right::Params;
+        a.focus = Focus::Terminal;
+        a.params = vec![Param {
+            kind: ParamKind::Default,
+            label: "lib.synth.effort".into(),
+            file: "Flowfile".into(),
+            line: 1,
+            key: "effort".into(),
+            value: "medium".into(),
+            ty: fm_lang::types::Ty::parse("Enum(low, medium, high)").unwrap(),
+        }];
+        a.update(key(KeyCode::Enter));
+        assert_eq!(a.editing.as_deref(), Some("medium"));
+        a.update(key(KeyCode::Tab));
+        assert_eq!(a.editing.as_deref(), Some("high"));
+        a.update(key(KeyCode::Tab));
+        assert_eq!(a.editing.as_deref(), Some("low"));
+        a.update(key(KeyCode::BackTab));
+        assert_eq!(a.editing.as_deref(), Some("high"));
+        let fx = a.update(key(KeyCode::Enter));
+        assert!(
+            matches!(&fx[..], [Effect::SetParam { value, .. }] if value == "high"),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn job_detail_scrolls_even_without_a_log() {
+        let mut a = app();
+        let mut t = fm_graph::Target::new("cpu.alu");
+        t.inputs = (0..200)
+            .map(|i| (format!("in{i}"), format!("rtl/f{i}.v")))
+            .collect();
+        a.targets.insert("cpu.alu".into(), t);
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Target;
+        let right = view::areas(&a).right;
+        let wheel = |kind| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind,
+                column: right.x + 5,
+                row: right.y + 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        // ホイールを下へ回すと、下の行が見えてくる(ログがなくても)。
+        a.update(wheel(MouseEventKind::ScrollDown));
+        assert_eq!(a.page_scroll, 3);
+        a.update(key(KeyCode::Char(']')));
+        assert_eq!(a.page_scroll, 8);
+        a.update(key(KeyCode::Char('[')));
+        a.update(wheel(MouseEventKind::ScrollUp));
+        assert_eq!(a.page_scroll, 0);
+        // 最後の行より先へは行かない。
+        for _ in 0..100 {
+            a.update(key(KeyCode::Char(']')));
+        }
+        assert_eq!(a.page_scroll, a.page_len().unwrap() - 1);
+        // 選び直すと先頭に戻る。
+        a.jump_to("cpu.alu");
+        assert_eq!(a.page_scroll, 0);
+    }
+
+    #[test]
+    fn job_detail_opens_inputs_outputs_and_the_definition() {
+        let mut a = app();
+        let mut t = fm_graph::Target::new("cpu.alu");
+        t.location = Some(fm_graph::Location {
+            file: "Flowfile".into(),
+            line: 12,
+        });
+        t.inputs = vec![("src".into(), "src/alu.c".into())];
+        t.outputs = vec![("bin".into(), "build/alu".into())];
+        a.targets.insert("cpu.alu".into(), t);
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Target;
+        let right = view::areas(&a).right;
+        let rows = view::page_rows(&a);
+        let row_of = |text: &str| {
+            rows.iter()
+                .position(|(l, _)| l.to_string().contains(text))
+                .unwrap_or_else(|| panic!("no row with {text}"))
+        };
+        let click = |row: usize| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 5,
+                row: right.y + 1 + u16::try_from(row).unwrap(),
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let edit_def = Effect::Open(Open::Edit {
+            file: "Flowfile".into(),
+            line: Some(12),
+        });
+        assert_eq!(
+            a.update(click(row_of("defined at"))),
+            vec![edit_def.clone()]
+        );
+        assert_eq!(
+            a.update(click(row_of("src/alu.c"))),
+            vec![Effect::Open(Open::Edit {
+                file: "src/alu.c".into(),
+                line: None
+            })]
+        );
+        assert_eq!(
+            a.update(click(row_of("build/alu"))),
+            vec![Effect::Open(Open::View {
+                file: "build/alu".into()
+            })]
+        );
+        // 見出しなど、開くものがない行は何もしない。
+        assert!(a.update(click(0)).is_empty());
+        assert_eq!(a.update(key(KeyCode::Char('e'))), vec![edit_def]);
+    }
+
+    #[test]
+    fn more_menu_holds_the_other_commands() {
+        let mut a = app();
+        // 下の列には、よく使うものと More だけ。
+        assert!(!view::Button::BAR.contains(&view::Button::RunAll));
+        assert!(a.update(key(KeyCode::Char('m'))).is_empty());
+        assert!(a.menu);
+        // メニューの中でキーを押すと、閉じてそのコマンドを実行する。
+        let fx = a.update(key(KeyCode::Char('a')));
+        assert!(!a.menu);
+        assert_eq!(fx, vec![Effect::Plan(RunRequest::default())]);
+        // ほかのキーは閉じるだけ。
+        a.update(key(KeyCode::Char('m')));
+        assert!(a.update(key(KeyCode::Esc)).is_empty());
+        assert!(!a.menu);
+        // クリックでも選べる。
+        a.update(key(KeyCode::Char('m')));
+        let r = view::menu_area(&a);
+        let row = view::Button::MENU
+            .iter()
+            .position(|b| *b == view::Button::RunAll)
+            .unwrap();
+        let fx = a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 3,
+            row: r.y + 1 + u16::try_from(row).unwrap(),
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert_eq!(fx, vec![Effect::Plan(RunRequest::default())]);
+        // メニューを開かなくても、キーはそのまま効く。
+        a.confirm = None;
+        assert_eq!(
+            a.update(key(KeyCode::Char('a'))),
+            vec![Effect::Plan(RunRequest::default())]
+        );
+    }
+
+    #[test]
+    fn changed_jobs_are_marked_until_they_run() {
+        let mut a = app();
+        // 確かめ始めると、終わるまで重ねて頼まない。
+        let mut fx = Vec::new();
+        a.check_outdated(&mut fx);
+        a.check_outdated(&mut fx);
+        assert_eq!(fx, vec![Effect::CheckOutdated]);
+        let map: BTreeMap<String, String> =
+            [("cpu.alu".to_string(), "input rtl/a.v changed".to_string())].into();
+        a.update(AppEvent::Checked(Ok(Checked {
+            outdated: map,
+            last_ran: [("rtl.a".to_string(), (1_000, 2_000))].into(),
+        })));
+        // 前回の結果をそのまま使うジョブは、前回成功したときの時刻と所要時間を出す。
+        assert_eq!(a.ran("rtl.a"), Some((1_000, Some(2_000))));
+        assert_eq!(a.ran("rtl.b"), None);
+        assert!(!a.checking);
+        assert_eq!(a.outdated_reason("cpu.alu"), Some("input rtl/a.v changed"));
+        // 実行中は出さず、終わったら確かめ直す。
+        a.running = true;
+        assert_eq!(a.outdated_reason("cpu.alu"), None);
+        let fx = a.update(run(Event::RunFinished {
+            ok: true,
+            at_ms: 0,
+            counts: Default::default(),
+        }));
+        assert!(fx.contains(&Effect::CheckOutdated), "{fx:?}");
+        // 時間では確かめ直さない。R(Reload)で読み直す。
+        let mut a = app();
+        for _ in 0..100 {
+            assert!(a.update(AppEvent::Tick).is_empty());
+        }
+        assert_eq!(a.update(key(KeyCode::Char('R'))), vec![Effect::Reload]);
+        // 実行前の計画でも、調べたジョブの ↻ を新しくする。
+        a.outdated.insert("rtl.a".into(), "old".into());
+        a.update(AppEvent::Planned(Ok(Confirm {
+            will_run: 1,
+            checked: vec!["rtl.a".into(), "cpu.alu".into()],
+            changed: [("cpu.alu".to_string(), "input changed".to_string())].into(),
+            ..Confirm::default()
+        })));
+        assert_eq!(a.outdated_reason("rtl.a"), None);
+        assert_eq!(a.outdated_reason("cpu.alu"), Some("input changed"));
+    }
+
+    #[test]
+    fn confirm_buttons_can_be_clicked() {
+        let mut a = app();
+        a.run_jobs = 4;
+        a.confirm = Some(Confirm {
+            will_run: 1,
+            ..Confirm::default()
+        });
+        let click = |r: ratatui::layout::Rect| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x + 1,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let l = view::confirm_layout(&a).unwrap();
+        a.update(click(l.plus));
+        a.update(click(l.plus));
+        a.update(click(l.minus));
+        assert_eq!(a.run_jobs, 5);
+        // 窓の中の、ボタンでないところを押しても閉じない。
+        a.update(click(l.area));
+        assert!(a.confirm.is_some());
+        let fx = a.update(click(l.run));
+        assert_eq!(
+            fx,
+            vec![Effect::Submit(RunRequest {
+                jobs: Some(5),
+                ..RunRequest::default()
+            })]
+        );
+        a.confirm = Some(Confirm::default());
+        let l = view::confirm_layout(&a).unwrap();
+        assert!(a.update(click(l.cancel)).is_empty());
+        assert!(a.confirm.is_none());
+    }
+
+    #[test]
+    fn clicking_a_job_row_below_the_table_header() {
+        let mut a = app();
+        let tree = view::areas(&a).tree;
+        let click = |row: u16| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tree.x + 6,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let first = tree.y + 1 + view::TREE_HEADER;
+        let rows: Vec<String> = a.rows().iter().map(|(_, n)| n.path.clone()).collect();
+        a.update(click(first + 1));
+        assert_eq!(a.selected.as_deref(), Some(rows[1].as_str()));
+        // 見出しを押しても選び直さない。
+        a.update(click(tree.y + 1));
+        assert_eq!(a.selected.as_deref(), Some(rows[1].as_str()));
+    }
+
+    #[test]
+    fn failure_wins_over_changed_in_one_display_state() {
+        let mut a = app();
+        let changed: BTreeMap<String, String> = ["rtl.a", "rtl.b", "cpu.alu"]
+            .into_iter()
+            .map(|n| (n.to_string(), "input changed".to_string()))
+            .collect();
+        a.outdated = changed;
+        a.status.insert("rtl.a".into(), JobStatus::Failed);
+        a.status.insert("rtl.b".into(), JobStatus::Ok);
+        // 失敗は「変わった」より優先。「変わった」は前回成功したものだけ。
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::Failed));
+        assert_eq!(a.shown("rtl.b"), Shown::Changed);
+        assert_eq!(a.shown("cpu.alu"), Shown::Unknown);
+        // 階層のまとめも同じ状態から決まる(失敗がいちばん目立つ)。
+        let rtl = a.nodes.iter().find(|n| n.path == "rtl").unwrap().clone();
+        assert_eq!(a.summary(&rtl).2, Shown::Status(JobStatus::Failed));
+        a.status.insert("rtl.a".into(), JobStatus::UpToDate);
+        a.outdated.remove("rtl.a");
+        assert_eq!(a.summary(&rtl).2, Shown::Changed);
+        // 入力待ちは何より優先。
+        a.waiting_input.insert("rtl.b".into());
+        assert_eq!(a.shown("rtl.b"), Shown::Input);
+        assert_eq!(a.summary(&rtl).2, Shown::Input);
+    }
+
+    #[test]
+    fn branch_buttons_do_what_they_say() {
+        use fm_engine::merge::{Change, ChangeKind, Status};
+        let mut a = app();
+        a.right = Right::Branches;
+        let row = |conflict| BranchRow {
+            name: "dev".into(),
+            owner: "me".into(),
+            scope: "stats".into(),
+            status: Status::Pending,
+            message: "faster".into(),
+            asked_ms: Some(0),
+            changes: vec![Change {
+                path: "stats/main.c".into(),
+                kind: ChangeKind::Modified,
+                conflict,
+                outside_scope: false,
+            }],
+        };
+        a.branches = vec![row(false)];
+        let right = view::areas(&a).right;
+        let click_on = |a: &mut App, text: &str| {
+            let rows = view::page_rows(a);
+            let i = rows
+                .iter()
+                .position(|(l, _)| l.to_string().contains(text))
+                .unwrap_or_else(|| panic!("no row with {text}"));
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: right.x + 4,
+                row: right.y + 1 + u16::try_from(i).unwrap(),
+                modifiers: KeyModifiers::NONE,
+            })))
+        };
+        assert_eq!(
+            click_on(&mut a, "Open this branch"),
+            vec![Effect::SwitchBranch("dev".into())]
+        );
+        assert_eq!(
+            click_on(&mut a, "Accept (1 file(s))"),
+            vec![Effect::MergeAccept {
+                name: "dev".into(),
+                overwrite: false
+            }]
+        );
+        assert_eq!(
+            click_on(&mut a, "Reject"),
+            vec![Effect::MergeReject("dev".into())]
+        );
+        // 衝突があると、上書きして取り込むボタンになる。
+        a.branches = vec![row(true)];
+        assert_eq!(
+            click_on(&mut a, "overwriting 1 conflicting"),
+            vec![Effect::MergeAccept {
+                name: "dev".into(),
+                overwrite: true
+            }]
+        );
+        // ブランチの中: 依頼と、本体・ほかのブランチへの切り替え。
+        a.branch = Some("dev".into());
+        let mut other = row(false);
+        other.name = "dev2".into();
+        a.branches.push(other);
+        assert_eq!(click_on(&mut a, "Ask the main"), vec![Effect::MergeRequest]);
+        assert_eq!(
+            click_on(&mut a, "main (the main"),
+            vec![Effect::SwitchBranch("main".into())]
+        );
+        assert_eq!(
+            click_on(&mut a, "dev2   ("),
+            vec![Effect::SwitchBranch("dev2".into())]
+        );
+    }
+
+    #[test]
+    fn console_scrolling_stops_at_the_top_and_stays_put() {
+        let mut a = app();
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Console;
+        let out = |a: &mut App, line: &str| {
+            a.update(run(Event::JobOutput {
+                name: "cpu.alu".into(),
+                line: line.into(),
+            }))
+        };
+        for i in 0..300 {
+            out(&mut a, &i.to_string());
+        }
+        let right = view::areas(&a).right;
+        let height = usize::from(right.height - 2);
+        let wheel = |kind| {
+            AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind,
+                column: right.x + 5,
+                row: right.y + 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        // 上へ回し続けても、ログの先頭が画面の先頭に来たところで止まる。
+        for _ in 0..200 {
+            a.update(wheel(MouseEventKind::ScrollUp));
+        }
+        assert_eq!(a.log_scroll, 300 - height);
+        // さかのぼっている間に行が増えても、見ている場所は動かない。
+        a.update(wheel(MouseEventKind::ScrollDown));
+        let before = a.log_scroll;
+        out(&mut a, "new");
+        assert_eq!(a.log_scroll, before + 1);
+        // いちばん下にいるときは、新しい行についていく。
+        for _ in 0..200 {
+            a.update(wheel(MouseEventKind::ScrollDown));
+        }
+        assert_eq!(a.log_scroll, 0);
+        out(&mut a, "newer");
+        assert_eq!(a.log_scroll, 0);
+    }
+
+    #[test]
+    fn accept_applies_to_the_selection() {
+        let mut a = app();
+        a.selected = None;
+        assert!(a.update(key(KeyCode::Char('A'))).is_empty());
+        a.selected = Some("cpu".into());
+        assert_eq!(
+            a.update(key(KeyCode::Char('A'))),
+            vec![Effect::Accept("cpu".into())]
+        );
+    }
+
+    #[test]
+    fn identical_notices_are_not_repeated() {
+        let mut a = app();
+        for _ in 0..3 {
+            a.notify(Level::Info, Some("x".into()), "x added y".into());
+        }
+        assert_eq!(a.notices.len(), 1);
+    }
+
+    #[test]
+    fn strips_control_sequences() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(strip_ansi("10%\r50%\r"), "50%");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+    }
+}

@@ -1,0 +1,21 @@
+# 共通の道具。Flowfile の `Namespace tools:` の中に Source される。
+
+# 本物の EDA ツールの代わりに、シェルで「合成したふり」をするスクリプト。
+synth_cmd: Str = sh flows/fake_synth.sh
+
+Template synth
+    Param
+        module: Str
+        effort: Enum(low, medium, high) = medium
+    # ライセンスは 1 本だけ(Flowfile の Pool synth_license = 1)。
+    Pool synth_license
+    Input
+        # ツールのスクリプトも入力に書く(変われば結果が変わりうるので)。
+        tool = flows/fake_synth.sh
+        rtl = src/${module}.v
+    Output
+        net = out/${module}.net
+        log = out/${module}.log
+    Run
+        ${synth_cmd} ${module} ${rtl} ${chip.freq} ${effort} ${net} > ${log}
+        cat ${log}

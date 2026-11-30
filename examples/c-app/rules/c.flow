@@ -1,0 +1,29 @@
+# C のビルド規則。Flowfile の `Namespace c:` の中に Source される。
+
+# 変数には型を書く(制約がなければ str)。Params タブでは、enum は候補から選べる。
+cc: Str = gcc
+opt: Enum(-O0, -O1, -O2, -O3) = -O2
+cflags: Str = -std=c11 ${opt} -Wall -Wextra -Werror
+# 共通ライブラリのヘッダーの場所。
+includes: Str = -I common
+
+# 1 つのソースファイルを 1 つのオブジェクトファイルにする。
+#
+# #include するヘッダーも入力にする(fm は書いてある入力だけで判定する)。ヘッダーはプロジェクトごとの
+# ファイル一覧(headers.f)に書き、FileList 型の headers で渡す。一覧に書かれたヘッダーのどれかが
+# 変わると、その .o を作り直す。書き忘れたヘッダーは、実行すると fm が知らせ、`fm complete -n` で
+# 一覧できる。
+Template object
+    Param
+        src: Path
+        headers: FileList = common/headers.f
+        # サンプル用: 本物のビルドのように時間がかかるふりをする秒数。
+        delay: Int(0..10) = 2
+    Input
+        c = ${src}
+        hdr = ${headers}
+    Output
+        o = build/obj/${src}.o
+    Run
+        sleep ${delay}
+        ${cc} ${cflags} ${includes} -c ${c} -o ${o}

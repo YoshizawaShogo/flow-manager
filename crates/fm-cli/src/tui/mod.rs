@@ -1,0 +1,847 @@
+//! `fm tui`: ジョブの管理と制御の画面。
+//!
+//! - 左上: ジョブの階層(状態・開始時刻・所要時間)。配下が全部成功した階層は畳む
+//! - 左下: お知らせ(失敗・入力待ち・長い沈黙・子の生成など)。選ぶとそのジョブへ飛ぶ
+//! - 右: 選んだジョブの出力 / ジョブへの入力 / 普通のシェル
+//! - 下: ボタン(マウスでもキーでも押せる)
+//!
+//! 実行はセッション(裏で動くエンジン)が行い、TUI はその様子を映して依頼を送るだけ。
+//! TUI を閉じても、SSH が切れても、ジョブは続く。開き直せば続きから見られる。
+//!
+//! 構成: すべての入力(キー・マウス・セッションの知らせ・シェルの出力・時刻)を 1 本の
+//! 流れにまとめ、`App::update` が状態を変えて Effect を返し、ここで実行してから描く。
+
+mod app;
+mod keys;
+mod shell;
+mod view;
+
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use fm_engine::events::{JobStatus, TargetInfo};
+use fm_engine::session::{self, Envelope};
+use fm_engine::{RunOptions, StateDb, Workspace, history};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
+use ratatui::crossterm::execute;
+
+use self::app::{App, Confirm, Effect, Level, Open};
+use crate::commands::{Ctx, report_diags};
+
+const TICK: Duration = Duration::from_millis(250);
+/// 起動時に結果を読む過去の実行の数。
+const HISTORY_DEPTH: usize = 30;
+/// イベントをまとめて処理する上限の時間(出力が大量に流れても描画と操作を止めない)。
+const DRAIN_BUDGET: Duration = Duration::from_millis(8);
+
+pub enum AppEvent {
+    Term(event::Event),
+    Notice(Envelope),
+    Connected,
+    Disconnected,
+    Shell(Vec<u8>),
+    ShellExited,
+    Planned(Result<Confirm, String>),
+    LogLoaded {
+        target: String,
+        lines: Vec<String>,
+    },
+    DetailsLoaded(Vec<fm_graph::Target>),
+    Message(String),
+    /// 今実行したら動くジョブと理由。
+    Checked(Result<app::Checked, String>),
+    Tick,
+}
+
+pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
+    let ws = ctx.workspace()?;
+    let graph = match fm_engine::load_or_compile(&ws) {
+        Ok((g, _)) => g,
+        Err(diags) => {
+            report_diags(&diags);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let mut app = App::new(Vec::new(), tz_offset());
+    apply_graph(&mut app, &graph);
+    load_history(&ws, &mut app);
+    app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
+    app.branches = load_branches(&ws);
+    // 本体でブランチがあれば、どれを開くか選べるように Branches タブから始める。
+    if app.branch.is_none() && !app.branches.is_empty() {
+        app.right = app::Right::Branches;
+    }
+    let stale = fm_engine::stale_reasons(&ws, &graph);
+    if !stale.is_empty() {
+        app.notify(
+            Level::Warning,
+            None,
+            format!(
+                "the flow changed since the last `fm build` ({})",
+                stale.join(", ")
+            ),
+        );
+    }
+
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    // 外のプログラム(エディタ・ページャ)に端末を渡している間は、キー入力を読まない。
+    let paused = Arc::new(AtomicBool::new(false));
+    spawn_input(tx.clone(), Arc::clone(&paused));
+    spawn_subscriber(&ws, tx.clone());
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            while tx.send(AppEvent::Tick).is_ok() {
+                std::thread::sleep(TICK);
+            }
+        });
+    }
+
+    let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    let size = terminal.size()?;
+    app.size = (size.width, size.height);
+    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws, &paused);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
+    ratatui::restore();
+    let _ = std::io::stdout().flush();
+    result?;
+    if app.running {
+        crate::info!("the run continues in the background; `fm tui` shows it again");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    rx: &Receiver<AppEvent>,
+    tx: &Sender<AppEvent>,
+    ws: &Workspace,
+    paused: &AtomicBool,
+) -> anyhow::Result<()> {
+    // 動作確認用: FM_TUI_DUMP=path なら、終了時に最後の画面を文字で書き出す。
+    let dump = std::env::var_os("FM_TUI_DUMP");
+    let mut last_screen = String::new();
+    let mut draw = |terminal: &mut ratatui::DefaultTerminal, app: &App| -> anyhow::Result<()> {
+        let frame = terminal.draw(|f| view::draw(f, app))?;
+        if dump.is_some() {
+            let area = frame.buffer.area;
+            last_screen.clear();
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    last_screen.push_str(frame.buffer[(x, y)].symbol());
+                }
+                last_screen.push('\n');
+            }
+        }
+        Ok(())
+    };
+    draw(terminal, app)?;
+    // セッションへの依頼は 1 本の接続で送る(キー入力の順番を保つため)。
+    let mut link: Option<std::os::unix::net::UnixStream> = None;
+    {
+        let mut first = Vec::new();
+        app.check_outdated(&mut first);
+        for e in first {
+            execute_effect(e, app, tx, ws, &mut link);
+        }
+    }
+    loop {
+        let first = match rx.recv_timeout(TICK * 4) {
+            Ok(e) => e,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        let start = Instant::now();
+        let mut effects = app.update(first);
+        while start.elapsed() < DRAIN_BUDGET {
+            match rx.try_recv() {
+                Ok(e) => effects.extend(app.update(e)),
+                Err(_) => break,
+            }
+        }
+        let mut done = app.quit;
+        for e in effects {
+            if let Effect::SwitchBranch(name) = &e {
+                switch_branch(terminal, paused, app, name);
+                for e in [Effect::Reload, Effect::LoadBranches] {
+                    execute_effect(e, app, tx, ws, &mut link);
+                }
+                continue;
+            }
+            if let Effect::Open(o) = e {
+                open_external(terminal, paused, app, ws, &o);
+                // 編集したなら、すぐに確かめ直す。
+                let mut more = Vec::new();
+                app.check_outdated(&mut more);
+                for e in more {
+                    execute_effect(e, app, tx, ws, &mut link);
+                }
+                continue;
+            }
+            if execute_effect(e, app, tx, ws, &mut link) {
+                done = true;
+            }
+        }
+        if done {
+            if let Some(path) = &dump {
+                let _ = std::fs::write(path, &last_screen);
+            }
+            return Ok(());
+        }
+        draw(terminal, app)?;
+    }
+}
+
+/// Effect を実行する。終了するなら true。
+fn execute_effect(
+    e: Effect,
+    app: &mut App,
+    tx: &Sender<AppEvent>,
+    ws: &Workspace,
+    link: &mut Option<std::os::unix::net::UnixStream>,
+) -> bool {
+    match e {
+        Effect::Quit => return true,
+        // 端末を渡す必要があるので、event_loop で扱う。
+        Effect::Open(_) | Effect::SwitchBranch(_) => {}
+        Effect::LoadBranches => app.branches = load_branches(ws),
+        Effect::Accept(name) => {
+            let result = fm_engine::load_or_compile(ws)
+                .map_err(|d| {
+                    anyhow::anyhow!(
+                        "{}",
+                        d.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                })
+                .and_then(|(g, _)| fm_engine::accept(ws, &g, std::slice::from_ref(&name)));
+            match result {
+                Ok(done) => {
+                    app.message = Some(format!(
+                        "accepted {} job(s) as up to date without running",
+                        done.len()
+                    ));
+                    let mut more = Vec::new();
+                    app.check_outdated(&mut more);
+                    for e in more {
+                        execute_effect(e, app, tx, ws, link);
+                    }
+                }
+                Err(e) => app.notify(Level::Error, None, format!("cannot accept {name}: {e:#}")),
+            }
+        }
+        Effect::MergeRequest => {
+            match fm_engine::merge::request(ws, "") {
+                Ok(b) => {
+                    app.message = Some(format!(
+                        "asked the main work directory to merge branch {}",
+                        b.name
+                    ));
+                }
+                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
+        Effect::MergeAccept { name, overwrite } => {
+            match fm_engine::merge::accept(ws, &name, overwrite) {
+                Ok(m) => {
+                    app.notify(
+                        Level::Info,
+                        None,
+                        format!(
+                            "merged branch {name}: {} file(s); {} job(s) up to date without rerunning",
+                            m.files,
+                            m.kept.len()
+                        ),
+                    );
+                    execute_effect(Effect::Reload, app, tx, ws, link);
+                }
+                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
+        Effect::MergeReject(name) => {
+            match fm_engine::merge::reject(ws, &name) {
+                Ok(()) => app.message = Some(format!("declined the merge request of {name}")),
+                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
+        Effect::Reload => {
+            match fm_engine::load_or_compile(ws) {
+                Ok((g, _)) => {
+                    apply_graph(app, &g);
+                    app.message = Some("reloaded".into());
+                }
+                Err(diags) => {
+                    let text = diags
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    app.notify(Level::Error, None, format!("fm build failed: {text}"));
+                    app.message = Some("the Flowfile has errors; see notices".into());
+                    return false;
+                }
+            }
+            if let Ok(ps) = fm_lang::params::collect(&ws.root) {
+                app.params = ps;
+            }
+            let mut more = Vec::new();
+            app.check_outdated(&mut more);
+            for e in more {
+                execute_effect(e, app, tx, ws, link);
+            }
+        }
+        Effect::CheckOutdated => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(AppEvent::Checked(check(&ws)));
+            });
+        }
+        Effect::Plan(req) => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(AppEvent::Planned(plan(&ws, req)));
+            });
+        }
+        Effect::Submit(req) => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let result = std::env::current_exe()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|exe| session::submit(&ws, &exe, &req));
+                if let Err(e) = result {
+                    let _ = tx.send(AppEvent::Message(format!("cannot start the run: {e:#}")));
+                }
+                // 実行の様子は、購読している接続から届く。
+            });
+        }
+        Effect::Session(req) => {
+            // 前の接続が切れていたら(セッションが入れ替わったら)つなぎ直す。
+            let sent = link
+                .as_mut()
+                .is_some_and(|s| session::send(s, &req).is_ok());
+            if !sent {
+                *link = session::connect(ws);
+                match link.as_mut() {
+                    Some(s) => {
+                        if let Err(e) = session::send(s, &req) {
+                            app.message = Some(format!("cannot reach the session: {e}"));
+                            *link = None;
+                        }
+                    }
+                    None => app.message = Some("no run is in progress".into()),
+                }
+            }
+        }
+        Effect::SpawnShell { rows, cols } => {
+            match shell::Shell::spawn(&ws.root, rows, cols, tx.clone()) {
+                Ok(s) => app.shell = Some(s),
+                Err(e) => app.message = Some(format!("cannot start a shell: {e}")),
+            }
+        }
+        Effect::ShellWrite(data) => {
+            if let Some(s) = app.shell.as_mut() {
+                s.write(&data);
+            }
+        }
+        Effect::ShellResize { rows, cols } => {
+            if let Some(s) = app.shell.as_mut() {
+                s.resize(rows, cols);
+            }
+        }
+        Effect::LoadLog(target) => {
+            let lines = read_log(ws, &target);
+            let _ = tx.send(AppEvent::LogLoaded { target, lines });
+        }
+        Effect::LoadParams => match fm_lang::params::collect(&ws.root) {
+            Ok(ps) => {
+                app.params = ps;
+                app.param_selected = app.param_selected.min(app.params.len().saturating_sub(1));
+            }
+            Err(d) => app.message = Some(format!("cannot read the Flowfile: {d}")),
+        },
+        Effect::SetParam { param, value } => {
+            if let Err(e) = fm_lang::params::set(&ws.root, &param, &value) {
+                app.message = Some(e);
+                return false;
+            }
+            // 値を変えたら、そのまま中間表現も作り直す(利用者が明示的に変えたので)。
+            if rebuild(app, ws, &format!("setting {}", param.label)) {
+                app.message = Some(format!("{} = {value}; rebuilt", param.label));
+            }
+            let mut more = Vec::new();
+            app.check_outdated(&mut more);
+            for e in more {
+                execute_effect(e, app, tx, ws, link);
+            }
+            if let Ok(ps) = fm_lang::params::collect(&ws.root) {
+                app.params = ps;
+            }
+        }
+        Effect::LoadChildren { run_id } => {
+            let targets = history::read_managed_children(&ws.runs_dir().join(run_id));
+            let _ = tx.send(AppEvent::DetailsLoaded(targets));
+        }
+    }
+    false
+}
+
+/// 今の中間表現で、実行したら動くジョブと理由(`fm build` はしない)。
+/// 今の中間表現で、実行したら動くジョブと理由、各ジョブが最後に実際に動いたとき
+/// (`fm build` はしない)。
+fn check(ws: &Workspace) -> Result<app::Checked, String> {
+    let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
+    let last_ran = state
+        .records()
+        .map(|(n, r)| {
+            let start = r.finished_ms.saturating_sub(r.duration_ms);
+            (n.to_string(), (start, r.duration_ms))
+        })
+        .collect();
+    let Some(graph) = fm_engine::load_graph(ws).map_err(|e| format!("{e:#}"))? else {
+        return Ok(app::Checked {
+            last_ran,
+            ..app::Checked::default()
+        });
+    };
+    let p = fm_engine::plan(ws, &graph, &state, &[], &RunOptions::default())
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(app::Checked {
+        outdated: p.will_run,
+        last_ran,
+    })
+}
+
+fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, String> {
+    let graph = match fm_engine::load_or_compile(ws) {
+        Ok((g, _)) => g,
+        Err(d) => {
+            return Err(d
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+    };
+    let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
+    let mut opts = RunOptions::default();
+    if req.force {
+        opts.force = graph
+            .select(&req.targets)
+            .map_err(|n| format!("unknown target '{n}'"))?;
+    }
+    let p =
+        fm_engine::plan(ws, &graph, &state, &req.targets, &opts).map_err(|e| format!("{e:#}"))?;
+    if let Some((t, path)) = p.missing.first() {
+        return Err(format!(
+            "{t}: input {path} does not exist and no target produces it"
+        ));
+    }
+    Ok(Confirm {
+        request: req,
+        will_run: p.will_run.len(),
+        up_to_date: p.up_to_date.len(),
+        estimate_ms: p.estimate_ms,
+        checked: p.order,
+        changed: p.will_run,
+    })
+}
+
+/// 中間表現の内容(ターゲット・変数)を画面に反映する。
+fn apply_graph(app: &mut App, graph: &fm_graph::Graph) {
+    let mut infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
+    // 実行時に生成された子は中間表現にないので、残しておく。
+    for i in &app.infos {
+        if !infos.iter().any(|x| x.name == i.name) && i.parent.is_some() {
+            infos.push(i.clone());
+        }
+    }
+    for t in &graph.targets {
+        app.targets.insert(t.name.clone(), t.clone());
+    }
+    app.vars = graph
+        .symbols
+        .iter()
+        .filter(|s| s.owner.is_none())
+        .map(|s| (s.name.clone(), s.value.clone()))
+        .collect();
+    app.set_infos(infos);
+}
+
+/// 履歴からジョブのログを読む(新しい実行から順に探す)。
+///
+/// そのジョブが最後に実際に動いたときのログを、履歴を全部さかのぼって探す。ブランチの中で
+/// 見つからなければ、本体の履歴も探す(ブランチは記録だけを引き継いで始まるため)。先頭の
+/// 1 行で、どの実行のログか(何も出力しなかった、まだ動いていない、も)を示す。
+fn read_log(ws: &Workspace, target: &str) -> Vec<String> {
+    let mut places = vec![(String::new(), ws.runs_dir())];
+    if fm_engine::branch::current(ws).is_some() {
+        let main = fm_engine::branch::main_root(ws);
+        places.push((
+            "the main work directory's ".into(),
+            main.join(".fm").join("runs"),
+        ));
+    }
+    for (whose, dir) in places {
+        for (id, path) in history::runs_in(&dir) {
+            let Ok(text) = std::fs::read_to_string(path.join("logs").join(format!("{target}.log")))
+            else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                return vec![format!("── {whose}run {id}: the job printed nothing ──")];
+            }
+            let mut lines = vec![format!("── output from {whose}run {id} ──")];
+            lines.extend(text.lines().map(app::strip_ansi));
+            return lines;
+        }
+    }
+    vec!["── no log: this job has not run here yet ──".into()]
+}
+
+/// 最新の実行の結果を読み込む。生成された子(中間表現にないもの)も親の下に足す。
+/// 過去の実行の結果を読み込む。ジョブごとに、いちばん新しい実行での結果を使う
+/// (最新の実行に含まれていなかったジョブも、前の結果で表示する)。
+fn load_history(ws: &Workspace, app: &mut App) {
+    let runs: Vec<_> = history::runs(ws).into_iter().take(HISTORY_DEPTH).collect();
+    let Some((id, _)) = runs.first() else {
+        return;
+    };
+    app.run_id = Some(id.clone());
+    let mut seen = std::collections::HashSet::new();
+    let mut jobs = Vec::new();
+    for (_, path) in &runs {
+        for t in history::read_managed_children(path) {
+            app.targets.entry(t.name.clone()).or_insert(t);
+        }
+        for j in history::read_jobs(path) {
+            if seen.insert(j.name.clone()) {
+                jobs.push(j);
+            }
+        }
+    }
+    let mut infos = app.infos.clone();
+    for j in &jobs {
+        if infos.iter().any(|i| i.name == j.name) {
+            continue;
+        }
+        let parent = j
+            .name
+            .rsplit_once('.')
+            .map(|(p, _)| p.to_string())
+            .filter(|p| infos.iter().any(|i| &i.name == p));
+        if parent.is_some() {
+            let order = infos.iter().map(|i| i.order).max().unwrap_or(0) + 1;
+            infos.push(TargetInfo {
+                name: j.name.clone(),
+                parent,
+                deps: Vec::new(),
+                order,
+                managed: false,
+                has_run: true,
+            });
+        }
+    }
+    app.set_infos(infos);
+    for j in jobs {
+        app.status.insert(j.name.clone(), j.status);
+        if matches!(
+            j.status,
+            JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled
+        ) {
+            app.start_ms.insert(j.name.clone(), j.start_ms);
+            app.took_ms.insert(j.name.clone(), j.duration_ms);
+        }
+        if let Some(r) = j.reason {
+            app.reasons.insert(j.name, r);
+        }
+    }
+}
+
+fn spawn_input(tx: Sender<AppEvent>, paused: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        loop {
+            if paused.load(Ordering::SeqCst) {
+                std::thread::sleep(INPUT_POLL);
+                continue;
+            }
+            match event::poll(INPUT_POLL) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return,
+            }
+            let Ok(e) = event::read() else { return };
+            if tx.send(AppEvent::Term(e)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// 入力を待つ間隔。外のプログラムに端末を渡すとき、この間に読み取りが止まる。
+const INPUT_POLL: Duration = Duration::from_millis(50);
+
+/// 端末をいったん外のプログラムに渡してファイルを開き、戻ったら画面を描き直す。
+///
+/// 編集は `$VISUAL`、`$EDITOR`、`vi` の順、読むのは `$PAGER`、`less` の順に使う。
+/// 定義を編集したら、`fm build` をやり直す。
+/// Branches タブに出すブランチ。本体なら全部(取り込むと変わるファイルも)、ブランチの中なら自分だけ。
+fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
+    use fm_engine::{branch, merge};
+    if let Some(b) = branch::current(ws) {
+        let asked = std::fs::read_to_string(ws.fm_dir().join("request.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<merge::Request>(&t).ok());
+        // ブランチの中: 自分(依頼の状態)と、切り替えられるほかのブランチ。
+        let mut rows = vec![app::BranchRow {
+            name: b.name.clone(),
+            owner: String::new(),
+            scope: b.scope.join(" "),
+            status: merge::Status::None,
+            message: asked
+                .as_ref()
+                .map(|r| r.message.clone())
+                .unwrap_or_default(),
+            asked_ms: asked.map(|r| r.created_ms),
+            changes: Vec::new(),
+        }];
+        rows.extend(
+            branch::list(ws)
+                .into_iter()
+                .filter(|o| o.name != b.name)
+                .map(|o| app::BranchRow {
+                    owner: crate::commands::branch_owner(o.owner_uid),
+                    scope: o.scope.join(" "),
+                    status: merge::Status::None,
+                    message: String::new(),
+                    asked_ms: None,
+                    changes: Vec::new(),
+                    name: o.name,
+                }),
+        );
+        return rows;
+    }
+    branch::list(ws)
+        .into_iter()
+        .map(|b| {
+            let req = merge::read_request(ws, &b.name);
+            app::BranchRow {
+                owner: crate::commands::branch_owner(b.owner_uid),
+                scope: b.scope.join(" "),
+                status: merge::status(ws, &b.name),
+                message: req.as_ref().map(|r| r.message.clone()).unwrap_or_default(),
+                asked_ms: req.map(|r| r.created_ms),
+                changes: merge::changes(ws, &b.name).unwrap_or_default(),
+                name: b.name,
+            }
+        })
+        .collect()
+}
+
+/// 端末を外のプログラムに渡し、終わったら TUI に戻す(その間はキー入力を読まない)。
+fn hand_over(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    paused.store(true, Ordering::SeqCst);
+    std::thread::sleep(INPUT_POLL * 2);
+    let mut out = std::io::stdout();
+    let _ = execute!(out, DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    let status = cmd.status();
+    let _ = ratatui::crossterm::terminal::enable_raw_mode();
+    let _ = execute!(
+        out,
+        ratatui::crossterm::terminal::EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    );
+    let _ = terminal.clear();
+    paused.store(false, Ordering::SeqCst);
+    status
+}
+
+/// ブランチの TUI を開く。閉じると、この(本体の)TUI に戻る。
+fn switch_branch(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    app: &mut App,
+    name: &str,
+) {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            app.message = Some(format!("cannot find fm: {e}"));
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["tui", "--branch", name]);
+    match hand_over(terminal, paused, &mut cmd) {
+        Ok(s) if s.success() => app.message = Some(format!("back from branch {name}")),
+        Ok(s) => app.message = Some(format!("branch {name} exited with {s}")),
+        Err(e) => app.message = Some(format!("cannot open branch {name}: {e}")),
+    }
+}
+
+fn open_external(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    app: &mut App,
+    ws: &Workspace,
+    open: &Open,
+) {
+    let env = |names: &[&str], fallback: &str| {
+        names
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|v| v.to_string_lossy().into_owned())
+            .find(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let (program, file, line) = match open {
+        Open::Edit { file, line } => (env(&["VISUAL", "EDITOR"], "vi"), file, *line),
+        Open::View { file } => (env(&["PAGER"], "less"), file, None),
+    };
+    if matches!(open, Open::View { .. }) && !ws.root.join(file).exists() {
+        app.message = Some(format!("{file} has not been made yet"));
+        return;
+    }
+    // 変数には引数を含めてよい(`code -w` など)ので、シェルに分けてもらう。
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("{program} \"$@\""))
+        .arg("fm")
+        .current_dir(&ws.root);
+    if let Some(n) = line {
+        cmd.arg(format!("+{n}"));
+    }
+    cmd.arg(file);
+    match hand_over(terminal, paused, &mut cmd) {
+        Ok(s) if s.success() => {}
+        Ok(s) => app.message = Some(format!("{program} exited with {s}")),
+        Err(e) => {
+            app.message = Some(format!("cannot run {program}: {e}"));
+            return;
+        }
+    }
+    if line.is_some() {
+        rebuild(app, ws, "editing the definition");
+    }
+}
+
+/// `fm build` をやり直し、結果を画面に反映する。
+fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
+    match fm_engine::compile(ws) {
+        Ok(c) => {
+            apply_graph(app, &c.graph);
+            true
+        }
+        Err(diags) => {
+            let text = diags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            app.notify(
+                Level::Error,
+                None,
+                format!("fm build failed after {after}: {text}"),
+            );
+            app.message = Some("the Flowfile has errors; see notices".into());
+            false
+        }
+    }
+}
+
+/// 動いているセッションがあれば購読する。終わったら待ち直す(次の実行で立ち上がる)。
+fn spawn_subscriber(ws: &Workspace, tx: Sender<AppEvent>) {
+    let ws = ws.clone();
+    std::thread::spawn(move || {
+        loop {
+            if let Some(mut stream) = session::connect(&ws)
+                && session::send(&mut stream, &session::Request::Subscribe).is_ok()
+            {
+                if tx.send(AppEvent::Connected).is_err() {
+                    return;
+                }
+                for env in session::notices(stream) {
+                    if tx.send(AppEvent::Notice(env)).is_err() {
+                        return;
+                    }
+                }
+                if tx.send(AppEvent::Disconnected).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+}
+
+/// ローカル時刻の UTC からのずれ(秒)。`date +%z` で調べる(分からなければ 0)。
+fn tz_offset() -> i64 {
+    let out = std::process::Command::new("date").arg("+%z").output();
+    let Ok(out) = out else { return 0 };
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (sign, digits) = match s.split_at_checked(1) {
+        Some(("-", d)) => (-1, d),
+        Some(("+", d)) => (1, d),
+        _ => return 0,
+    };
+    let h: i64 = digits.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
+    let m: i64 = digits.get(2..4).and_then(|x| x.parse().ok()).unwrap_or(0);
+    sign * (h * 3600 + m * 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_console_shows_the_last_real_log_from_any_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Flowfile"), "").unwrap();
+        let ws = Workspace::find(dir.path(), None).unwrap();
+        let log = |run: &str, job: &str, text: &str| {
+            let d = ws.runs_dir().join(run).join("logs");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{job}.log")), text).unwrap();
+        };
+        // a は古い実行でだけ動いた(新しい実行では最新だったのでログがない)。
+        log("20260101-000000", "a", "built a\n");
+        for i in 0..40 {
+            std::fs::create_dir_all(ws.runs_dir().join(format!("20260201-0000{i:02}"))).unwrap();
+        }
+        log("20260301-000000", "quiet", "");
+        assert_eq!(
+            read_log(&ws, "a"),
+            ["── output from run 20260101-000000 ──", "built a"]
+        );
+        assert_eq!(
+            read_log(&ws, "quiet"),
+            ["── run 20260301-000000: the job printed nothing ──"]
+        );
+        assert_eq!(
+            read_log(&ws, "never"),
+            ["── no log: this job has not run here yet ──"]
+        );
+    }
+}

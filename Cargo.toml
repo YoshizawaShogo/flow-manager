@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# 各クレートは `license.workspace = true` などでここを継承する。
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Shogo Yoshizawa"]
+
+# 外部クレートの採用基準: 有名で開発が活発なもの、または長年使われて枯れたものだけ。
+# 追加するときは、管理者と活動状況を採用理由としてコメントに残すこと。
+[workspace.dependencies]
+# ワークスペース内クレート。cargo-deny の allow-wildcard-paths = false に従い version を併記する。
+fm-graph = { path = "crates/fm-graph", version = "0.1.0" }
+fm-lang = { path = "crates/fm-lang", version = "0.1.0" }
+fm-engine = { path = "crates/fm-engine", version = "0.1.0" }
+fm-sandbox = { path = "crates/fm-sandbox", version = "0.1.0" }
+
+# アプリケーション層のエラー型の定番(dtolnay 氏が管理)。
+anyhow = "1"
+# BLAKE3 の考案者チームによる公式実装。ファイル内容のハッシュに使う。
+blake3 = "1"
+# Rust の CLI 引数解析の事実上の標準。clap-rs チームが管理し、開発も活発。
+clap = { version = "4", features = ["derive"] }
+# 純 Rust の GUI(egui)のアプリ枠組み。emilk 氏が管理し、利用者が多く開発も活発。
+# アクセシビリティ連携(accesskit)などの重い既定機能は外し、描画は OpenGL(glow)、
+# 窓は X11 と Wayland に対応させる。日本語などはフォントを同梱せず、OS のフォントで補う(system_fonts)。
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+# rust-lang 組織が管理する、長年使われているグロブ展開。Input のパターン展開に使う。
+glob = "0.3"
+# Unix のシステムコール(シグナル・名前空間・マウント・ptrace)の安全なラッパー。
+# nix-rust 組織が管理し、長年使われている。
+nix = { version = "0.31", features = ["signal", "process", "sched", "mount", "ptrace", "fs", "user", "term"] }
+# 疑似端末を制御端末にする ioctl と端末サイズの設定を、unsafe なしで呼ぶため(nix では unsafe になる)。
+# Bytecode Alliance が管理し、std の一部の実装にも使われている。
+rustix = { version = "1", features = ["fs", "process", "termios"] }
+# シリアライズの事実上の標準(serde-rs、dtolnay 氏ほか)。状態・履歴・イベントの JSON に使う。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Rust の TUI の定番(開発停止した tui-rs をコミュニティが引き継ぎ、活発に開発中)。
+# 端末操作の crossterm は ratatui の再エクスポートを使い、版のずれを防ぐ。
+ratatui = "0.30"
+unicode-width = "0.2"
+# 端末の出力(エスケープシーケンス)を解釈して画面の内容にする。TUI の中のシェルに使う。
+# Jesse Luehrs 氏が 2014 年から開発を続けており、解析部は Alacritty の vte。
+vt100 = "0.18"
+# シグナルハンドラを安全に登録する定番(vorner 氏が管理、長年使われている)。Ctrl-C で子を止めるのに使う。
+signal-hook = "0.3"
+# 一時ディレクトリ(テスト用)。Rust の定番で、開発も活発。
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

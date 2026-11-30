@@ -1,0 +1,20 @@
+[package]
+name = "fm-gui"
+description = "fm の GUI(依存グラフ・タイムライン・ログ・実行の制御)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "fm-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+fm-engine.workspace = true
+fm-graph.workspace = true
+
+[lints]
+workspace = true
