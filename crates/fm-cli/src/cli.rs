@@ -135,7 +135,7 @@ pub enum Command {
 pub enum BranchAction {
     /// List the branches (the default)
     List,
-    /// Make a branch for SCOPE (targets or namespaces); the inputs it needs are frozen
+    /// Make a branch for SCOPE (targets or namespaces) by copying the work directory
     Create {
         /// Branch name (a-z, 0-9, _ and -)
         name: String,

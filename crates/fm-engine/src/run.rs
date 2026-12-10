@@ -557,7 +557,7 @@ impl Runner<'_> {
             .is_some_and(|b| !b.targets.contains(name))
         {
             // ブランチの中では、スコープの外は動かさない(固めた結果をそのまま使う)。
-            let why = "outside the branch scope; uses the frozen result".to_string();
+            let why = "outside the branch scope; uses its current result".to_string();
             self.complete(name, JobStatus::UpToDate, 0, None, Some(why), None);
             return true;
         }
