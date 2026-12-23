@@ -108,7 +108,7 @@ impl Button {
             Button::RerunFailed => "run the jobs that failed last time",
             Button::StopJob => "stop the selected job",
             Button::StopAll => "stop the whole run",
-            Button::Quit => "close (the run goes on in the background)",
+            Button::Quit => "quit (stop the run first if one is in progress)",
             Button::Reload => "re-read files and the Flowfile; mark what changed (↻)",
             Button::Accept => "treat the selection as up to date without running it",
             Button::Gui => "open the graph and the timeline in a window",

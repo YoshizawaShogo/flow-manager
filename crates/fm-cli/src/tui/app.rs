@@ -872,15 +872,11 @@ impl App {
             return;
         }
         if ctrl && k.code == KeyCode::Char('c') {
-            self.quit = true;
-            fx.push(Effect::Quit);
+            self.quit_unless_running(fx);
             return;
         }
         match k.code {
-            KeyCode::Char('q') => {
-                self.quit = true;
-                fx.push(Effect::Quit);
-            }
+            KeyCode::Char('q') => self.quit_unless_running(fx),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = if self.focus == Focus::Tree && !self.notices.is_empty() {
                     Focus::Notices
@@ -1172,11 +1168,18 @@ impl App {
                 self.message = Some("reloading…".into());
                 fx.push(Effect::Reload);
             }
-            Button::Quit => {
-                self.quit = true;
-                fx.push(Effect::Quit);
-            }
+            Button::Quit => self.quit_unless_running(fx),
         }
+    }
+
+    /// 終了する。実行中は終了しない(動かしたまま忘れないように、先に止めてもらう)。
+    fn quit_unless_running(&mut self, fx: &mut Vec<Effect>) {
+        if self.running {
+            self.message = Some("a run is in progress; Stop all (S) first, then quit".into());
+            return;
+        }
+        self.quit = true;
+        fx.push(Effect::Quit);
     }
 
     fn reset_params_view(&mut self) {
@@ -2280,6 +2283,39 @@ mod tests {
         assert_eq!(a.update(key(KeyCode::Char('g'))), vec![Effect::OpenGui]);
         a.update(AppEvent::Problem("fm-gui exited: no display".into()));
         assert_eq!(a.notices.len(), 1);
+    }
+
+    #[test]
+    fn quitting_waits_until_nothing_runs() {
+        let started = || {
+            run(Event::RunStarted {
+                run_id: "r1".into(),
+                targets: Vec::new(),
+                planned: Vec::new(),
+                jobs: 1,
+                at_ms: 0,
+            })
+        };
+        let ctrl_c = || {
+            AppEvent::Term(TermEvent::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        let mut a = app();
+        a.update(started());
+        for k in [key(KeyCode::Char('q')), ctrl_c()] {
+            assert!(!a.update(k).contains(&Effect::Quit));
+            assert!(!a.quit);
+            assert!(a.message.as_ref().unwrap().contains("Stop all (S)"));
+        }
+        let mut fx = Vec::new();
+        a.press(Button::Quit, &mut fx);
+        assert!(fx.is_empty() && !a.quit);
+        // 止まれば終了できる。
+        a.update(AppEvent::Disconnected);
+        assert!(a.update(key(KeyCode::Char('q'))).contains(&Effect::Quit));
+        assert!(a.quit);
     }
 
     #[test]
