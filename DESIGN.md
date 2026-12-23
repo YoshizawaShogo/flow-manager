@@ -52,11 +52,13 @@ README に書ききれない、設計の考え方と詳しい仕様。
 - `examples/c-app`: C の共通ライブラリ(`common`)と 2 つのプログラム(`stats`・`words`)を gcc でビルドし、
   bash のスクリプトで組み合わせて実行し、結果を確かめる(まずはこちら)。
   - `.c` → `.o` を 1 ファイル 1 ジョブで並列に作り、`ar` でライブラリにまとめ、リンクする。
-  - プロジェクトごとに `Namespace` で分ける(TUI でも段になる)。コンパイルの規則は `rules/c.flow` を
+  - プロジェクトごとに `Namespace` で分ける(TUI でも段になる)。`words.analyze.count` のように、入れ子にもできる。コンパイルの規則は `rules/c.flow` を
     `Namespace c:` に `Source` している。
   - `#include` するヘッダーも入力にする。ヘッダーはプロジェクトごとのファイル一覧(`stats/headers.f` など。
     共通のヘッダーは `-f ../common/headers.f` で入れ子に読む)に書き、FileList 型の `headers` で渡す。
     fm は書いてある入力だけで判定する。書き忘れは実行時に知らせ、`fm complete -n` で一覧できる。
+  - `scripts/demo-branches.sh` で、ブランチとマージを試すためのブランチを 3 つ作れる(そのまま取り込めるもの・依頼済みのもの・
+    互いに同じファイルを変えていてぶつかるもの)。
 - `examples/chip`: 回路設計の流れ(合成 → タイミング違反の処理 → 結合)を、シェルの「ふり」で再現したもの。
   ManagedTarget(実行時にジョブを作る)、Pool、Variant、ファイル一覧(`src/chip.f` を FileList 型で lint に渡す)の例。
 

@@ -11,6 +11,7 @@
 #   fm run                   # 確認のあと実行
 #   fm tui                   # 画面で見る・操作する
 #   fm --variant debug run   # デバッグ用のフラグでビルドし直す
+#   scripts/demo-branches.sh # ブランチとマージを試すためのブランチを作る
 
 # コンパイルの規則(c.object)と、コンパイラの設定。
 Namespace c:
@@ -49,12 +50,15 @@ Namespace stats:
 # プログラム 2
 Namespace words:
     Enable c.object src=words/main.c headers=words/headers.f delay=6 As main
-    Enable c.object src=words/count.c headers=words/headers.f delay=3 As count
-    Enable c.object src=words/freq.c headers=words/headers.f delay=8 As freq
+
+    # Namespace は入れ子にできる: ここのジョブは words.analyze.count のような名前になる。
+    Namespace analyze:
+        Enable c.object src=words/count.c headers=words/headers.f delay=3 As count
+        Enable c.object src=words/freq.c headers=words/headers.f delay=8 As freq
 
     Target bin
         Input
-            objs = ${main.o} ${count.o} ${freq.o}
+            objs = ${main.o} ${analyze.count.o} ${analyze.freq.o}
             lib = ${common.lib.a}
         Output
             exe = build/bin/words
