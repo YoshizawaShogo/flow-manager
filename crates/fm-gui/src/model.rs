@@ -1,4 +1,4 @@
-//! GUI が表示するデータ。実行中なら `.fm/run.sock` からのイベント、そうでなければ
+//! GUI が表示するデータ。実行中なら セッション(`.fm/run-<uid>.sock`)からのイベント、そうでなければ
 //! 中間表現と最新の実行履歴から作る。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

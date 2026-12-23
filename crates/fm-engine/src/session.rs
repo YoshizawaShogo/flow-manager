@@ -177,14 +177,26 @@ pub fn serve(ws: &Workspace, options: &OptionsFn) -> anyhow::Result<()> {
     let _ = nix::unistd::setsid();
     std::fs::create_dir_all(ws.state_dir())?;
     let path = ws.socket_path();
-    if path.exists() {
-        if UnixStream::connect(&path).is_ok() {
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        use std::os::unix::fs::MetadataExt as _;
+        anyhow::ensure!(
+            m.uid() == rustix::process::getuid().as_raw(),
+            "{} belongs to someone else",
+            path.display()
+        );
+        if connect(ws).is_some() {
             // 既に動いているセッションがある。
             return Ok(());
         }
         std::fs::remove_file(&path)?;
     }
-    let listener = UnixListener::bind(&path)?;
+    // 長いパスのまま返ってきたら、代わりの置き場所を使えなかったということ。
+    anyhow::ensure!(
+        path.as_os_str().len() < 108,
+        "no safe place for the session's socket: $XDG_RUNTIME_DIR or /tmp/fm-{} must be your own directory, not writable by others",
+        rustix::process::getuid().as_raw()
+    );
+    let listener = listen(&path)?;
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
         wake: Condvar::new(),
@@ -194,6 +206,10 @@ pub fn serve(ws: &Workspace, options: &OptionsFn) -> anyhow::Result<()> {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                // ほかの人に、この人の権限でジョブを動かさせない。
+                if !is_me(&stream) {
+                    continue;
+                }
                 let shared = Arc::clone(&shared);
                 std::thread::spawn(move || client(stream, &shared));
             }
@@ -436,9 +452,22 @@ fn client(stream: UnixStream, shared: &Arc<Shared>) {
     let _ = writer.join();
 }
 
-/// 動いているセッションに接続する。なければ `None`。
+/// 動いているセッションに接続する。なければ `None`。ほかの人が用意した偽の接続口には、何も送らない。
 pub fn connect(ws: &Workspace) -> Option<UnixStream> {
-    UnixStream::connect(ws.socket_path()).ok()
+    UnixStream::connect(ws.socket_path()).ok().filter(is_me)
+}
+
+/// 本人だけがつなげる接続口を作る。権限を絞るまでの一瞬につながれても、`is_me` で断る。
+fn listen(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// つながった相手のプロセスが、自分のものか(OS が教える UID で確かめる)。
+fn is_me(stream: &UnixStream) -> bool {
+    rustix::net::sockopt::socket_peercred(stream).is_ok_and(|c| c.uid == rustix::process::getuid())
 }
 
 /// セッションに接続する。動いていなければ `fm`(`exe`)で立ち上げる。
@@ -531,5 +560,22 @@ fn read_line_unbuffered(stream: &mut UnixStream) -> Option<String> {
             Ok(1) => line.push(b[0]),
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_user_can_reach_the_session() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let l = listen(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let c = UnixStream::connect(&path).unwrap();
+        assert!(is_me(&c) && is_me(&l.accept().unwrap().0));
     }
 }

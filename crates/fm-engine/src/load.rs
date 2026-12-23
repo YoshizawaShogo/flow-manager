@@ -8,7 +8,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read as _, Seek as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,20 +39,11 @@ impl Load {
     }
 }
 
-/// 札の置き場所。ほかの人には見せず、自分のものだけを使う。
+/// 札の置き場所。
 fn dir() -> Option<PathBuf> {
-    let me = rustix::process::getuid().as_raw();
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_dir());
-    let dir = match base {
-        Some(b) => b.join("fm-load"),
-        None => std::env::temp_dir().join(format!("fm-load-{me}")),
-    };
+    let dir = crate::who::private_dir()?.join("fm-load");
     let _ = DirBuilder::new().mode(0o700).create(&dir);
-    // /tmp に、ほかの人が同じ名前で用意したものは使わない。
-    let m = fs::symlink_metadata(&dir).ok()?;
-    (m.is_dir() && m.uid() == me).then_some(dir)
+    dir.is_dir().then_some(dir)
 }
 
 /// 動いている間、持っておく札。手放すと消える。

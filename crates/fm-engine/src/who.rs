@@ -4,8 +4,8 @@
 //! それを出す。
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::path::{Path, PathBuf};
 
 use nix::unistd::{AccessFlags, Gid, Group, Uid, User};
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,33 @@ pub fn all(ws: &Workspace) -> BTreeMap<String, Writers> {
         .collect()
 }
 
+/// 自分だけが使える、このマシンの一時的な置き場所(接続口など)。用意できなければ `None`。
+///
+/// `$XDG_RUNTIME_DIR` がなければ `/tmp/fm-<uid>`。/tmp の名前は誰でも先に取れるので、自分のもので、
+/// ほかの人が書けないことを確かめてから使う。
+pub fn private_dir() -> Option<PathBuf> {
+    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    if let Some(d) = run.filter(|d| only_mine(d)) {
+        return Some(d);
+    }
+    let me = rustix::process::getuid().as_raw();
+    private_in(&std::env::temp_dir(), &format!("fm-{me}"))
+}
+
+fn private_in(base: &Path, name: &str) -> Option<PathBuf> {
+    let d = base.join(name);
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
+    only_mine(&d).then_some(d)
+}
+
+/// 自分のフォルダで(リンクではなく)、ほかの人が書けないか。
+fn only_mine(d: &Path) -> bool {
+    std::fs::symlink_metadata(d).is_ok_and(|m| {
+        let me = rustix::process::getuid().as_raw();
+        m.is_dir() && m.uid() == me && m.mode() & 0o022 == 0
+    })
+}
+
 /// 自分が書けるか。
 pub fn can_write(root: &Path) -> bool {
     let ok = |p: &Path| nix::unistd::access(p, AccessFlags::W_OK).is_ok();
@@ -145,6 +172,20 @@ mod tests {
         set(dir.path(), 0o555);
         assert_eq!(Writers::of(dir.path()).owner, None);
         set(dir.path(), 0o755);
+    }
+
+    #[test]
+    fn a_place_others_could_have_prepared_is_not_used() {
+        let base = tempfile::tempdir().unwrap();
+        let d = private_in(base.path(), "fm-1").unwrap();
+        assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(private_in(base.path(), "fm-1"), Some(d.clone()));
+        // ほかの人が書けるもの、リンクは使わない。
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(private_in(base.path(), "fm-1"), None);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&d, base.path().join("fm-2")).unwrap();
+        assert_eq!(private_in(base.path(), "fm-2"), None);
     }
 
     #[test]

@@ -397,7 +397,7 @@ AI が `undeclared` と `flowfile` を読んで Flowfile を直せる。
 | `state.jsonl` | 各ターゲットの前回成功時の記録(ハッシュ) |
 | `runs/<id>/` | 実行ごとの `jobs.jsonl`・`summary.json`・`logs/`・`managed/`・`trace/` |
 | `suggestions.jsonl` | 監視で見つけた宣言漏れ |
-| `run.sock` | セッションへの接続口(パスが長すぎるときは `$XDG_RUNTIME_DIR` に置く) |
+| `run-<uid>.sock` | セッションへの接続口。セッションは起動した人の権限でジョブを動かすので、利用者ごとに分け、本人だけがつなげる(両側で相手の UID を確かめる)。パスが長すぎるときは `$XDG_RUNTIME_DIR` か、本人専用の `/tmp/fm-<uid>` に置く |
 | `session.log` | セッション自身のエラー出力 |
 | `variants/<name>/` | 条件ごとの graph・state・runs |
 

@@ -6,7 +6,7 @@
 //! <root>/.fm/state.jsonl      各ターゲットの前回成功時の記録
 //! <root>/.fm/runs/<id>/       実行ごとの履歴(jobs.jsonl・ログ・生成した子)
 //! <root>/.fm/suggestions.jsonl 実行時の監視で見つけた、宣言されていない入出力
-//! <root>/.fm/run.sock         実行中の fm run への接続口
+//! <root>/.fm/run-<uid>.sock   実行中の fm run への接続口(利用者ごと。本人だけがつなげる)
 //! <root>/.fm/variants/<v>/    条件(バリアント)ごとの graph・state・runs
 //! ```
 
@@ -66,17 +66,19 @@ impl Workspace {
         self.state_dir().join("runs")
     }
 
-    /// 実行中の fm run への接続口。Unix ドメインソケットのパス長の上限(約 108 バイト)を
-    /// 超える場合は、`$XDG_RUNTIME_DIR`(なければ /tmp)にワークディレクトリごとの名前で置く。
+    /// 実行中の fm run への接続口。セッションは起動した人の権限でジョブを動かすので、利用者ごとに分ける。
+    /// Unix ドメインソケットのパス長の上限(約 108 バイト)を超える場合は、自分だけが使える場所
+    /// (`who::private_dir`)に、ワークディレクトリごとの名前で置く。
     pub fn socket_path(&self) -> PathBuf {
-        let preferred = self.state_dir().join("run.sock");
+        let me = rustix::process::getuid().as_raw();
+        let preferred = self.state_dir().join(format!("run-{me}.sock"));
         if preferred.as_os_str().len() < 100 {
             return preferred;
         }
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|d| d.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
+        // 安全な場所がなければ、長いままのパスを返す(接続口を作れず、理由つきで失敗する)。
+        let Some(dir) = crate::who::private_dir() else {
+            return preferred;
+        };
         // ブランチの中は本体と同じパスに見えるので、ブランチの名前も混ぜる。
         let mut key = self.state_dir().as_os_str().as_encoded_bytes().to_vec();
         if let Some(b) = crate::branch::current(self) {
