@@ -2087,7 +2087,13 @@ impl App {
                                 self.start_typing();
                             } else if self.focus != Focus::Terminal {
                                 self.focus = Focus::Tree;
-                                self.message.set("i: type into the running job".into());
+                                // 打てるとき(動いているとき)だけ、打ち方を知らせる。
+                                if let Some(t) = self
+                                    .selected_target()
+                                    .filter(|t| self.status_of(t) == JobStatus::Running)
+                                {
+                                    self.message.set(format!("press i to type into {t}"));
+                                }
                             }
                         }
                         Right::Shell => self.focus = Focus::Terminal,
@@ -3155,6 +3161,29 @@ mod tests {
         // 取り込むものがなければ、窓は出さない。
         ask(&mut a, "x", Vec::new());
         assert!(a.merge.is_none() && answer().is_err());
+    }
+
+    #[test]
+    fn clicking_the_console_tells_how_to_type_only_while_the_job_runs() {
+        let mut a = app();
+        a.selected = Some("rtl.a".into());
+        a.right = Right::Console;
+        let r = view::areas(&a).right;
+        let click = |a: &mut App| {
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x + 3,
+                row: r.y + 3,
+                modifiers: KeyModifiers::NONE,
+            })));
+        };
+        click(&mut a);
+        assert_eq!(a.message.get(), None);
+        a.status.insert("rtl.a".into(), JobStatus::Running);
+        click(&mut a);
+        assert_eq!(a.message.get(), Some("press i to type into rtl.a"));
+        // クリックしただけでは、キーはジョブに送られない。
+        assert_eq!(a.focus, Focus::Tree);
     }
 
     #[test]
