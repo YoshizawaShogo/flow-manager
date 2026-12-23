@@ -193,10 +193,11 @@ impl Shown {
             Shown::Status(JobStatus::Waiting) => 6,
             Shown::Status(JobStatus::Skipped) => 5,
             Shown::Changed => 4,
-            Shown::Undecided => 3,
-            Shown::Unknown => 2,
-            Shown::Status(JobStatus::Ok) => 1,
-            Shown::Status(JobStatus::UpToDate) => 0,
+            // まとめは、今あるはずのジョブで決める(親が動くなら、親の ↻ が出る)。
+            Shown::Undecided => 0,
+            Shown::Unknown => 3,
+            Shown::Status(JobStatus::Ok) => 2,
+            Shown::Status(JobStatus::UpToDate) => 1,
         }
     }
 }
@@ -2082,6 +2083,14 @@ impl App {
             self.param_scroll = self.param_selected;
         } else if self.param_selected >= self.param_scroll + height {
             self.param_scroll = self.param_selected + 1 - height;
+        }
+    }
+
+    /// ジョブを見るときの右ペインのタブ(左がブランチの一覧なら、戻ったときのもの)。
+    pub fn jobs_tab(&self) -> Right {
+        match self.left {
+            Left::Jobs => self.right,
+            Left::Branches => self.jobs_right,
         }
     }
 

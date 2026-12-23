@@ -131,7 +131,13 @@ pub fn enter_branch(root: &Path, branch: Option<&Path>) -> anyhow::Result<()> {
     fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).context("cannot write gid_map")?;
     make_private()?;
     // 重ねると隠れるので、本体を先に開いておく。
-    let main = fs::File::open(&main_src).with_context(|| {
+    // 中を一覧できないフォルダでも通れるように、場所だけを指すものとして開く。
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut as_place = fs::OpenOptions::new();
+    as_place
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_PATH.bits());
+    let main = as_place.open(&main_src).with_context(|| {
         format!(
             "cannot open the main work directory at {}",
             main_src.display()

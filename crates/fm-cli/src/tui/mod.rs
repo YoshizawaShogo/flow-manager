@@ -14,12 +14,13 @@
 
 mod app;
 mod keys;
+mod saved;
 mod shell;
 mod status;
 mod view;
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,28 +97,67 @@ pub struct Start<'a> {
     pub stay: bool,
     /// ブランチの一覧を出して始める(一覧から移ってきたとき)。
     pub list: bool,
+    /// 開いてすぐに知らせること。
+    pub note: Option<&'a str>,
 }
 
-/// 最後に閉じたときに開いていたブランチの置き場所(本体を何人かで使うので、人ごとに分ける)。
-fn last_branch_file(ws: &Workspace) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    Some(ws.fm_dir().join(format!("last-branch-{uid}")))
-}
-
-/// 前に閉じたときのブランチ(まだあれば)。
-fn last_branch(ws: &Workspace) -> Option<String> {
-    let name = std::fs::read_to_string(last_branch_file(ws)?).ok()?;
-    let name = name.trim();
-    let known = fm_engine::branch::list(ws);
-    known
-        .iter()
-        .any(|b| b.name == name)
-        .then(|| name.to_string())
+/// 本体が読めないとき: 読めるブランチを開く(前に見ていたものを先に)。なければ、理由を出して終わる。
+fn open_another(
+    ctx: &Ctx<'_>,
+    ws: &Workspace,
+    last: Option<&str>,
+    why: &std::io::Error,
+) -> anyhow::Result<ExitCode> {
+    use fm_engine::branch;
+    let mut names: Vec<String> = branch::list(ws).into_iter().map(|b| b.name).collect();
+    names.sort_by_key(|n| Some(n.as_str()) != last);
+    let ok = |n: &String| saved::readable(&branch::branch_dir(ws, n)).is_ok();
+    if let Some(n) = names.iter().find(|n| ok(n)) {
+        let note = format!("main cannot be read ({why}); opened {n} instead");
+        return crate::commands::open_tui_in(ctx, n, note);
+    }
+    let owner = {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::fs::metadata(&ws.root);
+        dir.map_or("its owner".into(), |m| fm_engine::who::user_name(m.uid()))
+    };
+    crate::error!("cannot read the flow in {}: {why}", ws.root.display());
+    let others = match names.len() {
+        0 => String::new(),
+        n => format!("none of its {n} branch(es) can be read either; "),
+    };
+    crate::info!("{others}ask {owner} for the permission");
+    Ok(ExitCode::FAILURE)
 }
 
 pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     let ws = ctx.workspace()?;
+    let saved = saved::load(&ws);
+    let in_main = fm_engine::branch::current(&ws).is_none();
+    if in_main && let Err(e) = saved::readable(&ws.root) {
+        return open_another(ctx, &ws, saved.last(), &e);
+    }
+    // 前に閉じたときのブランチから始める。もう開けなければ、本体のまま、そのことを知らせる。
+    let mut reopen = None;
+    let mut note = start.note.map(String::from);
+    if in_main
+        && start.next.is_none()
+        && !start.stay
+        && let Some(name) = saved.last()
+    {
+        let dir = fm_engine::branch::branch_dir(&ws, name);
+        match saved::readable(&dir) {
+            Ok(()) => reopen = Some(name.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                note = Some(format!("branch {name} is gone; opened main instead"));
+            }
+            Err(e) => {
+                note = Some(format!(
+                    "branch {name} cannot be read ({e}); opened main instead"
+                ));
+            }
+        }
+    }
     let graph = match fm_engine::load_or_compile(&ws) {
         Ok((g, _)) => g,
         Err(diags) => {
@@ -135,12 +175,8 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
         .remove(fm_engine::merge::MAIN)
         .unwrap_or_default();
     app.branch_at = app.here().to_string();
-    if start.list {
-        // 一覧は、このすぐ上で読んである。
-        app.show_left(app::Left::Branches, &mut Vec::new());
-    }
-    if let Some(w) = start.left {
-        app.left_width = w;
+    if let Some(n) = note {
+        app.notify(Level::Warning, None, n);
     }
     app.seen_merge = fm_engine::merge::read_mark(&ws);
     let stale = fm_engine::stale_reasons(&ws, &graph);
@@ -168,7 +204,23 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let size = terminal.size()?;
     app.size = (size.width, size.height);
-    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws, &paused, start);
+    saved.restore(&mut app);
+    if start.list {
+        app.show_left(app::Left::Branches, &mut Vec::new());
+    }
+    if let Some(w) = start.left {
+        app.left_width = w;
+    }
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &rx,
+        &tx,
+        &ws,
+        &paused,
+        start,
+        reopen,
+    );
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
@@ -183,6 +235,7 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -191,6 +244,7 @@ fn event_loop(
     ws: &Workspace,
     paused: &AtomicBool,
     how: &Start<'_>,
+    mut reopen: Option<String>,
 ) -> anyhow::Result<()> {
     // 動作確認用: FM_TUI_DUMP=path なら、終了時に最後の画面を文字で書き出す。
     let dump = std::env::var_os("FM_TUI_DUMP");
@@ -215,17 +269,16 @@ fn event_loop(
     {
         let mut first = Vec::new();
         app.check_outdated(&mut first);
+        if app.jobs_tab() == app::Right::Params {
+            first.push(Effect::LoadParams);
+        }
         for e in first {
             execute_effect(e, app, tx, ws, &mut link);
         }
     }
     let mut looked = Instant::now();
-    if how.next.is_none()
-        && !how.stay
-        && app.branch.is_none()
-        && let Some(name) = last_branch(ws)
-    {
-        let _ = tx.send(AppEvent::Restore(name));
+    if let Some(name) = &reopen {
+        let _ = tx.send(AppEvent::Restore(name.clone()));
     }
     loop {
         if looked.elapsed() > LOOK {
@@ -260,7 +313,11 @@ fn event_loop(
                     }
                     continue;
                 }
-                if let Some(last) = switch_branch(terminal, paused, app, ws, name) {
+                if let Some(last) = {
+                    // 一覧から移ったなら一覧のまま、前の続きを開くなら、そこで見ていた画面にする。
+                    let list = reopen.take().is_none();
+                    switch_branch(terminal, paused, app, ws, name, list)
+                } {
                     // 離れていた間に実行が終わっているかもしれないので、届いているものを先に反映する。
                     while let Ok(e) = rx.try_recv() {
                         app.update(e);
@@ -293,13 +350,9 @@ fn event_loop(
             }
         }
         if done {
-            // ブランチの中で起動したものは、いつもそこから始まるので覚えない。
-            if how.next.is_none() && app.branch.is_none() {
-                let at = closed_in.as_deref().unwrap_or(fm_engine::merge::MAIN);
-                if let Some(file) = last_branch_file(ws) {
-                    let _ = std::fs::write(file, format!("{at}\n"));
-                }
-            }
+            // 次に始めるブランチは、最初に起動したものだけが覚える。
+            let last = closed_in.as_deref().unwrap_or(app.here());
+            saved::save(app, ws, how.next.is_none().then_some(last));
             if let Some(path) = &dump {
                 let _ = std::fs::write(path, &last_screen);
             }
@@ -811,10 +864,9 @@ fn switch_branch(
     app: &mut App,
     ws: &Workspace,
     name: &str,
+    mut list: bool,
 ) -> Option<String> {
     let mut name = name.to_string();
-    // 一覧から選んで移ったなら、移った先でも一覧のままにする(起動時に前のブランチを開くときは Jobs)。
-    let mut list = app.left == app::Left::Branches;
     loop {
         match open_branch(terminal, paused, app, ws, &name, list) {
             Ok(None) => return Some(name),
@@ -856,9 +908,8 @@ fn open_branch(
     std::fs::File::create_new(&file)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["tui", "--branch", name, "--next"]).arg(&file);
-    cmd.args(["--left", &app.left_width.to_string()]);
     if list {
-        cmd.arg("--list");
+        cmd.args(["--list", "--left", &app.left_width.to_string()]);
     }
     // `-C` で外から開いたときも、同じワークディレクトリを見つけられるように。
     if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {

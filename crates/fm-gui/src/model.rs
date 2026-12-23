@@ -47,7 +47,8 @@ impl Shown {
             Shown::Status(JobStatus::Queued) => 6,
             Shown::Status(JobStatus::Skipped) => 5,
             Shown::Changed => 4,
-            Shown::Undecided => 3,
+            // まとめは、今あるはずのジョブで決める(親が動くなら、親の ↻ が出る)。
+            Shown::Undecided => 0,
             Shown::Status(JobStatus::Waiting) => 2,
             Shown::Status(JobStatus::Ok | JobStatus::UpToDate) => 1,
         }

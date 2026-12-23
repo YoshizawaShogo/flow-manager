@@ -77,7 +77,8 @@ pub fn missing_inputs(ws: &Workspace, graph: &Graph) -> Vec<Missing> {
 
 /// 今の中間表現で確かめる(`fm build` はしない)。
 pub fn check(ws: &Workspace) -> anyhow::Result<Checked> {
-    let state = StateDb::open(&ws.state_dir())?;
+    // 見るだけなので、書き込めない人でも調べられるように。
+    let state = StateDb::read_only(&ws.state_dir());
     let last_ran = state
         .records()
         .map(|(n, r)| {

@@ -71,6 +71,12 @@ pub fn session_options(
     Ok(opts)
 }
 
+/// `name` の TUI に置き換わる(本体が読めないとき)。`note` は、開いた画面で知らせる。
+pub fn open_tui_in(ctx: &Ctx<'_>, name: &str, note: String) -> anyhow::Result<ExitCode> {
+    let args = ["tui".into(), "--stay".into(), "--note".into(), note];
+    branch::switch(ctx, name, &args, true)
+}
+
 /// `fm accept`: 今のファイルの状態を、ジョブの前回の結果として記録し直す。
 fn accept(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
     let ws = ctx.workspace()?;
@@ -139,6 +145,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             left,
             stay,
             list,
+            note,
         } => crate::tui::run(
             &ctx,
             &crate::tui::Start {
@@ -146,6 +153,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
                 left: *left,
                 stay: *stay,
                 list: *list,
+                note: note.as_deref(),
             },
         ),
         Command::Tui {
@@ -154,6 +162,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             left,
             stay: _,
             list,
+            note,
         } => {
             let mut args = vec!["tui".to_string(), "--stay".into()];
             if let Some(n) = next {
@@ -161,6 +170,9 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             }
             if let Some(w) = left {
                 args.extend(["--left".into(), w.to_string()]);
+            }
+            if let Some(n) = note {
+                args.extend(["--note".into(), n.clone()]);
             }
             if *list {
                 args.push("--list".into());

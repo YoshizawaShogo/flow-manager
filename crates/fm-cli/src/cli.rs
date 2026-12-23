@@ -126,6 +126,9 @@ pub enum Command {
         /// Start with the list of branches (used by the TUI that opened this one)
         #[arg(long, hide = true)]
         list: bool,
+        /// Something to tell at the start (used when another branch had to be opened)
+        #[arg(long, hide = true)]
+        note: Option<String>,
     },
     /// List, create or delete branches (parts of the flow developed separately)
     Branch {
