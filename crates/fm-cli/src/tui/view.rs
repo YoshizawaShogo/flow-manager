@@ -272,7 +272,8 @@ pub fn areas(app: &App) -> Areas {
     Areas {
         left_tabs,
         tree,
-        notices,
+        // 広げたときは、下の列を除いた全体に重ねる。
+        notices: if app.notices_big { main } else { notices },
         tabs,
         right,
         bar,
@@ -506,6 +507,10 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         key("Esc", "clear what is picked"),
         key("← → Enter", "fold / unfold a group"),
         key("Tab", "switch between jobs and notices"),
+        key(
+            "n",
+            "show the notices on the whole screen (or click their title)",
+        ),
         key("[ ]  wheel", "scroll the right pane"),
         key("drag", "the line between the panes changes their width"),
         key("Ctrl-O", "leave the right pane (stop typing / editing)"),
@@ -580,9 +585,12 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
         Left::Jobs => draw_tree(f, app, a.tree),
         Left::Branches => draw_branches(f, app, a.tree),
     }
-    draw_notices(f, app, a.notices);
     draw_tabs(f, app, a.tabs);
     draw_right(f, app, a.right);
+    if app.notices_big {
+        f.render_widget(Clear, a.notices);
+    }
+    draw_notices(f, app, a.notices);
     draw_bar(f, app, a.bar);
     if app.menu {
         draw_menu(f, app);
@@ -838,7 +846,12 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn draw_notices(f: &mut Frame<'_>, app: &App, area: Rect) {
-    let title = format!(" notices ({}) ", app.notices.len());
+    let n = app.notices.len();
+    let title = if app.notices_big {
+        format!(" notices ({n}) ── Enter or click: go to the job · c: clear · Esc: back ")
+    } else {
+        format!(" notices ({n}) ── n: enlarge ")
+    };
     let blk = block(title, app.focus == Focus::Notices);
     let inner = blk.inner(area);
     f.render_widget(blk, area);
@@ -874,12 +887,25 @@ pub fn notice_rows(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
         if app.focus == Focus::Notices && i == app.notice_selected {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        for (k, text) in wrap_words(&n.text, width.saturating_sub(2).max(1))
-            .into_iter()
-            .enumerate()
-        {
+        // 広いときは、出した時刻も添える。
+        let time = if app.notices_big {
+            format!(
+                "{}  ",
+                when(n.at_ms, fm_engine::hash::now_ms(), app.tz_offset)
+            )
+        } else {
+            String::new()
+        };
+        let room = width.saturating_sub(2 + time.len()).max(1);
+        for (k, text) in wrap_words(&n.text, room).into_iter().enumerate() {
             let head = if k == 0 { format!("{m} ") } else { "  ".into() };
+            let time = if k == 0 {
+                time.clone()
+            } else {
+                " ".repeat(time.len())
+            };
             let line = Line::from(vec![
+                Span::styled(time, Style::new().fg(Color::DarkGray)),
                 Span::styled(head, Style::new().fg(color)),
                 Span::styled(text, style),
             ]);

@@ -90,6 +90,8 @@ pub struct NoticeItem {
     /// 入力待ちの知らせ(解除されたら消す)。
     pub input_wait: bool,
     pub about: About,
+    /// 出した時刻(大きく表示したときに添える)。
+    pub at_ms: u64,
 }
 
 /// 何についての知らせか。`Event` 以外は、直れば消える。
@@ -343,6 +345,8 @@ pub struct App {
     pub tree_scroll: usize,
     pub notice_selected: usize,
     pub notice_scroll: usize,
+    /// お知らせを画面いっぱいに出している。
+    pub notices_big: bool,
     pub focus: Focus,
     pub right: Right,
     /// 出力の表示位置(末尾から何行遡っているか)。0 なら末尾に追従。
@@ -442,6 +446,7 @@ impl App {
             tree_scroll: 0,
             notice_selected: 0,
             notice_scroll: 0,
+            notices_big: false,
             focus: Focus::Tree,
             right: Right::Console,
             main_writable: true,
@@ -622,6 +627,7 @@ impl App {
             text,
             input_wait: false,
             about: About::Event,
+            at_ms: fm_engine::hash::now_ms(),
         });
     }
 
@@ -651,6 +657,7 @@ impl App {
                 text,
                 input_wait: false,
                 about,
+                at_ms: fm_engine::hash::now_ms(),
             });
         }
         self.notice_selected = self
@@ -1265,6 +1272,7 @@ impl App {
                         text: format!("{name} is waiting for input ({detail}); Enter here to type"),
                         input_wait: true,
                         about: About::Event,
+                        at_ms: fm_engine::hash::now_ms(),
                     });
                 } else {
                     self.waiting_input.remove(&name);
@@ -1459,8 +1467,10 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('n') => self.enlarge_notices(!self.notices_big),
+            KeyCode::Esc if self.notices_big => self.enlarge_notices(false),
             KeyCode::Char('q') => self.quit_unless_running(fx),
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab | KeyCode::BackTab if !self.notices_big => {
                 self.focus = if self.focus == Focus::Tree && !self.notices.is_empty() {
                     Focus::Notices
                 } else {
@@ -1523,6 +1533,14 @@ impl App {
         }
     }
 
+    /// お知らせを画面いっぱいに広げるか、元に戻す。
+    fn enlarge_notices(&mut self, big: bool) {
+        self.notices_big = big;
+        self.notice_scroll = usize::MAX;
+        self.notice_selected = self.notices.len().saturating_sub(1);
+        self.focus = if big { Focus::Notices } else { Focus::Tree };
+    }
+
     fn notice_key(&mut self, k: KeyEvent) {
         let n = self.notices.len();
         match k.code {
@@ -1537,6 +1555,7 @@ impl App {
                 self.notices.retain(|x| x.input_wait);
                 self.notice_selected = 0;
                 self.notice_scroll = 0;
+                self.notices_big = false;
                 self.focus = Focus::Tree;
             }
             _ => {}
@@ -1559,6 +1578,7 @@ impl App {
             return;
         };
         if let Some(t) = &n.target {
+            self.notices_big = false;
             self.unpick();
             if self.left == Left::Branches {
                 self.left = Left::Jobs;
@@ -2138,6 +2158,7 @@ impl App {
             return;
         }
         self.left = left;
+        self.notices_big = false;
         self.focus = Focus::Tree;
         self.page_scroll = 0;
         match left {
@@ -2275,6 +2296,7 @@ impl App {
 
     /// 右ペインのタブを切り替える。
     pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
+        self.notices_big = false;
         match tab {
             Right::Console | Right::Target | Right::Help | Right::Branch => {
                 self.right = tab;
@@ -2360,6 +2382,12 @@ impl App {
                     }
                     return;
                 }
+                // お知らせの題の行は、広げるか戻す。
+                if inside(a.notices) && y == a.notices.y && x != a.divider {
+                    self.stop_editing();
+                    self.enlarge_notices(!self.notices_big);
+                    return;
+                }
                 // 編集中の行以外をクリックしたら、編集をやめる。
                 let on_row = inside(a.right).then(|| self.param_row_at(y)).flatten();
                 if self.editing.is_some() {
@@ -2369,7 +2397,7 @@ impl App {
                     }
                     self.stop_editing();
                 }
-                if x == a.divider && y < a.bar.y {
+                if x == a.divider && y < a.bar.y && !self.notices_big {
                     self.dragging = true;
                 } else if inside(a.bar) {
                     if let Some(b) = view::button_at(self, x) {
@@ -2378,6 +2406,13 @@ impl App {
                 } else if inside(a.tabs) {
                     if let Some(t) = view::tab_at(self, x) {
                         self.select_tab(t, fx);
+                    }
+                } else if self.notices_big {
+                    let width = usize::from(a.notices.width.saturating_sub(2));
+                    let row = usize::from(y - a.notices.y - 1) + view::notice_top(self);
+                    let row = view::notice_rows(self, width).get(row).map(|(i, _)| *i);
+                    if let Some(row) = row {
+                        self.open_notice(row);
                     }
                 } else if inside(a.left_tabs) {
                     if let Some(l) = view::left_tab_at(self, x) {
@@ -2492,7 +2527,9 @@ impl App {
                 } else {
                     3
                 };
-                if inside(a.tree) && self.left == Left::Branches {
+                if self.notices_big {
+                    self.notice_scroll = view::notice_top(self).saturating_add_signed(delta);
+                } else if inside(a.tree) && self.left == Left::Branches {
                     let row = self.branch_row();
                     self.look_at_branch(row.saturating_add_signed(delta.signum()));
                 } else if inside(a.tree) {
@@ -3805,6 +3842,44 @@ mod tests {
         assert_eq!(a.update(key(KeyCode::Char('y'))), [Effect::Reload]);
         a.reload = Some(ReloadAsk { gone: Vec::new() });
         assert!(a.update(key(KeyCode::Esc)).is_empty() && a.reload.is_none());
+    }
+
+    #[test]
+    fn notices_can_fill_the_screen() {
+        let mut a = app();
+        a.right = Right::Target;
+        for k in 0..60 {
+            let job = (k == 3).then(|| "cpu.alu".to_string());
+            a.notify(Level::Error, job, format!("problem {k}"));
+        }
+        let click = |a: &mut App, column, row| {
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })));
+        };
+        let small = view::areas(&a).notices;
+        assert!(small.height * 3 <= a.size.1);
+        // 題の行をクリックすると広がり、新しいものから見える。
+        click(&mut a, small.x + 3, small.y);
+        let big = view::areas(&a).notices;
+        assert_eq!((big.x, big.y, big.width), (0, 0, a.size.0));
+        assert_eq!(a.notice_selected, 59);
+        assert!(view::notice_top(&a) > 0);
+        // もう一度で戻る。n と Esc でも同じ。
+        click(&mut a, big.x + 3, big.y);
+        assert_eq!(view::areas(&a).notices, small);
+        a.update(key(KeyCode::Char('n')));
+        a.update(key(KeyCode::Esc));
+        assert!(!a.notices_big);
+        // ジョブの知らせを選ぶと、元の画面に戻ってそのジョブへ飛ぶ。
+        a.update(key(KeyCode::Char('n')));
+        a.notice_scroll = 0;
+        click(&mut a, 5, 1 + 3);
+        assert!(!a.notices_big);
+        assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
     }
 
     #[test]
