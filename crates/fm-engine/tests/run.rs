@@ -1312,3 +1312,39 @@ Target down
     assert_eq!(r.done, ["down"]);
     assert_eq!(r.skipped, [("up".to_string(), FIXED.to_string())]);
 }
+
+#[test]
+fn a_run_tells_how_many_jobs_it_may_use_while_it_goes() {
+    let env = setup(
+        "Target a\n    Run\n        sleep 0.6\nTarget b\n    Run\n        sleep 0.6\nTarget c\n    Input\n        a = ${a}\n    Run\n        sleep 0.6\n",
+    );
+    let mine = || -> usize {
+        let all = fm_engine::load::running();
+        let mine = all.iter().filter(|l| l.root == env.ws.root);
+        mine.map(|l| l.jobs).sum()
+    };
+    assert_eq!(mine(), 0);
+    let seen = std::thread::scope(|s| {
+        let run = s.spawn(|| {
+            let opts = RunOptions {
+                jobs: 2,
+                ..RunOptions::default()
+            };
+            run_with(&env, &[], opts)
+        });
+        let mut seen = Vec::new();
+        while !run.is_finished() {
+            let n = mine();
+            if seen.last() != Some(&n) {
+                seen.push(n);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(run.join().unwrap().0);
+        seen
+    });
+    // 残りが 3 つでも上限の 2、最後は残りの 1。
+    let busy: Vec<usize> = seen.into_iter().filter(|n| *n > 0).collect();
+    assert_eq!(busy, [2, 1]);
+    assert_eq!(mine(), 0);
+}

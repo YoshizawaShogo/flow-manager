@@ -17,6 +17,7 @@ pub mod health;
 pub mod history;
 pub mod license;
 pub mod link;
+pub mod load;
 pub mod lock;
 pub mod managed;
 pub mod merge;

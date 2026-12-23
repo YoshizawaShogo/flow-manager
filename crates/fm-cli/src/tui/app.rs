@@ -113,6 +113,8 @@ pub struct Confirm {
     pub request: RunRequest,
     /// 開いていない別のブランチ(か本体)で動かすなら、その名前。
     pub branch: Option<String>,
+    /// 今動いている、自分のほかの実行(このマシンの全部)。
+    pub others: Vec<fm_engine::load::Load>,
     pub will_run: usize,
     pub up_to_date: usize,
     pub estimate_ms: u64,
@@ -328,6 +330,8 @@ pub struct App {
     pub params_all: bool,
     /// この TUI が開いた GUI への送り口。
     pub gui: Option<std::sync::mpsc::Sender<Link>>,
+    /// ワークディレクトリ(ほかの実行の場所を短く書くため)。
+    pub root: std::path::PathBuf,
     /// GUI を開いている途中か、開いている。
     gui_open: bool,
     /// GUI と最後に合わせた選択。
@@ -438,6 +442,7 @@ impl App {
             editing: None,
             params_all: false,
             gui: None,
+            root: std::path::PathBuf::new(),
             gui_open: false,
             shared: None,
             from_gui: None,

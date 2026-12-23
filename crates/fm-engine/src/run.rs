@@ -458,8 +458,22 @@ impl Runner<'_> {
         }
     }
 
+    /// 同時に動かしうるジョブの数: `-j` と、まだ終わっていないジョブの数の小さい方。
+    fn load(&self) -> usize {
+        let left = self.nodes.iter().filter(|(n, x)| {
+            let runs = self.graph.target(n).is_none_or(|t| !t.run.is_empty());
+            x.status.is_none_or(|s| !s.is_done()) && runs
+        });
+        left.count().min(self.opts.jobs.max(1))
+    }
+
     fn main_loop(&mut self, interrupt: &AtomicBool) {
+        // ほかの実行を始めるときに、合計を知らせられるように。
+        let mut ticket = crate::load::Ticket::put(self.ws, self.load());
         loop {
+            if let Some(t) = &mut ticket {
+                t.set(self.load());
+            }
             if interrupt.load(Ordering::SeqCst) && !self.stopping {
                 self.message("warning", "interrupted; stopping running jobs");
                 self.stop_all();

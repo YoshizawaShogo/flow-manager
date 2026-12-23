@@ -208,6 +208,7 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
         .remove(fm_engine::merge::MAIN)
         .unwrap_or_default();
     app.branch_at = app.here().to_string();
+    app.root.clone_from(&ws.root);
     if let Some(n) = note {
         app.notify(Level::Warning, None, n);
     }
@@ -744,6 +745,7 @@ fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, 
     Ok(Confirm {
         request: req,
         branch: None,
+        others: fm_engine::load::running(),
         will_run: p.will_run.len(),
         up_to_date: p.up_to_date.len(),
         estimate_ms: p.estimate_ms,

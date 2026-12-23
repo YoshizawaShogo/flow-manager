@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use fm_engine::load;
 use fm_engine::session::{self, RunRequest};
 use fm_engine::{Event, Plan, RunOptions, StateDb, Workspace};
 
@@ -51,6 +52,18 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
             plan.up_to_date.len()
         );
         return Ok(ExitCode::SUCCESS);
+    }
+    let mine = plan_opts.jobs.min(plan.will_run.len());
+    if let Some(t) = load::together(&ws, &load::running(), mine) {
+        let text = format!(
+            "with your other runs, up to {} jobs at a time: {mine} here, {}",
+            t.total, t.others
+        );
+        if t.over {
+            warning!("{text}; this machine has {} CPUs", load::cpus());
+        } else {
+            info!("{text}");
+        }
     }
     if !confirm(&plan, &plan_opts, args.yes)? {
         return Ok(ExitCode::FAILURE);

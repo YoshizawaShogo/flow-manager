@@ -2230,6 +2230,29 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
         Span::styled("[+]", button),
         Span::styled("   -j; kept until you close the TUI", dim),
     ]));
+    // `-j` は 1 つの実行の中の上限なので、ほかにも動かしていれば合計を書く。
+    let here = fm_engine::Workspace {
+        root: app.root.clone(),
+        variant: None,
+    };
+    let mine = app.run_jobs.min(c.will_run);
+    if let Some(t) = fm_engine::load::together(&here, &c.others, mine) {
+        let mut text = format!(
+            "With your other runs, up to {} at a time: {mine} here, {}.",
+            t.total, t.others
+        );
+        let mut style = Style::new().fg(Color::Gray);
+        if t.over {
+            text = format!(
+                "! {text} This machine has {} CPUs.",
+                fm_engine::load::cpus()
+            );
+            style = Style::new().fg(Color::Yellow);
+        }
+        for t in wrap_words(&text, inner_w.saturating_sub(2)) {
+            lines.push(Line::styled(format!("  {t}"), style));
+        }
+    }
 
     // 3. 押すところ
     lines.push(Line::raw(""));
