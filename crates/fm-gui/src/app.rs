@@ -317,6 +317,18 @@ fn fill(s: Shown) -> Color32 {
     Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
 }
 
+/// 右上がりの斜線で網掛けにする。
+fn hatch(ui: &egui::Ui, r: Rect, c: Color32) {
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let mut x = r.left() - r.height();
+    while x < r.right() {
+        let from = Pos2::new(x, r.bottom());
+        let to = Pos2::new(x + r.height(), r.top());
+        p.line_segment([from, to], Stroke::new(2.0, c));
+        x += 9.0;
+    }
+}
+
 fn mark(s: Shown) -> &'static str {
     let s = match s {
         Shown::Changed => return "⟳",
@@ -705,7 +717,7 @@ impl GuiApp {
         let s = self.model.shown_all(n.targets());
         let fixed = n.targets().iter().all(|t| self.model.is_fixed(t));
         let c = if fixed {
-            Color32::from_gray(130)
+            color(s).gamma_multiply(0.65)
         } else {
             color(s)
         };
@@ -1077,22 +1089,20 @@ impl GuiApp {
     fn node(&self, ui: &egui::Ui, n: &Node, r: Rect, selected: bool) -> egui::Response {
         let painter = ui.painter();
         let s = self.model.shown_all(n.jobs.iter().map(String::as_str));
-        // ブランチの範囲外で動かないものは、灰色にして見分けられるようにする。
+        // ブランチの範囲外で動かないものは、状態の色(済みなら緑)のまま網掛けにする。結果はあるが、
+        // ここでは動かない、ということ。
         let fixed = n.jobs.iter().all(|j| self.model.is_fixed(j));
-        let (back, edge, ink) = if fixed {
-            let g = Color32::from_gray;
-            (g(38), g(95), g(150))
-        } else {
-            (fill(s), color(s), Color32::WHITE)
-        };
         let paper = |r: Rect| {
             painter.rect(
                 r,
                 CornerRadius::same(5),
-                back,
-                Stroke::new(1.5, edge),
+                fill(s),
+                Stroke::new(1.5, color(s)),
                 StrokeKind::Inside,
             );
+            if fixed {
+                hatch(ui, r.shrink(1.5), color(s).gamma_multiply(0.45));
+            }
         };
         if n.folded {
             paper(r.translate(Vec2::splat(5.0)));
@@ -1126,7 +1136,7 @@ impl GuiApp {
             Align2::CENTER_CENTER,
             text,
             FontId::proportional(13.0),
-            ink,
+            Color32::WHITE,
         );
         ui.interact(r, ui.scope_id().with(&n.name), Sense::click())
             .on_hover_text(hint)
