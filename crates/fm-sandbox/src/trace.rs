@@ -129,7 +129,7 @@ mod imp {
     type Pending = Vec<(Op, PathBuf)>;
 
     pub fn run(command: &[String]) -> anyhow::Result<(i32, TraceResult)> {
-        let exe = std::env::current_exe().context("cannot locate fm")?;
+        let exe = crate::current_exe().context("cannot locate fm")?;
         let child = std::process::Command::new(exe)
             .arg("__tracee")
             .arg("--")

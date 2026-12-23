@@ -34,7 +34,7 @@ impl Shell {
         let master = File::from(pty.master);
         let slave = File::from(pty.slave);
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let exe = std::env::current_exe()?;
+        let exe = fm_sandbox::current_exe()?;
         let mut cmd = Command::new(exe);
         cmd.arg("__pty")
             .arg("--")

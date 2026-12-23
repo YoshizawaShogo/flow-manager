@@ -742,7 +742,7 @@ impl Runner<'_> {
     fn enable_env(&self, name: &str) -> anyhow::Result<Vec<(String, String)>> {
         let bin = self.run.path.join("managed").join(format!("{name}.bin"));
         std::fs::create_dir_all(&bin)?;
-        let exe = std::env::current_exe().context("cannot locate the fm executable")?;
+        let exe = fm_sandbox::current_exe().context("cannot locate the fm executable")?;
         let link = bin.join("Enable");
         if !link.exists() {
             std::os::unix::fs::symlink(&exe, &link)?;

@@ -41,12 +41,13 @@ pub enum Button {
     Quit,
     Reload,
     Accept,
+    Gui,
     More,
 }
 
 impl Button {
     /// すべてのコマンド(キーを探すとき)。
-    pub const ALL: [Button; 10] = [
+    pub const ALL: [Button; 11] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
@@ -56,6 +57,7 @@ impl Button {
         Button::Quit,
         Button::Reload,
         Button::Accept,
+        Button::Gui,
         Button::More,
     ];
     /// 下の列に出すもの。
@@ -68,13 +70,14 @@ impl Button {
         Button::More,
     ];
     /// More のメニューに出すもの(下の列のものも含めて、全部)。
-    pub const MENU: [Button; 9] = [
+    pub const MENU: [Button; 10] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
         Button::RerunFailed,
         Button::Reload,
         Button::Accept,
+        Button::Gui,
         Button::StopJob,
         Button::StopAll,
         Button::Quit,
@@ -91,6 +94,7 @@ impl Button {
             Button::Quit => 'q',
             Button::Reload => 'R',
             Button::Accept => 'A',
+            Button::Gui => 'g',
             Button::More => 'm',
         }
     }
@@ -107,6 +111,7 @@ impl Button {
             Button::Quit => "close (the run goes on in the background)",
             Button::Reload => "re-read files and the Flowfile; mark what changed (↻)",
             Button::Accept => "treat the selection as up to date without running it",
+            Button::Gui => "open the graph and the timeline in a window",
             Button::More => "",
         }
     }
@@ -122,6 +127,7 @@ impl Button {
             Button::Quit => "Quit",
             Button::Reload => "Reload",
             Button::Accept => "Accept",
+            Button::Gui => "Open GUI",
             Button::More => "More…",
         }
     }

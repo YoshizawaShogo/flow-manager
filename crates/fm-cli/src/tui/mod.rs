@@ -54,6 +54,8 @@ pub enum AppEvent {
     },
     DetailsLoaded(Vec<fm_graph::Target>),
     Message(String),
+    /// 裏で行ったことの失敗(お知らせに残す)。
+    Problem(String),
     /// 今実行したら動くジョブと理由。
     Checked(Result<app::Checked, String>),
     Tick,
@@ -217,6 +219,18 @@ fn execute_effect(
         // 端末を渡す必要があるので、event_loop で扱う。
         Effect::Open(_) | Effect::SwitchBranch(_) => {}
         Effect::LoadBranches => app.branches = load_branches(ws),
+        Effect::OpenGui => {
+            let (ws, tx) = (ws.clone(), tx.clone());
+            std::thread::spawn(move || match crate::commands::gui::open(&ws) {
+                Ok(mut child) => {
+                    let _ = tx.send(AppEvent::Message("opened the GUI".into()));
+                    let _ = child.wait();
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Problem(format!("{e:#}")));
+                }
+            });
+        }
         Effect::Accept(name) => {
             let result = fm_engine::load_or_compile(ws)
                 .map_err(|d| {
@@ -322,7 +336,7 @@ fn execute_effect(
         Effect::Submit(req) => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
-                let result = std::env::current_exe()
+                let result = fm_sandbox::current_exe()
                     .map_err(anyhow::Error::from)
                     .and_then(|exe| session::submit(&ws, &exe, &req));
                 if let Err(e) = result {
@@ -685,7 +699,7 @@ fn switch_branch(
     app: &mut App,
     name: &str,
 ) {
-    let exe = match std::env::current_exe() {
+    let exe = match fm_sandbox::current_exe() {
         Ok(e) => e,
         Err(e) => {
             app.message = Some(format!("cannot find fm: {e}"));

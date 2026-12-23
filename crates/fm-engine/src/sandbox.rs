@@ -35,7 +35,7 @@ pub struct Settings {
 
 /// この環境でサンドボックスが使えるか確かめる。使えなければ理由を返す。
 pub fn probe(ws: &Workspace) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = fm_sandbox::current_exe().map_err(|e| e.to_string())?;
     let opts = fm_sandbox::Options {
         root: ws.root.clone(),
         probe: true,
@@ -55,7 +55,7 @@ pub fn probe(ws: &Workspace) -> Result<(), String> {
 
 /// 実行の設定に、サンドボックスでの起動と監視結果の読み取りを組み込む。
 pub fn configure(ws: &Workspace, opts: &mut RunOptions, settings: &Settings) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = fm_sandbox::current_exe()?;
     let root = ws.root.clone();
     let trace = settings.trace && fm_sandbox::trace::supported();
     let overlay = settings.overlay.clone();

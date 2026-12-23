@@ -173,6 +173,8 @@ pub enum Effect {
     LoadBranches,
     /// 選んだもの(ジョブか namespace)の今の状態を、前回の結果として記録し直す。
     Accept(String),
+    /// GUI(依存グラフとタイムライン)を別の窓で開く。
+    OpenGui,
     /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
@@ -557,6 +559,10 @@ impl App {
                 }
             }
             E::Message(m) => self.message = Some(m),
+            E::Problem(m) => {
+                self.message = Some("see notices".into());
+                self.notify(Level::Error, None, m);
+            }
             E::Tick => self.tick += 1,
             E::Checked(result) => {
                 self.checking = false;
@@ -1143,6 +1149,10 @@ impl App {
                 fx.push(Effect::Session(Request::Stop));
             }
             Button::More => self.menu = true,
+            Button::Gui => {
+                self.message = Some("opening the GUI…".into());
+                fx.push(Effect::OpenGui);
+            }
             Button::Accept => match self.selected.clone() {
                 Some(s) => fx.push(Effect::Accept(s)),
                 None => self.message = Some("select a job or a namespace to accept".into()),
@@ -2241,6 +2251,15 @@ mod tests {
         assert_eq!(a.log_scroll, 0);
         out(&mut a, "newer");
         assert_eq!(a.log_scroll, 0);
+    }
+
+    #[test]
+    fn the_gui_opens_from_the_tui() {
+        let mut a = app();
+        assert!(view::Button::MENU.contains(&view::Button::Gui));
+        assert_eq!(a.update(key(KeyCode::Char('g'))), vec![Effect::OpenGui]);
+        a.update(AppEvent::Problem("fm-gui exited: no display".into()));
+        assert_eq!(a.notices.len(), 1);
     }
 
     #[test]

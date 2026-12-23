@@ -3,7 +3,7 @@
 mod branch;
 mod build;
 mod complete;
-mod gui;
+pub mod gui;
 mod lint;
 mod log;
 mod mcp;
@@ -46,7 +46,7 @@ pub fn session_options(
     if let Some(j) = req.jobs {
         opts.jobs = j.max(1);
     }
-    opts.pty_helper = std::env::current_exe().ok();
+    opts.pty_helper = fm_sandbox::current_exe().ok();
     if ws.variant.is_some() && req.no_sandbox {
         anyhow::bail!("variants need the sandbox (they run on an overlay of the work directory)");
     }

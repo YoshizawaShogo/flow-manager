@@ -109,7 +109,7 @@ pub fn switch(
         // 今見えている場所のパス(ブランチの中なら .fm/main の下)。
         branch::branch_dir(&ws, name).to_string_lossy().into_owned()
     };
-    let exe = std::env::current_exe()?;
+    let exe = fm_sandbox::current_exe()?;
     let mut cmd = std::process::Command::new(&exe);
     if here.is_none() && name == "main" {
         // 本体で本体を開く(TUI から): そのまま動かす。

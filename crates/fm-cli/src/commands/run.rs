@@ -71,7 +71,7 @@ pub fn run(ctx: &Ctx<'_>, args: &RunArgs) -> anyhow::Result<ExitCode> {
         no_sandbox: args.no_sandbox,
         no_trace: args.no_trace,
     };
-    let exe = std::env::current_exe()?;
+    let exe = fm_sandbox::current_exe()?;
     let (ticket, ahead, stream) = session::submit(&ws, &exe, &req)?;
     if ahead > 0 {
         info!("{ahead} run(s) are ahead of this one; waiting");

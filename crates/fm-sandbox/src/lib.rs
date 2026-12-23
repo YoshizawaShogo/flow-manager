@@ -35,6 +35,23 @@ pub struct Options {
     pub command: Vec<String>,
 }
 
+/// 動いている `fm` の実行ファイル。
+///
+/// 開いたままの TUI やセッションがあるときに `fm` を入れ替える(インストールし直す)と、Linux は元の
+/// ファイルを `…/fm (deleted)` と報告する。その場合は、同じ場所に入った新しいものを使う。
+pub fn current_exe() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(replaced)
+}
+
+fn replaced(exe: PathBuf) -> PathBuf {
+    if !exe.exists()
+        && let Some(p) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)"))
+    {
+        return PathBuf::from(p);
+    }
+    exe
+}
+
 impl Options {
     /// `fm __sandbox` に渡す引数(`--` とコマンドは含まない)。
     pub fn to_args(&self) -> Vec<String> {
@@ -200,6 +217,13 @@ fn exec(command: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_binary_is_found_at_its_path() {
+        assert_eq!(replaced("/x/fm (deleted)".into()), PathBuf::from("/x/fm"));
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(replaced(me.clone()), me);
+    }
 
     #[test]
     fn args_roundtrip() {
