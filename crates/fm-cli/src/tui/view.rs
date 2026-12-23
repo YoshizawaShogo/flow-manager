@@ -40,6 +40,7 @@ pub enum Button {
     StopAll,
     Quit,
     Reload,
+    MarkChanged,
     Accept,
     Gui,
     More,
@@ -47,7 +48,7 @@ pub enum Button {
 
 impl Button {
     /// すべてのコマンド(キーを探すとき)。
-    pub const ALL: [Button; 11] = [
+    pub const ALL: [Button; 12] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
@@ -56,6 +57,7 @@ impl Button {
         Button::StopAll,
         Button::Quit,
         Button::Reload,
+        Button::MarkChanged,
         Button::Accept,
         Button::Gui,
         Button::More,
@@ -69,18 +71,23 @@ impl Button {
         Button::Quit,
         Button::More,
     ];
-    /// More のメニューに出すもの(下の列のものも含めて、全部)。
-    pub const MENU: [Button; 10] = [
-        Button::Run,
-        Button::RunAll,
-        Button::ForceRerun,
-        Button::RerunFailed,
-        Button::Reload,
-        Button::Accept,
-        Button::Gui,
-        Button::StopJob,
-        Button::StopAll,
-        Button::Quit,
+    /// More のメニュー: 系統の見出しと、そのコマンド(下の列のものも含めて、全部)。
+    pub const MENU: [(&'static str, &'static [Button]); 4] = [
+        (
+            "run",
+            &[
+                Button::Run,
+                Button::RunAll,
+                Button::RerunFailed,
+                Button::ForceRerun,
+            ],
+        ),
+        ("stop", &[Button::StopJob, Button::StopAll]),
+        (
+            "decide what the next run does (nothing runs now)",
+            &[Button::Reload, Button::MarkChanged, Button::Accept],
+        ),
+        ("screen", &[Button::Gui, Button::Quit]),
     ];
 
     pub fn key(self) -> char {
@@ -93,6 +100,7 @@ impl Button {
             Button::StopAll => 'S',
             Button::Quit => 'q',
             Button::Reload => 'R',
+            Button::MarkChanged => 'C',
             Button::Accept => 'A',
             Button::Gui => 'g',
             Button::More => 'm',
@@ -110,7 +118,8 @@ impl Button {
             Button::StopAll => "stop the whole run",
             Button::Quit => "quit (stop the run first if one is in progress)",
             Button::Reload => "re-read files and the Flowfile; mark what changed (↻)",
-            Button::Accept => "treat the selection as up to date without running it",
+            Button::MarkChanged => "make the selection run next time, whatever changed or not",
+            Button::Accept => "treat the selection as up to date (undoes Mark changed)",
             Button::Gui => "open the graph and the timeline in a window",
             Button::More => "",
         }
@@ -126,6 +135,7 @@ impl Button {
             Button::StopAll => "Stop all",
             Button::Quit => "Quit",
             Button::Reload => "Reload",
+            Button::MarkChanged => "Mark changed",
             Button::Accept => "Accept",
             Button::Gui => "Open GUI",
             Button::More => "More…",
@@ -512,19 +522,32 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
 }
 
 /// More のメニューの位置(下の列の More ボタンの上)。描画とクリックの判定で共有する。
+/// メニューの行(見出しは `Err`)。描くときも、クリックの位置を調べるときも、これを使う。
+pub fn menu_rows() -> Vec<Result<Button, &'static str>> {
+    Button::MENU
+        .iter()
+        .flat_map(|(title, items)| {
+            [Err(*title)]
+                .into_iter()
+                .chain(items.iter().map(|b| Ok(*b)))
+        })
+        .collect()
+}
+
 pub fn menu_area(app: &App) -> Rect {
     let a = areas(app);
     let widest = |f: fn(Button) -> &'static str| {
-        Button::MENU
-            .iter()
-            .map(|b| f(*b).chars().count())
+        menu_rows()
+            .into_iter()
+            .flatten()
+            .map(|b| f(b).chars().count())
             .max()
             .unwrap_or(0)
     };
-    // 枠 2・キーの欄 4・名前の後ろの空白 2。
-    let w = widest(Button::label) + widest(Button::help) + 8;
+    // 枠 2・キーの欄 5・名前の後ろの空白 2。
+    let w = widest(Button::label) + widest(Button::help) + 9;
     let w = u16::try_from(w).unwrap_or(u16::MAX).min(a.bar.width);
-    let h = u16::try_from(Button::MENU.len() + 2)
+    let h = u16::try_from(menu_rows().len() + 2)
         .unwrap_or(u16::MAX)
         .min(a.bar.y);
     let mut x = BAR_STATE_WIDTH;
@@ -542,7 +565,7 @@ pub fn menu_area(app: &App) -> Rect {
 pub fn menu_item_at(app: &App, y: u16) -> Option<Button> {
     let r = menu_area(app);
     let row = usize::from(y.checked_sub(r.y + 1)?);
-    Button::MENU.get(row).copied()
+    menu_rows().get(row).copied()?.ok()
 }
 
 fn draw_menu(f: &mut Frame<'_>, app: &App) {
@@ -551,22 +574,32 @@ fn draw_menu(f: &mut Frame<'_>, app: &App) {
     let blk = block(" commands ── key or click · Esc closes ".into(), true);
     let inner = blk.inner(r);
     f.render_widget(blk, r);
-    let label_w = Button::MENU
-        .iter()
+    let label_w = menu_rows()
+        .into_iter()
+        .flatten()
         .map(|b| b.label().chars().count())
         .max()
         .unwrap_or(0);
-    let lines: Vec<Line<'_>> = Button::MENU
-        .iter()
-        .map(|b| {
-            Line::from(vec![
+    let dim = Style::new().fg(Color::DarkGray);
+    let lines: Vec<Line<'_>> = menu_rows()
+        .into_iter()
+        .map(|row| match row {
+            Err(title) => {
+                let rule = usize::from(inner.width).saturating_sub(title.chars().count() + 5);
+                Line::from(vec![
+                    Span::styled("── ", dim),
+                    Span::styled(title, Style::new().fg(Color::Cyan)),
+                    Span::styled(format!(" {}", "─".repeat(rule)), dim),
+                ])
+            }
+            Ok(b) => Line::from(vec![
                 Span::styled(
-                    format!(" {} ", b.key()),
+                    format!("  {} ", b.key()),
                     Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(" {:<label_w$}  ", b.label())),
-                Span::styled(b.help(), Style::new().fg(Color::DarkGray)),
-            ])
+                Span::styled(b.help(), dim),
+            ]),
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);

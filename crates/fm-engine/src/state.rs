@@ -32,7 +32,14 @@ pub struct Record {
     /// ハッシュが変わったときに、どれが変わったのかを示すのに使う。
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+    /// 利用者が「変わった」と印を付けた(次の実行で動かす)。成功するか accept すると記録ごと
+    /// 新しくなるので、そのとき消える。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked: bool,
 }
+
+/// 利用者が印を付けたときの理由(ファイルが実際に変わったものと区別する)。
+pub const MARKED: &str = "marked as changed by hand";
 
 /// 「コマンドや宣言が変わった」の理由(どのパラメータかが分からないとき)。
 pub const COMMAND_CHANGED: &str = "command or declarations changed";
@@ -265,6 +272,9 @@ pub fn decide(ws: &Workspace, t: &Target, rec: Option<&Record>, cache: &HashCach
     let Some(rec) = rec else {
         return Decision::Run("never run successfully".into());
     };
+    if rec.marked {
+        return Decision::Run(MARKED.into());
+    }
     if rec.cmd != command_hash(t) {
         return Decision::Run(COMMAND_CHANGED.into());
     }
@@ -365,6 +375,7 @@ pub fn make_record(ws: &Workspace, t: &Target, cache: &HashCache, duration_ms: u
         finished_ms: crate::hash::now_ms(),
         enables: Vec::new(),
         params: BTreeMap::new(),
+        marked: false,
     }
 }
 
@@ -426,6 +437,7 @@ mod tests {
             finished_ms: 2,
             enables: Vec::new(),
             params: BTreeMap::new(),
+            marked: false,
         };
         {
             let mut db = StateDb::open(dir.path()).unwrap();

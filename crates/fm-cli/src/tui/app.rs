@@ -166,6 +166,8 @@ pub enum Effect {
     LoadBranches,
     /// 選んだもの(ジョブか namespace)の今の状態を、前回の結果として記録し直す。
     Accept(String),
+    /// 選んだものに「変わった」と印を付け、次の実行で動くようにする。
+    MarkChanged(String),
     /// GUI(依存グラフとタイムライン)を別の窓で開く。
     OpenGui,
     /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
@@ -1160,6 +1162,10 @@ impl App {
                 self.message = Some("opening the GUI…".into());
                 fx.push(Effect::OpenGui);
             }
+            Button::MarkChanged => match self.selected.clone() {
+                Some(s) => fx.push(Effect::MarkChanged(s)),
+                None => self.message = Some("select a job or a namespace to mark".into()),
+            },
             Button::Accept => match self.selected.clone() {
                 Some(s) => fx.push(Effect::Accept(s)),
                 None => self.message = Some("select a job or a namespace to accept".into()),
@@ -2003,9 +2009,16 @@ mod tests {
         // クリックでも選べる。
         a.update(key(KeyCode::Char('m')));
         let r = view::menu_area(&a);
-        let row = view::Button::MENU
+        // 見出しをクリックしても、何も起きない。
+        assert_eq!(view::menu_item_at(&a, r.y + 1), None);
+        // どのコマンドも、ちょうど 1 つの系統にある。
+        for b in view::Button::ALL {
+            let n = view::menu_rows().iter().filter(|r| **r == Ok(b)).count();
+            assert_eq!(n, usize::from(b != view::Button::More), "{b:?}");
+        }
+        let row = view::menu_rows()
             .iter()
-            .position(|b| *b == view::Button::RunAll)
+            .position(|b| *b == Ok(view::Button::RunAll))
             .unwrap();
         let fx = a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -2284,7 +2297,6 @@ mod tests {
     #[test]
     fn the_gui_opens_from_the_tui() {
         let mut a = app();
-        assert!(view::Button::MENU.contains(&view::Button::Gui));
         assert_eq!(a.update(key(KeyCode::Char('g'))), vec![Effect::OpenGui]);
         a.update(AppEvent::Problem("fm-gui exited: no display".into()));
         assert_eq!(a.notices.len(), 1);
@@ -2343,6 +2355,10 @@ mod tests {
         assert_eq!(
             a.update(key(KeyCode::Char('A'))),
             vec![Effect::Accept("cpu".into())]
+        );
+        assert_eq!(
+            a.update(key(KeyCode::Char('C'))),
+            vec![Effect::MarkChanged("cpu".into())]
         );
     }
 

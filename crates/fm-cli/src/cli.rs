@@ -84,6 +84,13 @@ pub enum Command {
         #[arg(required = true)]
         targets: Vec<String>,
     },
+    /// Mark TARGETS as changed so that the next run runs them (nothing runs now;
+    /// for inputs that are not declared yet, or results that differ every time)
+    MarkChanged {
+        /// Targets or namespaces (globs allowed)
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Check the Flowfile for problems
     Lint {
         /// Fail on warnings too

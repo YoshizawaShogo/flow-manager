@@ -914,6 +914,26 @@ Target after
     assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
     assert_eq!(status_of(&r, "after"), JobStatus::UpToDate);
     assert_eq!(read(&env, "runs.log"), "built\n", "app ran only once");
+    // 印を付けると、何も変わっていなくても次の実行で一度だけ動く。accept でも消える。
+    let mark = || fm_engine::mark_changed(&env.ws, &graph, &["app".into()]).unwrap();
+    assert_eq!(mark(), ["app"]);
+    let checked = fm_engine::check::check(&env.ws).unwrap().outdated;
+    assert_eq!(checked["app"], "marked as changed by hand");
+    assert_eq!(checked["after"], "dependency app will run");
+    fm_engine::accept(&env.ws, &graph, &["app".into()]).unwrap();
+    assert!(
+        fm_engine::check::check(&env.ws)
+            .unwrap()
+            .outdated
+            .is_empty()
+    );
+    mark();
+    let (ok, r) = run(&env, &[]);
+    assert!(ok);
+    assert_eq!(status_of(&r, "app"), JobStatus::Ok);
+    assert_eq!(read(&env, "runs.log"), "built\nbuilt\n");
+    let (_, r) = run(&env, &[]);
+    assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
     // 出力がないジョブは受け付けない。
     std::fs::remove_file(env.ws.root.join("out/after.txt")).unwrap();
     let err = fm_engine::accept(&env.ws, &graph, &["after".into()])

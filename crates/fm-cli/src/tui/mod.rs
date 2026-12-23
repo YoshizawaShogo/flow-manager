@@ -232,31 +232,44 @@ fn execute_effect(
                 }
             });
         }
-        Effect::Accept(name) => {
+        Effect::Accept(_) | Effect::MarkChanged(_) => {
+            let (Effect::Accept(name) | Effect::MarkChanged(name)) = &e else {
+                return false;
+            };
+            let accept = matches!(e, Effect::Accept(_));
+            let names = std::slice::from_ref(name);
             let result = fm_engine::load_or_compile(ws)
                 .map_err(|d| {
-                    anyhow::anyhow!(
-                        "{}",
-                        d.iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    )
+                    let d: Vec<String> = d.iter().map(ToString::to_string).collect();
+                    anyhow::anyhow!("{}", d.join("; "))
                 })
-                .and_then(|(g, _)| fm_engine::accept(ws, &g, std::slice::from_ref(&name)));
+                .and_then(|(g, _)| {
+                    if accept {
+                        fm_engine::accept(ws, &g, names)
+                    } else {
+                        fm_engine::mark_changed(ws, &g, names)
+                    }
+                });
             match result {
                 Ok(done) => {
-                    app.message = Some(format!(
-                        "accepted {} job(s) as up to date without running",
-                        done.len()
-                    ));
+                    app.message = Some(if accept {
+                        format!(
+                            "accepted {} job(s) as up to date without running",
+                            done.len()
+                        )
+                    } else {
+                        crate::commands::marked(&done)
+                    });
                     let mut more = Vec::new();
                     app.check_outdated(&mut more);
                     for e in more {
                         execute_effect(e, app, tx, ws, link);
                     }
                 }
-                Err(e) => app.notify(Level::Error, None, format!("cannot accept {name}: {e:#}")),
+                Err(e) => {
+                    let what = if accept { "accept" } else { "mark" };
+                    app.notify(Level::Error, None, format!("cannot {what} {name}: {e:#}"));
+                }
             }
         }
         Effect::MergeRequest => {

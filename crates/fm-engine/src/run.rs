@@ -1356,6 +1356,38 @@ pub fn accept(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result
     Ok(done)
 }
 
+/// ジョブに「変わった」と印を付け、次の実行で動くようにする(ここでは実行しない)。`accept` の逆。
+///
+/// 宣言していない入力が変わったときや、乱数などで結果を取り直したいときに、利用者が明示して使う。
+/// `names` は `accept` と同じ。一度も成功していないジョブはどのみち動くので、何もしない。
+pub fn mark_changed(
+    ws: &Workspace,
+    graph: &Graph,
+    names: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let selected = crate::branch::scope_targets(graph, names)?;
+    let mut state = StateDb::open(&ws.state_dir())?;
+    let mut locks = Vec::new();
+    for name in &selected {
+        // 動いている最中に付けた印は、終わったときの記録で消えてしまう。
+        match crate::lock::JobLock::try_acquire(ws, name, "fm mark-changed")? {
+            crate::lock::TryLock::Acquired(l) => locks.push(l),
+            crate::lock::TryLock::Held(by) => anyhow::bail!("{name} is running in {by}"),
+        }
+    }
+    let mut done = Vec::new();
+    for name in selected {
+        state.refresh(&name);
+        if let Some(mut rec) = state.get(&name).cloned() {
+            rec.marked = true;
+            state.put(&name, rec)?;
+            done.push(name);
+        }
+    }
+    drop(locks);
+    Ok(done)
+}
+
 /// 実行する理由を、分かる範囲で具体的にする(コマンドが変わったなら、どのパラメータか)。
 fn explain(
     graph: &Graph,

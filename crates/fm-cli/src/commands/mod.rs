@@ -89,6 +89,33 @@ fn accept(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `fm mark-changed`: 次の実行で動くように、ジョブに印を付ける。
+fn mark_changed(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
+    let ws = ctx.workspace()?;
+    let graph = match fm_engine::load_or_compile(&ws) {
+        Ok((g, _)) => g,
+        Err(diags) => {
+            report_diags(&diags);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let done = fm_engine::mark_changed(&ws, &graph, targets)?;
+    crate::info!("{}", marked(&done));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// 印を付けた結果の説明(CLI と TUI で使う)。
+pub fn marked(done: &[String]) -> String {
+    if done.is_empty() {
+        return "nothing to mark: these jobs have no result yet, so they will run anyway".into();
+    }
+    format!(
+        "marked {} job(s) as changed; the next run runs them: {}",
+        done.len(),
+        done.join(", ")
+    )
+}
+
 /// ブランチの持ち主の名前。
 pub fn branch_owner(uid: u32) -> String {
     fm_engine::branch::user_name(uid)
@@ -99,6 +126,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
     match &cli.command {
         Command::Build => build::run(&ctx),
         Command::Accept { targets } => accept(&ctx, targets),
+        Command::MarkChanged { targets } => mark_changed(&ctx, targets),
         Command::Run(args) => run::run(&ctx, args),
         Command::Status { targets } => status::run(&ctx, targets),
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
