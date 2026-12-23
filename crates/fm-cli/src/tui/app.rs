@@ -87,6 +87,14 @@ pub struct Confirm {
     pub changed: BTreeMap<String, String>,
 }
 
+/// 複数選択の印。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    None,
+    Some,
+    All,
+}
+
 /// ジョブの、画面に出す状態。記号・色・所要時間の欄・行の明るさ・階層のまとめは、すべてこれ 1 つで決める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
@@ -165,9 +173,9 @@ pub enum Effect {
     /// ブランチの一覧を読み直す。
     LoadBranches,
     /// 選んだもの(ジョブか namespace)の今の状態を、前回の結果として記録し直す。
-    Accept(String),
+    Accept(Vec<String>),
     /// 選んだものに「変わった」と印を付け、次の実行で動くようにする。
-    MarkChanged(String),
+    MarkChanged(Vec<String>),
     /// GUI(依存グラフとタイムライン)を別の窓で開く。
     OpenGui,
     /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
@@ -218,6 +226,8 @@ pub struct App {
     pub running: bool,
     pub folds: HashMap<String, bool>,
     pub selected: Option<String>,
+    /// 複数選んだジョブ(空なら、操作は `selected` に効く)。グループを選ぶと、中のジョブが入る。
+    pub picked: std::collections::BTreeSet<String>,
     pub tree_scroll: usize,
     pub notice_selected: usize,
     pub notice_scroll: usize,
@@ -288,6 +298,7 @@ impl App {
             running: false,
             folds: HashMap::new(),
             selected: None,
+            picked: std::collections::BTreeSet::new(),
             tree_scroll: 0,
             notice_selected: 0,
             notice_scroll: 0,
@@ -323,9 +334,94 @@ impl App {
     pub fn set_infos(&mut self, infos: Vec<TargetInfo>) {
         self.nodes = tree::build(&tree::display_order(&infos));
         self.infos = infos;
+        self.picked
+            .retain(|p| self.infos.iter().any(|i| &i.name == p));
         if self.selected.is_none() {
             self.selected = self.rows().first().map(|(_, n)| n.path.clone());
         }
+    }
+
+    /// その行を選んだときに入るジョブ。実行時に作られた子は、作ったジョブに含まれるので数えない。
+    fn jobs_under(&self, node: &TreeNode) -> Vec<String> {
+        let all = node.targets();
+        all.iter()
+            .filter(|t| {
+                let parent = self.infos.iter().find(|i| i.name == **t);
+                let parent = parent.and_then(|i| i.parent.as_deref());
+                !parent.is_some_and(|p| all.contains(&p))
+            })
+            .map(|t| (*t).to_string())
+            .collect()
+    }
+
+    /// 複数選択の印: 全部選ばれているか、一部か、選ばれていないか。
+    pub fn pick_state(&self, node: &TreeNode) -> Pick {
+        if self.picked.is_empty() {
+            return Pick::None;
+        }
+        let in_parent = |t: &String| {
+            let info = self.infos.iter().find(|i| &i.name == t);
+            let parent = info.and_then(|i| i.parent.as_ref());
+            parent.is_some_and(|p| self.picked.contains(p))
+        };
+        let jobs = self.jobs_under(node);
+        let on = jobs
+            .iter()
+            .filter(|t| self.picked.contains(*t) || in_parent(t))
+            .count();
+        if on == jobs.len() && on > 0 {
+            Pick::All
+        } else if on > 0 {
+            Pick::Some
+        } else {
+            Pick::None
+        }
+    }
+
+    /// `path` の行を、選ぶか外す。
+    fn toggle_pick(&mut self, path: &str) {
+        let rows = self.rows();
+        let Some((_, node)) = rows.iter().find(|(_, n)| n.path == path) else {
+            return;
+        };
+        let jobs = self.jobs_under(node);
+        if jobs.iter().all(|j| self.picked.contains(j)) {
+            for j in &jobs {
+                self.picked.remove(j);
+            }
+        } else {
+            self.picked.extend(jobs);
+        }
+        self.message = Some(match self.picked.len() {
+            0 => "nothing picked: commands work on the current row".into(),
+            n => format!("{n} job(s) picked: Run and the other commands work on them; Esc clears"),
+        });
+    }
+
+    /// 操作の対象: 選んだもの全部。何も選んでいなければ、今の行。全部選ばれているグループは、
+    /// グループの名前にまとめる。
+    pub fn acting_on(&self) -> Vec<String> {
+        if self.picked.is_empty() {
+            return self.selected.clone().into_iter().collect();
+        }
+        fn gather(app: &App, node: &TreeNode, out: &mut Vec<String>) {
+            let jobs = app.jobs_under(node);
+            if !jobs.is_empty() && jobs.iter().all(|j| app.picked.contains(j)) {
+                out.push(node.path.clone());
+                return;
+            }
+            if node.is_target && app.picked.contains(&node.path) {
+                out.push(node.path.clone());
+            }
+            for c in &node.children {
+                gather(app, c, out);
+            }
+        }
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            gather(self, n, &mut out);
+        }
+        out
     }
 
     pub fn notify(&mut self, level: Level, target: Option<String>, text: String) {
@@ -915,7 +1011,17 @@ impl App {
             KeyCode::End => self.move_selection(isize::MAX / 2),
             KeyCode::Left => self.set_fold(false),
             KeyCode::Right => self.set_fold(true),
-            KeyCode::Enter | KeyCode::Char(' ') => self.toggle_fold(),
+            KeyCode::Enter => self.toggle_fold(),
+            KeyCode::Char(' ') => {
+                if let Some(s) = self.selected.clone() {
+                    self.toggle_pick(&s);
+                    self.move_selection(1);
+                }
+            }
+            KeyCode::Esc if !self.picked.is_empty() => {
+                self.picked.clear();
+                self.message = Some("nothing picked: commands work on the current row".into());
+            }
             KeyCode::Char('[') => self.scroll_log(5),
             KeyCode::Char(']') => self.scroll_log(-5),
             _ => {}
@@ -1113,21 +1219,20 @@ impl App {
     pub fn press(&mut self, b: Button, fx: &mut Vec<Effect>) {
         match b {
             Button::Run => {
-                let targets: Vec<String> = self.selected.clone().into_iter().collect();
                 fx.push(Effect::Plan(RunRequest {
-                    targets,
+                    targets: self.acting_on(),
                     ..RunRequest::default()
                 }));
             }
             Button::RunAll => fx.push(Effect::Plan(RunRequest::default())),
-            Button::ForceRerun => match self.selected.clone() {
-                // 選んだターゲット(グループなら配下)を、最新でもやり直す。依存先は普通に判定する。
-                Some(sel) => fx.push(Effect::Plan(RunRequest {
-                    targets: vec![sel],
+            // 選んだターゲット(グループなら配下)を、最新でもやり直す。依存先は普通に判定する。
+            Button::ForceRerun => match self.acting_on() {
+                on if on.is_empty() => self.message = Some("select what to rerun".into()),
+                targets => fx.push(Effect::Plan(RunRequest {
+                    targets,
                     force: true,
                     ..RunRequest::default()
                 })),
-                None => self.message = Some("select what to rerun".into()),
             },
             Button::RerunFailed => {
                 let failed: Vec<String> = self
@@ -1146,13 +1251,21 @@ impl App {
                     }));
                 }
             }
-            Button::StopJob => match self.selected_target() {
-                Some(t) if self.status_of(&t) == JobStatus::Running => {
-                    self.message = Some(format!("stopping {t}"));
-                    fx.push(Effect::Session(Request::StopJob { name: t }));
+            Button::StopJob => {
+                let mut on: Vec<String> = self.picked.iter().cloned().collect();
+                if on.is_empty() {
+                    on.extend(self.selected_target());
                 }
-                _ => self.message = Some("select a running job to stop it".into()),
-            },
+                on.retain(|t| self.status_of(t) == JobStatus::Running);
+                if on.is_empty() {
+                    self.message = Some("select a running job to stop it".into());
+                } else {
+                    self.message = Some(format!("stopping {}", on.join(", ")));
+                    for name in on {
+                        fx.push(Effect::Session(Request::StopJob { name }));
+                    }
+                }
+            }
             Button::StopAll => {
                 self.message = Some("stopping the run".into());
                 fx.push(Effect::Session(Request::Stop));
@@ -1162,13 +1275,17 @@ impl App {
                 self.message = Some("opening the GUI…".into());
                 fx.push(Effect::OpenGui);
             }
-            Button::MarkChanged => match self.selected.clone() {
-                Some(s) => fx.push(Effect::MarkChanged(s)),
-                None => self.message = Some("select a job or a namespace to mark".into()),
+            Button::MarkChanged => match self.acting_on() {
+                on if on.is_empty() => {
+                    self.message = Some("select a job or a namespace to mark".into());
+                }
+                on => fx.push(Effect::MarkChanged(on)),
             },
-            Button::Accept => match self.selected.clone() {
-                Some(s) => fx.push(Effect::Accept(s)),
-                None => self.message = Some("select a job or a namespace to accept".into()),
+            Button::Accept => match self.acting_on() {
+                on if on.is_empty() => {
+                    self.message = Some("select a job or a namespace to accept".into());
+                }
+                on => fx.push(Effect::Accept(on)),
             },
             Button::Reload => {
                 self.message = Some("reloading…".into());
@@ -1414,6 +1531,13 @@ impl App {
                         .map(|(d, n)| (*d, n.path.clone(), !n.children.is_empty()))
                         .collect();
                     if let Some((_, path, group)) = rows.get(row).cloned() {
+                        // 左端の □ か Ctrl+クリックなら、選ぶか外すだけ(見ているジョブは変えない)。
+                        if x < a.tree.x + 1 + view::PICK_W
+                            || m.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            self.toggle_pick(&path);
+                            return;
+                        }
                         let same = self.selected.as_deref() == Some(path.as_str());
                         self.selected = Some(path);
                         self.log_scroll = 0;
@@ -2354,12 +2478,68 @@ mod tests {
         a.selected = Some("cpu".into());
         assert_eq!(
             a.update(key(KeyCode::Char('A'))),
-            vec![Effect::Accept("cpu".into())]
+            vec![Effect::Accept(vec!["cpu".into()])]
         );
         assert_eq!(
             a.update(key(KeyCode::Char('C'))),
-            vec![Effect::MarkChanged("cpu".into())]
+            vec![Effect::MarkChanged(vec!["cpu".into()])]
         );
+    }
+
+    #[test]
+    fn commands_work_on_every_picked_job() {
+        let mut a = app();
+        a.folds.insert("rtl".into(), true);
+        a.folds.insert("cpu".into(), true);
+        let row_of = |a: &App, p: &str| {
+            let at = a.rows().iter().position(|(_, n)| n.path == p).unwrap();
+            u16::try_from(at).unwrap()
+        };
+        let click = |a: &mut App, p: &str, dx: u16, modifiers| {
+            let tree = view::areas(a).tree;
+            let row = tree.y + 1 + view::TREE_HEADER + row_of(a, p);
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tree.x + dx,
+                row,
+                modifiers,
+            })))
+        };
+        let plan = |targets: &[&str]| {
+            vec![Effect::Plan(RunRequest {
+                targets: targets.iter().map(|s| s.to_string()).collect(),
+                ..RunRequest::default()
+            })]
+        };
+        a.selected = Some("rtl.b".into());
+        // □ のクリックと Ctrl+クリックで 2 つ選ぶ。見ているジョブは変わらない。
+        click(&mut a, "rtl.a", 1, KeyModifiers::NONE);
+        click(&mut a, "cpu.alu", 12, KeyModifiers::CONTROL);
+        assert_eq!(a.selected.as_deref(), Some("rtl.b"));
+        assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["rtl.a", "cpu"]));
+        assert_eq!(
+            a.update(key(KeyCode::Char('C'))),
+            vec![Effect::MarkChanged(vec!["rtl.a".into(), "cpu".into()])]
+        );
+        // 一部だけ選ばれたグループは、押すと全部になり、もう一度で外れる。
+        let state = |a: &App, p: &str| {
+            let rows = a.rows();
+            a.pick_state(rows.iter().find(|(_, n)| n.path == p).unwrap().1)
+        };
+        assert_eq!(state(&a, "rtl"), Pick::Some);
+        click(&mut a, "rtl", 1, KeyModifiers::NONE);
+        assert_eq!(state(&a, "rtl"), Pick::All);
+        assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["rtl", "cpu"]));
+        click(&mut a, "rtl", 1, KeyModifiers::NONE);
+        assert_eq!(state(&a, "rtl"), Pick::None);
+        // Esc で全部外れて、今の行に戻る。
+        a.update(key(KeyCode::Esc));
+        assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["rtl.b"]));
+        // Space で選んで、次の行へ進む。
+        a.selected = Some("rtl.a".into());
+        a.update(key(KeyCode::Char(' ')));
+        a.update(key(KeyCode::Char(' ')));
+        assert_eq!(a.acting_on(), ["rtl"]);
     }
 
     #[test]

@@ -233,11 +233,10 @@ fn execute_effect(
             });
         }
         Effect::Accept(_) | Effect::MarkChanged(_) => {
-            let (Effect::Accept(name) | Effect::MarkChanged(name)) = &e else {
+            let (Effect::Accept(names) | Effect::MarkChanged(names)) = &e else {
                 return false;
             };
             let accept = matches!(e, Effect::Accept(_));
-            let names = std::slice::from_ref(name);
             let result = fm_engine::load_or_compile(ws)
                 .map_err(|d| {
                     let d: Vec<String> = d.iter().map(ToString::to_string).collect();
@@ -268,7 +267,11 @@ fn execute_effect(
                 }
                 Err(e) => {
                     let what = if accept { "accept" } else { "mark" };
-                    app.notify(Level::Error, None, format!("cannot {what} {name}: {e:#}"));
+                    app.notify(
+                        Level::Error,
+                        None,
+                        format!("cannot {what} {}: {e:#}", names.join(", ")),
+                    );
                 }
             }
         }

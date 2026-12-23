@@ -20,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
-use super::app::{App, Focus, Level, Open, Right, Shown};
+use super::app::{App, Focus, Level, Open, Pick, Right, Shown};
 
 pub const MIN_LEFT: u16 = 24;
 pub const MIN_RIGHT: u16 = 20;
@@ -420,7 +420,11 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         ),
         key("f", "rerun what failed"),
         key("s / S", "stop the selected job / the whole run"),
-        key("q", "close (the run continues in the background)"),
+        key(
+            "C / A",
+            "make the selection run next time / treat it as up to date",
+        ),
+        key("q", "quit (stop the run first if one is in progress)"),
         Line::raw(""),
         head("Tabs (right pane)"),
         key(
@@ -440,6 +444,11 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         Line::raw(""),
         head("Moving around"),
         key("↑ ↓  j k", "select a job"),
+        key(
+            "Space  □",
+            "pick several jobs or groups; commands then work on all of them",
+        ),
+        key("Esc", "clear what is picked"),
         key("← → Enter", "fold / unfold a group"),
         key("Tab", "switch between jobs and notices"),
         key("[ ]  wheel", "scroll the right pane"),
@@ -611,6 +620,9 @@ pub const TREE_HEADER: u16 = 2;
 const STARTED_W: usize = 8;
 const TOOK_W: usize = 10;
 
+/// ジョブの表の左端の、複数選択の印の幅。
+pub const PICK_W: u16 = 2;
+
 fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
     let running = app
         .status
@@ -635,6 +647,9 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
     if failed > 0 {
         title.push_str(&format!("· ✘ {failed} "));
     }
+    if !app.picked.is_empty() {
+        title.push_str(&format!("· {} picked ", app.picked.len()));
+    }
     let blk = block(title, app.focus == Focus::Tree);
     let inner = blk.inner(area);
     f.render_widget(blk, area);
@@ -650,7 +665,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
     let head_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let mut lines: Vec<Line<'_>> = vec![
         Line::from(vec![
-            Span::styled(format!("{:<name_w$}", "job"), head_style),
+            Span::styled(format!("{:<name_w$}", "  job"), head_style),
             sep.clone(),
             Span::styled(format!("{:>STARTED_W$}", "started"), head_style),
             sep.clone(),
@@ -699,7 +714,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 };
                 let (m, mstyle) = mark(app, shown);
                 let indent = "  ".repeat(*depth);
-                let label_w = name_w.saturating_sub(indent.len() + 4);
+                let label_w = name_w.saturating_sub(usize::from(PICK_W) + indent.len() + 4);
                 let label: String = if node.label.chars().count() > label_w {
                     let mut s: String =
                         node.label.chars().take(label_w.saturating_sub(1)).collect();
@@ -717,7 +732,13 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
                 let dim = Style::new().fg(Color::DarkGray);
+                let pick = match app.pick_state(node) {
+                    Pick::All => Span::styled("▣ ", Style::new().fg(Color::Yellow)),
+                    Pick::Some => Span::styled("◧ ", Style::new().fg(Color::Yellow)),
+                    Pick::None => Span::styled("□ ", dim),
+                };
                 Line::from(vec![
+                    pick,
                     Span::raw(format!("{indent}{fold}")),
                     Span::styled(format!("{m} "), mstyle),
                     Span::styled(format!("{label:<label_w$}"), style),
@@ -1710,6 +1731,10 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
         ));
     }
     lines.push(head(summary));
+    // 頼んだものだけでなく、依存元もまとめて確かめて動かす。
+    if !c.request.targets.is_empty() {
+        lines.push(Line::styled("  including everything they depend on", dim));
+    }
     for g in confirm_groups(app, c, inner_w) {
         lines.push(Line::raw(g));
     }
@@ -1799,7 +1824,14 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
     let target = if c.request.targets.is_empty() {
         "all targets".to_string()
     } else {
-        c.request.targets.join(", ")
+        let t = &c.request.targets;
+        let all = t.join(", ");
+        // 題に入りきらなければ、先頭のいくつかと数にする。
+        if t.len() == 1 || all.chars().count() + 20 <= inner_w {
+            all
+        } else {
+            format!("{} and {} more", t[0], t.len() - 1)
+        }
     };
     let verb = if c.request.force {
         "Force rerun"
