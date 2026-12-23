@@ -61,6 +61,7 @@ pub struct BranchRow {
     pub name: String,
     /// 作った人。
     pub owner: String,
+    pub copied_from: Option<String>,
     /// 書き込める人。
     pub writers: fm_engine::who::Writers,
     pub scope: String,
@@ -138,6 +139,13 @@ impl MergeAsk {
         }
         v
     }
+}
+
+/// ブランチの複製の名前を聞く窓。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyAsk {
+    pub from: String,
+    pub name: String,
 }
 
 /// 値の変更の種類。
@@ -251,6 +259,12 @@ pub enum Effect {
         from: String,
         on: OnConflict,
     },
+    /// 複製の名前を聞く窓を出す。
+    AskCopy(String),
+    CopyBranch {
+        from: String,
+        name: String,
+    },
     /// 別のブランチ(か本体)に移る。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
@@ -284,6 +298,7 @@ pub struct App {
     /// GUI で選ばれたが、手が離せなくてまだ合わせていないもの。
     from_gui: Option<Selection>,
     pub merge: Option<MergeAsk>,
+    pub copy: Option<CopyAsk>,
     /// 元に戻せる変更と、やり直せる変更(どちらも最後のものが次)。
     undo: Vec<ParamEdit>,
     redo: Vec<ParamEdit>,
@@ -336,6 +351,8 @@ pub struct App {
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
+    /// 自分が本体に書けるか。
+    pub main_writable: bool,
     /// 本体に書き込める人(マージを受けられる人)。
     pub main_writers: fm_engine::who::Writers,
     pub left: Left,
@@ -375,6 +392,7 @@ impl App {
             shared: None,
             from_gui: None,
             merge: None,
+            copy: None,
             undo: Vec::new(),
             redo: Vec::new(),
             run_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -399,6 +417,7 @@ impl App {
             notice_scroll: 0,
             focus: Focus::Tree,
             right: Right::Console,
+            main_writable: true,
             main_writers: fm_engine::who::Writers::default(),
             left: Left::Jobs,
             jobs_right: Right::Console,
@@ -878,6 +897,18 @@ impl App {
             }
             E::Gui(m) => self.gui_message(m, &mut fx),
             E::MergePreview { into, from, result } => self.merge_previewed(into, from, result),
+            E::Copied { name, result } => match result {
+                Ok(()) => {
+                    self.branch_at.clone_from(&name);
+                    self.page_scroll = 0;
+                    self.message.set(format!("made {name}; Enter opens it"));
+                    fx.push(Effect::LoadBranches);
+                }
+                Err(e) => {
+                    self.message.set("not copied; see notices".into());
+                    self.notify(Level::Error, None, e);
+                }
+            },
             E::Restore(name) => fx.push(Effect::SwitchBranch(name)),
             E::Tick => self.tick += 1,
             E::Checked(result) => {
@@ -951,7 +982,8 @@ impl App {
             || self.editing.is_some()
             || self.menu
             || self.confirm.is_some()
-            || self.merge.is_some();
+            || self.merge.is_some()
+            || self.copy.is_some();
         if busy {
             return;
         }
@@ -1250,6 +1282,19 @@ impl App {
 
     fn key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // 複製の名前を聞く窓。
+        if let Some(c) = &mut self.copy {
+            match k.code {
+                KeyCode::Esc => self.answer_copy(false, fx),
+                KeyCode::Enter if !c.name.is_empty() => self.answer_copy(true, fx),
+                KeyCode::Backspace => {
+                    c.name.pop();
+                }
+                KeyCode::Char(ch) if !ctrl => c.name.push(ch),
+                _ => {}
+            }
+            return;
+        }
         // マージの確認の窓。うっかり打ったキーで進まないよう、書いてあるキーだけが効く。
         if let Some(m) = &self.merge {
             match k.code {
@@ -2036,6 +2081,33 @@ impl App {
         }
     }
 
+    /// ブランチの複製の名前を聞く。空いている名前(`x-2` など)を入れておく。
+    pub fn ask_copy(&mut self, from: String) {
+        let stem = match from.rsplit_once('-') {
+            Some((s, n)) if n.parse::<u32>().is_ok() && !s.is_empty() => s,
+            _ => &from,
+        };
+        let taken = self.branch_names();
+        let name = (2..)
+            .map(|k| format!("{stem}-{k}"))
+            .find(|n| !taken.contains(&n.as_str()))
+            .unwrap_or_default();
+        self.copy = Some(CopyAsk { from, name });
+    }
+
+    fn answer_copy(&mut self, yes: bool, fx: &mut Vec<Effect>) {
+        let Some(c) = self.copy.take() else { return };
+        if !yes {
+            self.message.set("cancelled".into());
+            return;
+        }
+        self.message.set(format!("copying {}…", c.from));
+        fx.push(Effect::CopyBranch {
+            from: c.from,
+            name: c.name,
+        });
+    }
+
     /// 左が Branches のときの、一覧を動くキー。
     fn branch_key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
         let row = self.branch_row();
@@ -2093,6 +2165,14 @@ impl App {
         };
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(l) = view::copy_layout(self) {
+                    if inside(l.yes) {
+                        self.answer_copy(true, fx);
+                    } else if inside(l.cancel) {
+                        self.answer_copy(false, fx);
+                    }
+                    return;
+                }
                 if let Some(l) = view::merge_layout(self) {
                     if inside(l.cancel) {
                         self.answer_merge(None, fx);
@@ -2941,6 +3021,7 @@ mod tests {
         let row = |name: &str, status| BranchRow {
             name: name.into(),
             owner: "alice".into(),
+            copied_from: None,
             writers: fm_engine::who::Writers {
                 owner: Some("alice".into()),
                 group: Some(("eda".into(), 1200)),
@@ -3014,10 +3095,27 @@ mod tests {
             press(&mut a, "[Reject"),
             [Effect::MergeReject("dev".into())]
         );
-        // 依頼のないものには、受けるかどうかの操作を出さない。
+        // 依頼がなくても取り込めるが、断るものはない。
         a.update(key(KeyCode::Down));
         assert_eq!(a.branch_at, "dev2");
-        assert!(!has(&a, "[Accept"));
+        assert!(!has(&a, "[Accept") && !has(&a, "[Reject"));
+        assert_eq!(
+            press(&mut a, "[Merge it into main"),
+            preview("main", "dev2")
+        );
+        // 複製: 空いている名前を勧め、書き換えもできる。
+        assert_eq!(press(&mut a, "[Copy it"), [Effect::AskCopy("dev2".into())]);
+        a.ask_copy("dev2".into());
+        assert_eq!(a.copy.as_ref().unwrap().name, "dev2-2");
+        a.update(key(KeyCode::Backspace));
+        a.update(key(KeyCode::Char('q')));
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            [Effect::CopyBranch {
+                from: "dev2".into(),
+                name: "dev2-q".into()
+            }]
+        );
         // 見えていないジョブには、何もしない。
         a.selected = Some("rtl.a".into());
         assert!(a.update(key(KeyCode::Char('r'))).is_empty());

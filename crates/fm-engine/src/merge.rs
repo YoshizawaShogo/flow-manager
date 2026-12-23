@@ -1,4 +1,7 @@
-//! マージ依頼: ブランチの変更を本体に取り込むかを、本体の側で決める(Git のプルリクエストのように)。
+//! マージ: ブランチの変更を、本体やほかのブランチに取り込む。
+//!
+//! 取り込めるのは、相手を読めて、取り込む側に書ける人(Linux の権限のとおり)。依頼は、作った人と本体の人が
+//! 連絡を取り合うためのもので、なくても取り込める。
 //!
 //! ```text
 //! <ブランチ>/.fm/request.json        依頼(ブランチの持ち主が書く)
@@ -377,10 +380,6 @@ pub fn merge_between(
     if into != MAIN {
         return pull(&place(main, into), Some(&main.root), from, &[], on);
     }
-    // 自分のブランチなら、依頼と承認を続けて行う(他人のものは、依頼が来ているときだけ取り込める)。
-    if status(main, from) != Status::Pending {
-        request(&place(main, from), "")?;
-    }
     accept(main, from, on == OnConflict::Theirs)
 }
 
@@ -427,11 +426,10 @@ pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Mer
         branch::current(ws).is_none(),
         "accept merges in the main work directory"
     );
-    let Some(req) = read_request(ws, name) else {
-        anyhow::bail!("branch {name} has not asked for a merge");
-    };
     let dir = branch::branch_dir(ws, name);
-    let meta = branch::read_meta(&dir).expect("checked by read_request");
+    let Some(meta) = branch::read_meta(&dir) else {
+        anyhow::bail!("no branch named {name}; see `fm branch`");
+    };
     let list = changes(ws, name)?;
     let on = if overwrite {
         OnConflict::Theirs
@@ -445,7 +443,10 @@ pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Mer
     )?;
     let merged = apply(ws, &dir, &list, &meta.targets, on)?;
     import_runs(ws, &dir, &meta.name)?;
-    decide(ws, name, &req, true)?;
+    // 依頼が来ていたなら、済んだことを伝える。
+    if let Some(req) = read_request(ws, name) {
+        decide(ws, name, &req, true)?;
+    }
     Ok(merged)
 }
 

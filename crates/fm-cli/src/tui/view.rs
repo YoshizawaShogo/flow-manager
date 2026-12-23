@@ -579,6 +579,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     }
     draw_confirm(f, app);
     draw_merge(f, app);
+    draw_copy(f, app);
 }
 
 /// More のメニューの位置(下の列の More ボタンの上)。描画とクリックの判定で共有する。
@@ -1386,7 +1387,10 @@ fn branch_lines(app: &App) -> Vec<Row> {
         format!("{}   (the jobs that run in it)", b.scope),
         Color::Reset,
     ));
-    out.push(field("Created", ago(b.created_ms), Color::Reset));
+    let copied = b.copied_from.as_ref();
+    let copied = copied.map_or(String::new(), |f| format!(", as a copy of {f}"));
+    let created = format!("{}{copied}", ago(b.created_ms));
+    out.push(field("Created", created, Color::Reset));
     out.push(blank());
     let (word, color) = merge_word(b.status);
     let merge = match (b.status, b.asked_ms) {
@@ -1423,14 +1427,34 @@ fn branch_lines(app: &App) -> Vec<Row> {
         out.push((Line::from(spans), None));
     }
     out.push(blank());
+    let merge_into_main = |text: &str| {
+        button(
+            text.into(),
+            Color::Green,
+            Effect::PreviewMerge {
+                into: MAIN.into(),
+                from: name.clone(),
+            },
+        )
+    };
+    let copy = button(
+        "Copy it to try something…".into(),
+        Color::Cyan,
+        Effect::AskCopy(name.clone()),
+    );
+    let differs = !b.changes.is_empty();
     if name == here {
-        if !b.changes.is_empty() && b.status != Status::Pending {
+        if differs && app.main_writable {
+            out.push(merge_into_main("Merge it into main…"));
+        }
+        if differs && b.status != Status::Pending {
             out.push(button(
                 "Ask main to merge this branch".into(),
                 Color::Green,
                 Effect::MergeRequest,
             ));
         }
+        out.push(copy);
         return out;
     }
     out.push(button(
@@ -1438,23 +1462,24 @@ fn branch_lines(app: &App) -> Vec<Row> {
         Color::Cyan,
         Effect::SwitchBranch(name.clone()),
     ));
+    out.push(copy);
     if here != MAIN {
         out.push(take(&name));
-    } else if b.status == Status::Pending {
-        if !b.changes.is_empty() {
-            out.push(button(
-                "Accept: merge it into main…".into(),
-                Color::Green,
-                Effect::PreviewMerge {
-                    into: MAIN.into(),
-                    from: name.clone(),
-                },
-            ));
-        }
+        return out;
+    }
+    // 依頼は連絡のためのもので、なくても取り込める。
+    if differs {
+        out.push(merge_into_main(if b.status == Status::Pending {
+            "Accept: merge it into main…"
+        } else {
+            "Merge it into main…"
+        }));
+    }
+    if b.status == Status::Pending {
         out.push(button(
             "Reject the request".into(),
             Color::Red,
-            Effect::MergeReject(name),
+            Effect::MergeReject(name.clone()),
         ));
     }
     out
@@ -2057,6 +2082,55 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
         cancel: at(buttons_row, pad + run_w + gap, cancel_w),
         lines,
     })
+}
+
+/// 複製の名前を聞く窓。描画とクリックの判定で同じものを使う。
+pub struct CopyLayout {
+    pub area: Rect,
+    pub yes: Rect,
+    pub cancel: Rect,
+}
+
+const COPY_YES: &str = "[Copy (Enter)]";
+const COPY_CANCEL: &str = "[Cancel (Esc)]";
+
+pub fn copy_layout(app: &App) -> Option<CopyLayout> {
+    app.copy.as_ref()?;
+    let (w, h) = (60.min(app.size.0), 7.min(app.size.1));
+    let area = Rect::new((app.size.0 - w) / 2, (app.size.1 - h) / 2, w, h);
+    let len = |s: &str| u16::try_from(s.len()).unwrap_or(0);
+    let y = area.y + h.saturating_sub(2);
+    let yes = Rect::new(area.x + 2, y, len(COPY_YES), 1);
+    let cancel = Rect::new(yes.x + yes.width + 2, y, len(COPY_CANCEL), 1);
+    Some(CopyLayout { area, yes, cancel })
+}
+
+fn draw_copy(f: &mut Frame<'_>, app: &App) {
+    let (Some(c), Some(l)) = (&app.copy, copy_layout(app)) else {
+        return;
+    };
+    let dim = Style::new().fg(Color::Gray);
+    let lines = vec![
+        Line::from(vec![
+            Span::raw("Name  "),
+            Span::styled(format!("{}▏", c.name), press(Color::Yellow)),
+        ]),
+        Line::raw(""),
+        Line::styled(
+            format!("{} stays as it is. a-z, 0-9, _ and - only.", c.from),
+            dim,
+        ),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(COPY_YES, press(Color::Green)),
+            Span::raw("  "),
+            Span::styled(COPY_CANCEL, press(Color::White)),
+        ]),
+    ];
+    f.render_widget(Clear, l.area);
+    let blk =
+        block(format!(" Copy {} ", c.from), true).padding(ratatui::widgets::Padding::horizontal(1));
+    f.render_widget(Paragraph::new(lines).block(blk), l.area);
 }
 
 /// マージの確認の窓。描画とクリックの判定で同じものを使う。

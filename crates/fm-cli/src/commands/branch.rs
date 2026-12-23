@@ -15,6 +15,15 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&BranchAction>) -> anyhow::Result<ExitC
     match action {
         None | Some(BranchAction::List) => list(&ws),
         Some(BranchAction::Create { name, scope }) => create(&ws, name, scope),
+        Some(BranchAction::Copy { from, name }) => {
+            let main = fm_engine::Workspace {
+                root: branch::main_root(&ws),
+                variant: None,
+            };
+            branch::copy(&main, from, name)?;
+            info!("copied branch {from} to {name}; enter it with `fm switch {name}`");
+            Ok(ExitCode::SUCCESS)
+        }
         Some(BranchAction::Delete { name }) => delete(&ws, name),
     }
 }

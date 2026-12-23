@@ -162,6 +162,13 @@ pub enum BranchAction {
         #[arg(required = true)]
         scope: Vec<String>,
     },
+    /// Copy a branch, to try something without touching it
+    Copy {
+        /// Branch to copy
+        from: String,
+        /// Name of the copy
+        name: String,
+    },
     /// Delete a branch
     Delete { name: String },
 }
@@ -178,7 +185,7 @@ pub enum MergeAction {
     },
     /// Show what merging a branch would change
     Show { name: String },
-    /// Take the branch's changes into the main work directory
+    /// Take the branch's changes into the main work directory (a request is not needed)
     Accept {
         name: String,
         /// Take the branch's version even where the main work directory changed too

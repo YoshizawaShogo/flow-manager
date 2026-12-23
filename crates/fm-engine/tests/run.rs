@@ -1148,3 +1148,56 @@ fn branches_take_in_main_and_each_other() {
     merge::pull(&sub1.ws, None, "main", &[], OnConflict::Refuse).unwrap();
     assert_eq!(read(&sub1, "common.txt"), "main v3\n");
 }
+
+#[test]
+fn a_copied_branch_is_tried_and_merged_without_asking() {
+    use fm_engine::merge::{self, OnConflict, Status};
+    use fm_engine::{branch, history};
+    let job = |n: &str| {
+        format!(
+            "Target {n}\n    Input\n        s = {n}.src\n    Output\n        o = out/{n}\n    Run\n        cp ${{s}} ${{o}}\n"
+        )
+    };
+    let main = setup(&format!("{}{}", job("a"), job("b")));
+    write(&main, "a.src", "v1\n");
+    write(&main, "b.src", "v1\n");
+    assert!(run(&main, &[]).0);
+    let graph = compile(&main.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&main.ws.state_dir()).unwrap();
+    for n in ["a", "b"] {
+        branch::create(&main.ws, &graph, &state, &format!("dev_{n}"), &[n.into()]).unwrap();
+    }
+    drop(state);
+    let dir = |n: &str| branch::branch_dir(&main.ws, n);
+    std::fs::write(dir("dev_a").join("a.src"), "a2\n").unwrap();
+    std::fs::write(dir("dev_b").join("b.src"), "b2\n").unwrap();
+
+    // 複製は、変更も比べる元も同じ。元のブランチには触らない。
+    let meta = branch::copy(&main.ws, "dev_a", "try").unwrap();
+    assert_eq!(meta.copied_from.as_deref(), Some("dev_a"));
+    assert!(branch::copy(&main.ws, "dev_a", "try").is_err());
+    assert!(branch::copy(&main.ws, "nope", "x").is_err());
+    let paths = |n: &str| -> Vec<String> {
+        let c = merge::changes(&main.ws, n).unwrap();
+        c.into_iter().map(|c| c.path).collect()
+    };
+    assert_eq!(paths("try"), paths("dev_a"));
+    merge::merge_between(&main.ws, "try", "dev_b", OnConflict::Refuse).unwrap();
+    assert_eq!(paths("try"), ["a.src", "b.src"]);
+    assert_eq!(paths("dev_a"), ["a.src"]);
+
+    // 依頼がなくても本体に取り込める。相手には何も書かない。
+    assert_eq!(merge::status(&main.ws, "try"), Status::None);
+    merge::accept(&main.ws, "try", false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(main.ws.root.join("a.src")).unwrap(),
+        "a2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(main.ws.root.join("b.src")).unwrap(),
+        "b2\n"
+    );
+    assert_eq!(merge::status(&main.ws, "try"), Status::None);
+    assert!(!dir("try").join(".fm/request.json").exists());
+    assert!(!history::runs(&main.ws).is_empty());
+}

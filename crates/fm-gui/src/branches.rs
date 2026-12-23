@@ -136,9 +136,6 @@ impl Branches {
         if into == from {
             return Err("this is the one being changed".into());
         }
-        if into == MAIN && !self.mine(from) && merge::status(&self.main, from) != Status::Pending {
-            return Err("its owner has not asked for a merge yet".into());
-        }
         Ok(())
     }
 
@@ -642,9 +639,9 @@ mod tests {
         assert_eq!(read(&x), "edited in y\n");
         assert_eq!(read(&y), "edited in y\n");
         assert_eq!(read(&root), "v1\n");
-        // 本体へは、自分のブランチなら依頼も兼ねる。
+        // 本体へは、依頼がなくても取り込める。
         merge_between(&b.main, "main", "x", OnConflict::Refuse).unwrap();
         assert_eq!(read(&root), "edited in y\n");
-        assert_eq!(merge::status(&ws, "x"), Status::Accepted);
+        assert_eq!(merge::status(&ws, "x"), Status::None);
     }
 }

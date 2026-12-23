@@ -44,6 +44,9 @@ pub struct BranchMeta {
     /// 指定したスコープの上流で、作るときにまだ結果がなかったので、スコープに足したターゲット。
     #[serde(default)]
     pub added: BTreeSet<String>,
+    /// 別のブランチを複製したものなら、その名前。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<String>,
 }
 
 /// ブランチの中では、スコープとその上流(スコープが入力に使うものを作るターゲット)だけを見せる。
@@ -168,13 +171,7 @@ pub fn create(
     name: &str,
     scope: &[String],
 ) -> anyhow::Result<BranchMeta> {
-    anyhow::ensure!(
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'),
-        "a branch name uses only a-z, 0-9, _ and -"
-    );
+    check_name(ws, name)?;
     anyhow::ensure!(
         current(ws).is_none(),
         "make branches from the main work directory"
@@ -195,13 +192,7 @@ pub fn create(
     }
     targets.extend(added.iter().cloned());
     let dir = branch_dir(ws, name);
-    anyhow::ensure!(!dir.exists(), "branch {name} already exists");
-    // 作った人だけが書ける(ほかの人は読めるので、マージの確認はできる)。
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(dir.join(".fm").join("main"))
-        .with_context(|| format!("cannot create {}", dir.display()))?;
+    make_dir(&dir)?;
     let mut base = BTreeMap::new();
     copy_tree(&ws.root, &dir, Path::new(""), &mut base)
         .with_context(|| format!("cannot copy the work directory into branch {name}"))?;
@@ -219,6 +210,72 @@ pub fn create(
         owner_uid: rustix::process::getuid().as_raw(),
         base,
         added,
+        copied_from: None,
+    };
+    write_meta(&dir, &meta)?;
+    Ok(meta)
+}
+
+/// 使える名前で、まだないか。
+pub fn check_name(ws: &Workspace, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'),
+        "a branch name uses only a-z, 0-9, _ and -"
+    );
+    anyhow::ensure!(
+        name != crate::merge::MAIN,
+        "main is the main work directory"
+    );
+    anyhow::ensure!(
+        !branch_dir(ws, name).exists(),
+        "branch {name} already exists"
+    );
+    Ok(())
+}
+
+/// 作った人だけが書ける(ほかの人は読めるので、マージの確認はできる)。
+fn make_dir(dir: &Path) -> anyhow::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir.join(".fm").join("main"))
+        .with_context(|| format!("cannot create {}", dir.display()))
+}
+
+/// ブランチを複製する(試しに取り込んで動かしてみるときなど)。`ws` は本体。
+///
+/// 中身・ジョブの記録・履歴を引き継ぎ、自分のものになる。比べる元(`base`)も元のブランチと同じなので、
+/// 本体へは、元のブランチと同じように取り込める。マージの依頼は引き継がない。
+pub fn copy(ws: &Workspace, from: &str, name: &str) -> anyhow::Result<BranchMeta> {
+    check_name(ws, name)?;
+    let src = branch_dir(ws, from);
+    let Some(meta) = read_meta(&src) else {
+        anyhow::bail!("no branch named {from}; see `fm branch`");
+    };
+    let dir = branch_dir(ws, name);
+    make_dir(&dir)?;
+    copy_tree(&src, &dir, Path::new(""), &mut BTreeMap::new())
+        .with_context(|| format!("cannot copy branch {from}"))?;
+    for f in ["graph", "runs"] {
+        let f = Path::new(".fm").join(f);
+        if src.join(&f).exists() {
+            copy_path(&src.join(&f), &dir.join(&f))
+                .with_context(|| format!("cannot copy {} of branch {from}", f.display()))?;
+        }
+    }
+    let mut state = StateDb::open(&dir.join(".fm"))?;
+    for (t, r) in crate::state::read_records(&src.join(".fm")) {
+        state.put(&t, r)?;
+    }
+    let meta = BranchMeta {
+        name: name.to_string(),
+        created_ms: now_ms(),
+        owner_uid: rustix::process::getuid().as_raw(),
+        copied_from: Some(from.to_string()),
+        ..meta
     };
     write_meta(&dir, &meta)?;
     Ok(meta)

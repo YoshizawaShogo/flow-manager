@@ -72,6 +72,11 @@ pub enum AppEvent {
         from: String,
         result: Result<Vec<fm_engine::merge::Change>, String>,
     },
+    /// ブランチを複製し終えた。
+    Copied {
+        name: String,
+        result: Result<(), String>,
+    },
     /// 前に閉じたときのブランチを開く。
     Restore(String),
     Tick,
@@ -121,6 +126,7 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     load_history(&ws, &mut app);
     app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
     app.branches = load_branches(&ws);
+    app.main_writable = fm_engine::who::can_write(&main_of(&ws).root);
     app.main_writers = fm_engine::who::all(&ws)
         .remove(fm_engine::merge::MAIN)
         .unwrap_or_default();
@@ -322,6 +328,15 @@ fn execute_effect(
                     }
                 }
                 let _ = tx.send(AppEvent::GuiClosed);
+            });
+        }
+        Effect::AskCopy(from) => app.ask_copy(from),
+        Effect::CopyBranch { from, name } => {
+            let (main, tx) = (main_of(ws), tx.clone());
+            std::thread::spawn(move || {
+                let result = fm_engine::branch::copy(&main, &from, &name);
+                let result = result.map(|_| ()).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(AppEvent::Copied { name, result });
             });
         }
         Effect::PreviewMerge { into, from } => {
@@ -723,6 +738,7 @@ fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
             let req = merge::read_request(&main, &b.name);
             app::BranchRow {
                 owner: crate::commands::branch_owner(b.owner_uid),
+                copied_from: b.copied_from,
                 writers: who.remove(&b.name).unwrap_or_default(),
                 scope: b.scope.join(" "),
                 created_ms: b.created_ms,
