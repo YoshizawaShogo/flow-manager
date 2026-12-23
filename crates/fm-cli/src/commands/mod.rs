@@ -132,8 +132,34 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Log { target, run } => log::run(&ctx, target, run.as_deref()),
         Command::Stats { runs, all } => stats::run(&ctx, *runs, *all),
         Command::Complete { yes, dry_run } => complete::run(&ctx, *yes, *dry_run),
-        Command::Tui { branch: None } => crate::tui::run(&ctx),
-        Command::Tui { branch: Some(b) } => branch::switch(&ctx, b, &["tui".into()], true),
+        Command::Tui {
+            branch: None,
+            next,
+            left,
+            stay,
+        } => crate::tui::run(
+            &ctx,
+            &crate::tui::Start {
+                next: next.as_deref(),
+                left: *left,
+                stay: *stay,
+            },
+        ),
+        Command::Tui {
+            branch: Some(b),
+            next,
+            left,
+            stay: _,
+        } => {
+            let mut args = vec!["tui".to_string(), "--stay".into()];
+            if let Some(n) = next {
+                args.extend(["--next".into(), n.to_string_lossy().into_owned()]);
+            }
+            if let Some(w) = left {
+                args.extend(["--left".into(), w.to_string()]);
+            }
+            branch::switch(&ctx, b, &args, true)
+        }
         Command::Branch { action } => branch::run(&ctx, action.as_ref()),
         Command::Merge { action } => merge::run(&ctx, action.as_ref()),
         Command::Switch { name, command } => branch::switch(&ctx, name, command, false),

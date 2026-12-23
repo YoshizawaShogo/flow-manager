@@ -19,6 +19,7 @@ mod status;
 mod view;
 
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,10 +72,40 @@ pub enum AppEvent {
         from: String,
         result: Result<Vec<fm_engine::merge::Change>, String>,
     },
+    /// 前に閉じたときのブランチを開く。
+    Restore(String),
     Tick,
 }
 
-pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
+/// 起動のしかた。
+pub struct Start<'a> {
+    /// ほかの TUI から開かれたとき: 別のブランチに移るなら、ここに名前を書いて終わる。
+    pub next: Option<&'a Path>,
+    /// 左側の幅。
+    pub left: Option<u16>,
+    /// 前に閉じたときのブランチには移らない(開くものを指定されたとき)。
+    pub stay: bool,
+}
+
+/// 最後に閉じたときに開いていたブランチの置き場所(本体を何人かで使うので、人ごとに分ける)。
+fn last_branch_file(ws: &Workspace) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    Some(ws.fm_dir().join(format!("last-branch-{uid}")))
+}
+
+/// 前に閉じたときのブランチ(まだあれば)。
+fn last_branch(ws: &Workspace) -> Option<String> {
+    let name = std::fs::read_to_string(last_branch_file(ws)?).ok()?;
+    let name = name.trim();
+    let known = fm_engine::branch::list(ws);
+    known
+        .iter()
+        .any(|b| b.name == name)
+        .then(|| name.to_string())
+}
+
+pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     let ws = ctx.workspace()?;
     let graph = match fm_engine::load_or_compile(&ws) {
         Ok((g, _)) => g,
@@ -88,9 +119,9 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     load_history(&ws, &mut app);
     app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
     app.branches = load_branches(&ws);
-    // 本体でブランチがあれば、どれを開くか選べるように Branches タブから始める。
-    if app.branch.is_none() && !app.branches.is_empty() {
-        app.right = app::Right::Branches;
+    app.branch_at = app.here().to_string();
+    if let Some(w) = start.left {
+        app.left_width = w;
     }
     let stale = fm_engine::stale_reasons(&ws, &graph);
     if !stale.is_empty() {
@@ -116,7 +147,7 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let size = terminal.size()?;
     app.size = (size.width, size.height);
-    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws, &paused);
+    let result = event_loop(&mut terminal, &mut app, &rx, &tx, &ws, &paused, start);
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
@@ -138,6 +169,7 @@ fn event_loop(
     tx: &Sender<AppEvent>,
     ws: &Workspace,
     paused: &AtomicBool,
+    how: &Start<'_>,
 ) -> anyhow::Result<()> {
     // 動作確認用: FM_TUI_DUMP=path なら、終了時に最後の画面を文字で書き出す。
     let dump = std::env::var_os("FM_TUI_DUMP");
@@ -166,6 +198,13 @@ fn event_loop(
             execute_effect(e, app, tx, ws, &mut link);
         }
     }
+    if how.next.is_none()
+        && !how.stay
+        && app.branch.is_none()
+        && let Some(name) = last_branch(ws)
+    {
+        let _ = tx.send(AppEvent::Restore(name));
+    }
     loop {
         // 知らせを書いている間は、何も起きなくても描き進める。
         let typing = app.message.is_typing();
@@ -184,9 +223,30 @@ fn event_loop(
             }
         }
         let mut done = app.quit;
+        let mut closed_in = None;
         for e in effects {
             if let Effect::SwitchBranch(name) = &e {
-                switch_branch(terminal, paused, app, name);
+                if let Some(file) = how.next {
+                    // 開いた側の TUI に任せる(ここから開くと、移るたびに 1 段ずつ深くなるため)。
+                    match std::fs::write(file, name) {
+                        Ok(()) => done = true,
+                        Err(e) => app.message.set(format!("cannot switch: {e}")),
+                    }
+                    continue;
+                }
+                if let Some(last) = switch_branch(terminal, paused, app, ws, name) {
+                    // 離れていた間に実行が終わっているかもしれないので、届いているものを先に反映する。
+                    while let Ok(e) = rx.try_recv() {
+                        app.update(e);
+                    }
+                    if !app.running {
+                        closed_in = Some(last);
+                        done = true;
+                        continue;
+                    }
+                    let why = "main is still running: stop it first (S), or leave it open";
+                    app.message.set(why.into());
+                }
                 for e in [Effect::Reload, Effect::LoadBranches] {
                     execute_effect(e, app, tx, ws, &mut link);
                 }
@@ -207,6 +267,13 @@ fn event_loop(
             }
         }
         if done {
+            // ブランチの中で起動したものは、いつもそこから始まるので覚えない。
+            if how.next.is_none() && app.branch.is_none() {
+                let at = closed_in.as_deref().unwrap_or(fm_engine::merge::MAIN);
+                if let Some(file) = last_branch_file(ws) {
+                    let _ = std::fs::write(file, format!("{at}\n"));
+                }
+            }
             if let Some(path) = &dump {
                 let _ = std::fs::write(path, &last_screen);
             }
@@ -324,37 +391,6 @@ fn execute_effect(
                     ));
                 }
                 Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
-            }
-            app.branches = load_branches(ws);
-        }
-        Effect::MergeAccept { name, overwrite } => {
-            match fm_engine::merge::accept(ws, &name, overwrite) {
-                Ok(m) => {
-                    app.notify(Level::Info, None, m.summary(&name));
-                    execute_effect(Effect::Reload, app, tx, ws, link);
-                }
-                Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
-            }
-            app.branches = load_branches(ws);
-        }
-        Effect::MergeFrom(from) => {
-            match fm_engine::merge::pull(ws, None, &from, &[], fm_engine::merge::OnConflict::Refuse)
-            {
-                Ok(m) => {
-                    app.notify(Level::Info, None, m.summary(&from));
-                    execute_effect(Effect::Reload, app, tx, ws, link);
-                }
-                Err(e) => {
-                    app.message.set("not merged; see notices".into());
-                    app.notify(
-                        Level::Error,
-                        None,
-                        format!(
-                            "fm merge from {from}: {}",
-                            format!("{e:#}").replace('\n', "; ")
-                        ),
-                    );
-                }
             }
             app.branches = load_branches(ws);
         }
@@ -667,53 +703,22 @@ fn main_of(ws: &Workspace) -> Workspace {
     }
 }
 
-/// Branches タブに出すブランチ。本体なら全部(取り込むと変わるファイルも)、ブランチの中なら自分だけ。
+/// Branches の一覧に出すブランチ。どこで開いていても、本体から見たものを出す。
 fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
     use fm_engine::{branch, merge};
-    if let Some(b) = branch::current(ws) {
-        let asked = std::fs::read_to_string(ws.fm_dir().join("request.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<merge::Request>(&t).ok());
-        // ブランチの中: 自分(依頼の状態)と、切り替えられるほかのブランチ。
-        let mut rows = vec![app::BranchRow {
-            name: b.name.clone(),
-            owner: String::new(),
-            scope: b.scope.join(" "),
-            status: merge::Status::None,
-            message: asked
-                .as_ref()
-                .map(|r| r.message.clone())
-                .unwrap_or_default(),
-            asked_ms: asked.map(|r| r.created_ms),
-            changes: Vec::new(),
-        }];
-        rows.extend(
-            branch::list(ws)
-                .into_iter()
-                .filter(|o| o.name != b.name)
-                .map(|o| app::BranchRow {
-                    owner: crate::commands::branch_owner(o.owner_uid),
-                    scope: o.scope.join(" "),
-                    status: merge::Status::None,
-                    message: String::new(),
-                    asked_ms: None,
-                    changes: Vec::new(),
-                    name: o.name,
-                }),
-        );
-        return rows;
-    }
-    branch::list(ws)
+    let main = main_of(ws);
+    branch::list(&main)
         .into_iter()
         .map(|b| {
-            let req = merge::read_request(ws, &b.name);
+            let req = merge::read_request(&main, &b.name);
             app::BranchRow {
                 owner: crate::commands::branch_owner(b.owner_uid),
                 scope: b.scope.join(" "),
-                status: merge::status(ws, &b.name),
+                created_ms: b.created_ms,
+                status: merge::status(&main, &b.name),
                 message: req.as_ref().map(|r| r.message.clone()).unwrap_or_default(),
                 asked_ms: req.map(|r| r.created_ms),
-                changes: merge::changes(ws, &b.name).unwrap_or_default(),
+                changes: merge::changes(&main, &b.name).unwrap_or_default(),
                 name: b.name,
             }
         })
@@ -744,27 +749,66 @@ fn hand_over(
     status
 }
 
-/// ブランチの TUI を開く。閉じると、この(本体の)TUI に戻る。
+/// 端末を、別のブランチ(か本体)の TUI に渡す。そこからさらに別のブランチへ移るときも、いつもここから
+/// 開き直す。そこで終了したら、その名前を返す(全体を終える)。ここに戻ってきたら `None`。
 fn switch_branch(
     terminal: &mut ratatui::DefaultTerminal,
     paused: &AtomicBool,
     app: &mut App,
+    ws: &Workspace,
     name: &str,
-) {
-    let exe = match fm_sandbox::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            app.message.set(format!("cannot find fm: {e}"));
-            return;
+) -> Option<String> {
+    let mut name = name.to_string();
+    loop {
+        match open_branch(terminal, paused, app, ws, &name) {
+            Ok(None) => return Some(name),
+            Ok(Some(next)) if next == app.here() => {
+                app.message.set(format!("back in {next}"));
+                app.branch_at = next;
+                return None;
+            }
+            Ok(Some(next)) => name = next,
+            Err(e) => {
+                app.notify(Level::Error, None, format!("cannot open {name}: {e:#}"));
+                return None;
+            }
         }
-    };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["tui", "--branch", name]);
-    match hand_over(terminal, paused, &mut cmd) {
-        Ok(s) if s.success() => app.message.set(format!("back from branch {name}")),
-        Ok(s) => app.message.set(format!("branch {name} exited with {s}")),
-        Err(e) => app.message.set(format!("cannot open branch {name}: {e}")),
     }
+}
+
+/// `name` の TUI を開き、終わるまで待つ。次に開くものを言い残していれば、それを返す。
+fn open_branch(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    app: &App,
+    ws: &Workspace,
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    let exe = fm_sandbox::current_exe()?;
+    let id = format!(
+        "fm-next-{}-{}",
+        std::process::id(),
+        fm_engine::hash::now_ms()
+    );
+    let file = std::env::temp_dir().join(id);
+    // 自分で新しく作れたときだけ使う(ほかの人が置いたものを読まないように)。
+    std::fs::File::create_new(&file)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["tui", "--branch", name, "--next"]).arg(&file);
+    cmd.args(["--left", &app.left_width.to_string()]);
+    // `-C` で外から開いたときも、同じワークディレクトリを見つけられるように。
+    if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {
+        cmd.current_dir(&ws.root);
+    }
+    let status = hand_over(terminal, paused, &mut cmd);
+    let next = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    let status = status?;
+    if !next.is_empty() {
+        return Ok(Some(next));
+    }
+    anyhow::ensure!(status.success(), "it ended with {status}");
+    Ok(None)
 }
 
 fn open_external(

@@ -108,6 +108,15 @@ pub enum Command {
         /// Open it inside this branch (same as `fm switch NAME -- fm tui`)
         #[arg(short, long, value_name = "NAME")]
         branch: Option<String>,
+        /// Where to write the branch to open next (used by the TUI that opened this one)
+        #[arg(long, hide = true)]
+        next: Option<std::path::PathBuf>,
+        /// Width of the left side at the start (used by the TUI that opened this one)
+        #[arg(long, hide = true)]
+        left: Option<u16>,
+        /// Do not go back to the branch that was open last (set by `--branch main`)
+        #[arg(long, hide = true)]
+        stay: bool,
     },
     /// List, create or delete branches (parts of the flow developed separately)
     Branch {

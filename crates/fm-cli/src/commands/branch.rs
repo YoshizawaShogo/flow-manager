@@ -111,6 +111,10 @@ pub fn switch(
     };
     let exe = fm_sandbox::current_exe()?;
     let mut cmd = std::process::Command::new(&exe);
+    // `-C` で外から指定したときも、そのワークディレクトリの中で動かす。
+    if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {
+        cmd.current_dir(&ws.root);
+    }
     if here.is_none() && name == "main" {
         // 本体で本体を開く(TUI から): そのまま動かす。
         let err = cmd.args(command).exec();

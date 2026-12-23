@@ -22,7 +22,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use fm_engine::tree::TreeNode;
 
-use super::app::{App, Focus, Level, Open, Pick, Right, Shown};
+use super::app::{App, Focus, Left, Level, Open, Pick, Right, Shown};
 
 pub const MIN_LEFT: u16 = 24;
 pub const MIN_RIGHT: u16 = 20;
@@ -145,24 +145,58 @@ impl Button {
     }
 }
 
-/// 右ペインのタブ。
-pub const TABS: [Right; 6] = [
-    Right::Console,
-    Right::Target,
-    Right::Params,
-    Right::Shell,
-    Right::Branches,
-    Right::Help,
-];
+/// 右ペインのタブ。ジョブのもの(Console など)は、左が Jobs のときだけ。
+pub fn tabs(app: &App) -> &'static [Right] {
+    match app.left {
+        Left::Jobs => &[
+            Right::Console,
+            Right::Target,
+            Right::Params,
+            Right::Shell,
+            Right::Help,
+        ],
+        Left::Branches => &[Right::Branch, Right::Shell, Right::Help],
+    }
+}
+
+/// 左の一覧のタブ: (文, どちらか)。今出ていない方に、切り替えるキーを添える。
+/// Branch の方には、今開いているブランチの名前をいつも出しておく。
+fn left_tabs(app: &App) -> [(String, Left); 2] {
+    let key = |l| if app.left == l { "" } else { " (b)" };
+    let jobs = format!(" Jobs{} ", key(Left::Jobs));
+    let rest = format!(" Branch: {} ", key(Left::Branches));
+    let room = usize::from(app.left_width)
+        .saturating_sub(jobs.chars().count() + rest.chars().count() + 2)
+        .max(4);
+    let mut here = app.here().to_string();
+    if here.chars().count() > room {
+        here = fit_head(&here, room);
+    }
+    let branch = format!(" Branch: {here}{} ", key(Left::Branches));
+    [(jobs, Left::Jobs), (branch, Left::Branches)]
+}
+
+/// 左のタブの列の、`x` の位置にあるもの。
+pub fn left_tab_at(app: &App, x: u16) -> Option<Left> {
+    let mut pos = areas(app).left_tabs.x + 1;
+    for (text, l) in left_tabs(app) {
+        let w = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+        if x >= pos && x < pos + w {
+            return Some(l);
+        }
+        pos += w + 1;
+    }
+    None
+}
 
 pub fn tab_key(t: Right) -> char {
     match t {
         Right::Console => 'c',
-        Right::Target => 'd',
+        // 左に何を出していても、`d` は選んだものの詳細。
+        Right::Target | Right::Branch => 'd',
         Right::Params => 'p',
         Right::Shell => 't',
         Right::Help => 'h',
-        Right::Branches => 'b',
     }
 }
 
@@ -172,7 +206,7 @@ fn tab_label(t: Right) -> &'static str {
         Right::Target => "Job detail",
         Right::Params => "Params",
         Right::Help => "Help",
-        Right::Branches => "Branches",
+        Right::Branch => "Branch detail",
         Right::Shell => "Shell",
     }
 }
@@ -185,10 +219,10 @@ fn tab_width(t: Right) -> u16 {
 pub fn tab_at(app: &App, x: u16) -> Option<Right> {
     let a = areas(app);
     let mut pos = a.tabs.x + 1;
-    for t in TABS {
-        let w = tab_width(t);
+    for t in tabs(app) {
+        let w = tab_width(*t);
         if x >= pos && x < pos + w {
-            return Some(t);
+            return Some(*t);
         }
         pos += w + 1;
     }
@@ -198,6 +232,8 @@ pub fn tab_at(app: &App, x: u16) -> Option<Right> {
 /// 画面の区画。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Areas {
+    /// 左の一覧のタブ(Jobs / Branches)の列。
+    pub left_tabs: Rect,
     pub tree: Rect,
     pub notices: Rect,
     /// 右ペインのタブの列。
@@ -226,9 +262,14 @@ pub fn areas(app: &App) -> Areas {
         .unwrap_or(u16::MAX)
         .saturating_add(2);
     let notices_h = wanted.clamp(3, (left.height / 3).max(3));
-    let [tree, notices] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(notices_h)]).areas(left);
+    let [left_tabs, tree, notices] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(notices_h),
+    ])
+    .areas(left);
     Areas {
+        left_tabs,
         tree,
         notices,
         tabs,
@@ -410,7 +451,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         key("m", "more commands (run all, force rerun, rerun failed, …)"),
         key(
             "b",
-            "branches: open one, ask for a merge, or accept / reject requests",
+            "switch the left side between jobs and branches (open, merge, …)",
         ),
         key("+ / -", "before a run: jobs at a time (-j)"),
         key(
@@ -524,7 +565,11 @@ fn short(ms: u64) -> String {
 
 pub fn draw(f: &mut Frame<'_>, app: &App) {
     let a = areas(app);
-    draw_tree(f, app, a.tree);
+    draw_left_tabs(f, app, a.left_tabs);
+    match app.left {
+        Left::Jobs => draw_tree(f, app, a.tree),
+        Left::Branches => draw_branches(f, app, a.tree),
+    }
     draw_notices(f, app, a.notices);
     draw_tabs(f, app, a.tabs);
     draw_right(f, app, a.right);
@@ -641,9 +686,6 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
         .filter(|s| matches!(s, JobStatus::Failed | JobStatus::Cancelled))
         .count();
     let mut title = String::from(" jobs ");
-    if let Some(b) = &app.branch {
-        title.push_str(&format!("· branch {b} "));
-    }
     if let Some(id) = &app.run_id {
         title.push_str(&format!("· run {id} "));
     }
@@ -870,7 +912,10 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
             }
         }
         Right::Help => draw_page(f, app, area, " help ".into()),
-        Right::Branches => draw_page(f, app, area, " branches ".into()),
+        Right::Branch => {
+            let at = app.branch_names()[app.branch_row()];
+            draw_page(f, app, area, format!(" branch: {at} "));
+        }
         Right::Params => {
             let shown = app.visible_params().len();
             let scope = match (&app.selected, app.params_all) {
@@ -1013,24 +1058,117 @@ fn color(c: vt100::Color) -> Color {
     }
 }
 
+/// 今開いているタブの見た目と、ほかのタブの見た目。
+fn tab_style(on: bool) -> Style {
+    if on {
+        Style::new()
+            .fg(Color::Black)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::Gray)
+    }
+}
+
+fn draw_left_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let mut spans = vec![Span::raw(" ")];
+    for (text, l) in left_tabs(app) {
+        let mut style = tab_style(app.left == l);
+        // 本体でないときは、気づけるように色を変える。
+        if l == Left::Branches && app.left != l && app.branch.is_some() {
+            style = press(Color::Yellow);
+        }
+        spans.push(Span::styled(text, style));
+        spans.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
     let mut spans = vec![Span::raw(" ")];
-    for t in TABS {
-        let style = if t == app.right {
-            Style::new()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(Color::Gray)
-        };
+    for &t in tabs(app) {
         spans.push(Span::styled(
             format!(" {} ({}) ", tab_label(t), tab_key(t)),
-            style,
+            tab_style(t == app.right),
         ));
         spans.push(Span::raw(" "));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// 左の Branches の、見えている先頭の行。
+pub fn branch_top(app: &App) -> usize {
+    let height = areas(app).tree.height.saturating_sub(2 + TREE_HEADER);
+    (app.branch_row() + 1).saturating_sub(usize::from(height).max(1))
+}
+
+/// 左の Branches: 名前・作った人・本体へのマージの状態。
+fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
+    const OWNER_W: usize = 10;
+    const MERGE_W: usize = 9;
+    let blk = block(" branches ".into(), app.focus == Focus::Tree);
+    let inner = blk.inner(area);
+    f.render_widget(blk, area);
+    let name_w = usize::from(inner.width)
+        .saturating_sub(OWNER_W + MERGE_W + 6)
+        .max(8);
+    let rule = Style::new().fg(Color::DarkGray);
+    let sep = Span::styled(" │ ", rule);
+    let head = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{:<name_w$}", "  branch"), head),
+            sep.clone(),
+            Span::styled(format!("{:<OWNER_W$}", "owner"), head),
+            sep.clone(),
+            Span::styled("merge", head),
+        ]),
+        Line::styled(
+            format!(
+                "{}┼{}┼{}",
+                "─".repeat(name_w + 1),
+                "─".repeat(OWNER_W + 2),
+                "─".repeat(MERGE_W + 1)
+            ),
+            rule,
+        ),
+    ];
+    let height = usize::from(inner.height.saturating_sub(TREE_HEADER));
+    let names = app.branch_names();
+    let on = app.branch_row();
+    for (i, name) in names.iter().enumerate().skip(branch_top(app)).take(height) {
+        let b = app.branches.iter().find(|b| b.name == *name);
+        let (merge, color) = match b {
+            Some(b) => merge_word(b.status),
+            None => ("", Color::Gray),
+        };
+        let mut style = Style::new();
+        if i == on {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        // ● は、今開いているもの。
+        let here = if *name == app.here() { "● " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(here, Style::new().fg(Color::Green)),
+            Span::styled(fit_head(name, name_w - 2), style),
+            sep.clone(),
+            Span::raw(fit_head(b.map_or("", |b| &b.owner), OWNER_W)),
+            sep.clone(),
+            Span::styled(merge, Style::new().fg(color)),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 本体へのマージの状態を、一言で。
+fn merge_word(s: fm_engine::merge::Status) -> (&'static str, Color) {
+    use fm_engine::merge::Status;
+    match s {
+        Status::None => ("-", Color::Gray),
+        Status::Pending => ("requested", Color::Yellow),
+        Status::Accepted => ("merged", Color::Green),
+        Status::Rejected => ("declined", Color::Red),
+    }
 }
 
 /// Target タブの中身: 種類・位置・依存・入出力・環境変数・展開済みの Run。
@@ -1042,7 +1180,7 @@ pub(super) type Row = (Line<'static>, Option<super::app::Effect>);
 pub(super) fn page_rows(app: &App) -> Vec<Row> {
     let lines: Vec<Row> = match app.right {
         Right::Help => help_lines().into_iter().map(|l| (l, None)).collect(),
-        Right::Branches => branch_lines(app),
+        Right::Branch => branch_lines(app),
         _ => target_lines(app, app.selected.as_deref().unwrap_or("")),
     };
     let width = usize::from(areas(app).right.width.saturating_sub(2)).max(10);
@@ -1154,185 +1292,151 @@ fn press(color: Color) -> Style {
     Style::new().fg(color).add_modifier(Modifier::BOLD)
 }
 
-/// Branches タブの行。ボタンの行は、クリックするとその操作をする。
+/// 選んだブランチの詳細。`[ ]` の行は、クリックするとその操作をする。
 fn branch_lines(app: &App) -> Vec<Row> {
     use super::app::Effect;
-    use fm_engine::merge::{ChangeKind, Status};
-    let head = |s: String| Line::styled(s, Style::new().add_modifier(Modifier::BOLD));
-    let dim = |s: String| Line::styled(s, Style::new().fg(Color::Gray));
-    let button = |s: &str, color: Color| {
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(format!("[{s}]"), press(color)),
-        ])
+    use fm_engine::merge::{ChangeKind, MAIN, Status};
+    let ago = |t| crate::commands::util::ago(t, fm_engine::hash::now_ms());
+    let head = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let field = |label: &str, value: String, color: Color| -> Row {
+        let line = Line::from(vec![
+            Span::styled(format!("{label:<9}"), Style::new().fg(Color::Cyan)),
+            Span::styled(value, Style::new().fg(color)),
+        ]);
+        (line, None)
     };
-    let now = fm_engine::hash::now_ms();
-    let mut out: Vec<Row> = Vec::new();
-    if let Some(name) = &app.branch {
-        let me = app.branches.iter().find(|b| &b.name == name);
-        out.push((head(format!("You are in branch {name}")), None));
-        if let Some(b) = me {
-            out.push((dim(format!("scope: {}", b.scope)), None));
-        }
-        out.push((
-            dim("Only the scope runs here; what it depends on keeps its current results.".into()),
-            None,
-        ));
-        out.push((Line::raw(""), None));
-        let asked = me
-            .and_then(|b| b.asked_ms)
-            .map(|t| format!("merge requested {}", crate::commands::util::ago(t, now)))
-            .unwrap_or_else(|| "no merge request yet".into());
-        out.push((Line::raw(asked), None));
-        out.push((
-            button(
-                "Ask the main work directory to merge this branch",
-                Color::Green,
+    let button = |s: String, color: Color, fx: Effect| -> Row {
+        (Line::styled(format!("[{s}]"), press(color)), Some(fx))
+    };
+    let blank = || -> Row { (Line::raw(""), None) };
+    let here = app.here().to_string();
+    let name = app.branch_names()[app.branch_row()].to_string();
+    let name_style = Style::new().add_modifier(Modifier::BOLD);
+    let mut out: Vec<Row> = vec![(
+        Line::from(vec![
+            Span::styled(format!("{:<9}", "Branch"), Style::new().fg(Color::Cyan)),
+            Span::styled(name.clone(), name_style),
+            Span::styled(
+                if name == here {
+                    "   ● You are here"
+                } else {
+                    ""
+                },
+                Style::new().fg(Color::Green),
             ),
-            Some(Effect::MergeRequest),
-        ));
-        out.push((Line::raw(""), None));
-        out.push((head("Take into this branch".into()), None));
-        for from in std::iter::once("main").chain(
-            app.branches
-                .iter()
-                .map(|b| b.name.as_str())
-                .filter(|b| b != name),
-        ) {
-            out.push((
-                button(&format!("what changed in {from}"), Color::Green),
-                Some(Effect::MergeFrom(from.into())),
-            ));
-        }
-        out.push((Line::raw(""), None));
-        out.push((head("Switch to".into()), None));
-        out.push((
-            button("main (the main work directory)", Color::Cyan),
-            Some(Effect::SwitchBranch("main".into())),
-        ));
-        for b in app.branches.iter().filter(|b| &b.name != name) {
-            out.push((
-                button(
-                    &format!("{}   ({} · scope: {})", b.name, b.owner, b.scope),
-                    Color::Cyan,
-                ),
-                Some(Effect::SwitchBranch(b.name.clone())),
-            ));
-        }
-        out.push((
-            dim("Quitting this TUI also goes back to where you came from.".into()),
-            None,
-        ));
-        return out;
-    }
-    if app.branches.is_empty() {
-        out.push((Line::raw("No branches."), None));
-        out.push((
-            dim("Make one with `fm branch create NAME TARGET...` (targets or namespaces).".into()),
-            None,
-        ));
-        return out;
-    }
-    out.push((
-        dim("Open a branch to work in it, or review the merge requests here.".into()),
+        ]),
         None,
-    ));
-    for b in &app.branches {
-        out.push((Line::raw(""), None));
-        out.push((
-            Line::from(vec![
-                Span::styled(b.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!("   {} · scope: {}", b.owner, b.scope),
-                    Style::new().fg(Color::Gray),
-                ),
-            ]),
-            None,
+    )];
+    // 今いるブランチへ、選んでいるものの変更を取り込む。
+    let take = |from: &str| {
+        button(
+            format!("Take what changed in {from} into {here}…"),
+            Color::Green,
+            Effect::PreviewMerge {
+                into: here.clone(),
+                from: from.into(),
+            },
+        )
+    };
+    let Some(b) = app.branches.iter().find(|b| b.name == name) else {
+        out.push(field(
+            "",
+            "the main work directory; branches are copies of it".into(),
+            Color::Reset,
         ));
-        let status = match b.status {
-            Status::None => "no merge request".to_string(),
-            Status::Pending => "merge requested: waiting for review".to_string(),
-            Status::Accepted => "merged".to_string(),
-            Status::Rejected => "merge declined".to_string(),
-        };
-        let when = b
-            .asked_ms
-            .map(|t| format!(" · {}", crate::commands::util::ago(t, now)))
-            .unwrap_or_default();
-        let msg = if b.message.is_empty() {
-            String::new()
+        out.push(blank());
+        if here != MAIN {
+            out.push(button(
+                "Go to main (Enter)".into(),
+                Color::Cyan,
+                Effect::SwitchBranch(MAIN.into()),
+            ));
+            out.push(take(MAIN));
+        } else if app.branches.is_empty() {
+            let how = "No branches yet. Make one with `fm branch create NAME TARGET...`";
+            out.push((Line::raw(how), None));
         } else {
-            format!(" · {}", b.message)
-        };
-        let color = if b.status == Status::Pending {
-            Color::Yellow
-        } else {
-            Color::Gray
-        };
-        out.push((
-            Line::styled(format!("  {status}{when}{msg}"), Style::new().fg(color)),
-            None,
-        ));
-        for c in &b.changes {
-            let kind = match c.kind {
-                ChangeKind::Added => "added  ",
-                ChangeKind::Modified => "changed",
-                ChangeKind::Deleted => "deleted",
-            };
-            let mut spans = vec![Span::raw(format!("    {kind} {}", c.path))];
-            if c.conflict {
-                spans.push(Span::styled(
-                    "  conflict: both sides changed it",
-                    Style::new().fg(Color::Red),
-                ));
-            }
-            if c.outside_scope {
-                spans.push(Span::styled(
-                    "  (outside the branch scope)",
-                    Style::new().fg(Color::Yellow),
-                ));
-            }
-            out.push((Line::from(spans), None));
+            let how = "Select a branch on the left to see it, open it or merge it.";
+            out.push((Line::raw(how), None));
         }
-        out.push((
-            button("Open this branch", Color::Cyan),
-            Some(Effect::SwitchBranch(b.name.clone())),
-        ));
-        if b.status == Status::Pending {
-            let conflicts = b.changes.iter().filter(|c| c.conflict).count();
-            if b.changes.is_empty() {
-                out.push((
-                    dim("    nothing to merge: main already has these files".into()),
-                    None,
-                ));
-            } else if conflicts == 0 {
-                out.push((
-                    button(
-                        &format!("Accept ({} file(s))", b.changes.len()),
-                        Color::Green,
-                    ),
-                    Some(Effect::MergeAccept {
-                        name: b.name.clone(),
-                        overwrite: false,
-                    }),
-                ));
-            } else {
-                out.push((
-                    button(
-                        &format!("Accept, overwriting {conflicts} conflicting file(s)"),
-                        Color::Red,
-                    ),
-                    Some(Effect::MergeAccept {
-                        name: b.name.clone(),
-                        overwrite: true,
-                    }),
-                ));
-            }
-            out.push((
-                button("Reject", Color::Red),
-                Some(Effect::MergeReject(b.name.clone())),
+        return out;
+    };
+    out.push(field("Owner", b.owner.clone(), Color::Reset));
+    out.push(field(
+        "Scope",
+        format!("{}   (the jobs that run in it)", b.scope),
+        Color::Reset,
+    ));
+    out.push(field("Created", ago(b.created_ms), Color::Reset));
+    out.push(blank());
+    let (word, color) = merge_word(b.status);
+    let merge = match (b.status, b.asked_ms) {
+        (Status::None, _) => "not requested yet".to_string(),
+        (_, Some(t)) => format!("{word} (asked {})", ago(t)),
+        _ => word.to_string(),
+    };
+    out.push(field("Merge", merge, color));
+    if b.status != Status::None && !b.message.is_empty() {
+        out.push(field("Message", b.message.clone(), Color::Reset));
+    }
+    out.push(blank());
+    if b.changes.is_empty() {
+        out.push((Line::raw("Nothing in it differs from main."), None));
+    } else {
+        let title = format!("Changed files ({})", b.changes.len());
+        out.push((Line::styled(title, head), None));
+    }
+    for c in &b.changes {
+        let kind = match c.kind {
+            ChangeKind::Added => "added  ",
+            ChangeKind::Modified => "changed",
+            ChangeKind::Deleted => "deleted",
+        };
+        let mut spans = vec![Span::raw(format!("  {kind}  {}", c.path))];
+        if c.conflict {
+            let note = "  (main changed it too)";
+            spans.push(Span::styled(note, Style::new().fg(Color::Red)));
+        }
+        if c.outside_scope {
+            let note = "  (outside the scope)";
+            spans.push(Span::styled(note, Style::new().fg(Color::Yellow)));
+        }
+        out.push((Line::from(spans), None));
+    }
+    out.push(blank());
+    if name == here {
+        if !b.changes.is_empty() && b.status != Status::Pending {
+            out.push(button(
+                "Ask main to merge this branch".into(),
+                Color::Green,
+                Effect::MergeRequest,
             ));
         }
+        return out;
+    }
+    out.push(button(
+        "Open this branch (Enter)".into(),
+        Color::Cyan,
+        Effect::SwitchBranch(name.clone()),
+    ));
+    if here != MAIN {
+        out.push(take(&name));
+    } else if b.status == Status::Pending {
+        if !b.changes.is_empty() {
+            out.push(button(
+                "Accept: merge it into main…".into(),
+                Color::Green,
+                Effect::PreviewMerge {
+                    into: MAIN.into(),
+                    from: name.clone(),
+                },
+            ));
+        }
+        out.push(button(
+            "Reject the request".into(),
+            Color::Red,
+            Effect::MergeReject(name),
+        ));
     }
     out
 }

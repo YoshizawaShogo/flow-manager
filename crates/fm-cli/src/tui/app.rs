@@ -44,20 +44,28 @@ pub enum Right {
     Params,
     /// 状態の記号の凡例と、キー操作の一覧。
     Help,
-    /// ブランチ: 開く(切り替える)・マージを依頼する・本体で取り込むか決める。
+    /// 左の一覧で選んだブランチの詳細と、できる操作(左が Branches のときだけ)。
+    Branch,
+}
+
+/// 左の一覧に何を出すか。右ペインに出せるものも、これで変わる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    Jobs,
     Branches,
 }
 
-/// Branches タブの 1 つのブランチ。
+/// Branches の一覧の 1 つのブランチ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRow {
     pub name: String,
     pub owner: String,
     pub scope: String,
+    pub created_ms: u64,
     pub status: fm_engine::merge::Status,
     pub message: String,
     pub asked_ms: Option<u64>,
-    /// 取り込むと変わるファイル(本体で見たときだけ)。
+    /// 本体に取り込むと変わるファイル。
     pub changes: Vec<fm_engine::merge::Change>,
 }
 
@@ -240,18 +248,12 @@ pub enum Effect {
         from: String,
         on: OnConflict,
     },
-    /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
+    /// 別のブランチ(か本体)に移る。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
     MergeRequest,
-    /// 本体で、ブランチの変更を取り込む(`overwrite` なら衝突したファイルもブランチの中身にする)。
-    MergeAccept {
-        name: String,
-        overwrite: bool,
-    },
+    /// 本体で、マージの依頼を断る。
     MergeReject(String),
-    /// ブランチの中へ、本体(`main`)か別のブランチの変更を取り込む。
-    MergeFrom(String),
     /// 読み直す: Flowfile が変わっていれば `fm build` し、値の一覧と ↻ も新しくする。
     Reload,
     Quit,
@@ -331,6 +333,11 @@ pub struct App {
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
+    pub left: Left,
+    /// 左が Jobs だったときの右ペイン(戻ったら、またそれを出す)。
+    jobs_right: Right,
+    /// 左の Branches で選んでいるもの(本体は `main`)。
+    pub branch_at: String,
     /// 今実行したら動くジョブと、その理由(入力・コマンドが変わった、上流が動く)。
     /// 実行していない間に確かめ直す。
     /// 存在せず、どのジョブも作らない入力。
@@ -387,6 +394,9 @@ impl App {
             notice_scroll: 0,
             focus: Focus::Tree,
             right: Right::Console,
+            left: Left::Jobs,
+            jobs_right: Right::Console,
+            branch_at: MAIN.into(),
             log_scroll: 0,
             page_scroll: 0,
             shell: None,
@@ -816,7 +826,7 @@ impl App {
             E::ShellExited => {
                 self.shell = None;
                 if self.right == Right::Shell {
-                    self.right = Right::Console;
+                    self.right = self.home();
                     self.focus = Focus::Tree;
                 }
                 self.message.set("the shell exited".into());
@@ -862,6 +872,7 @@ impl App {
             }
             E::Gui(m) => self.gui_message(m, &mut fx),
             E::MergePreview { into, from, result } => self.merge_previewed(into, from, result),
+            E::Restore(name) => fx.push(Effect::SwitchBranch(name)),
             E::Tick => self.tick += 1,
             E::Checked(result) => {
                 self.checking = false;
@@ -1304,7 +1315,7 @@ impl App {
                         }));
                     }
                 }
-                Right::Target | Right::Help | Right::Branches => self.focus = Focus::Tree,
+                Right::Target | Right::Help | Right::Branch => self.focus = Focus::Tree,
             }
             return;
         }
@@ -1331,6 +1342,14 @@ impl App {
             {
                 self.notice_key(k);
             }
+            KeyCode::Char('b') => {
+                let to = match self.left {
+                    Left::Jobs => Left::Branches,
+                    Left::Branches => Left::Jobs,
+                };
+                self.show_left(to, fx);
+            }
+            KeyCode::Char('i' | 'e') if self.left == Left::Branches => self.jobs_only(),
             KeyCode::Char('i') => self.start_typing(),
             KeyCode::Char('e') => match self.definition() {
                 Some(o) => fx.push(Effect::Open(o)),
@@ -1338,8 +1357,9 @@ impl App {
                     .message
                     .set("select a job to edit its definition".into()),
             },
-            KeyCode::Char(c) if view::TABS.iter().any(|t| view::tab_key(*t) == c) => {
-                if let Some(t) = view::TABS.into_iter().find(|t| view::tab_key(*t) == c) {
+            KeyCode::Char(c) if view::tabs(self).iter().any(|t| view::tab_key(*t) == c) => {
+                if let Some(t) = view::tabs(self).iter().find(|t| view::tab_key(**t) == c) {
+                    let t = *t;
                     self.select_tab(t, fx);
                 }
             }
@@ -1349,6 +1369,7 @@ impl App {
                 }
             }
             _ if self.focus == Focus::Notices => self.notice_key(k),
+            _ if self.left == Left::Branches => self.branch_key(k, fx),
             KeyCode::Up | KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.extend_picks(k.code == KeyCode::Down);
             }
@@ -1409,6 +1430,10 @@ impl App {
         };
         if let Some(t) = &n.target {
             self.unpick();
+            if self.left == Left::Branches {
+                self.left = Left::Jobs;
+                self.right = self.jobs_right;
+            }
             self.jump_to(t);
             if n.input_wait {
                 self.right = Right::Console;
@@ -1495,7 +1520,7 @@ impl App {
 
     /// 上から読むペイン(Job detail と Help)なら、その(折り返した後の)行数。
     pub fn page_len(&self) -> Option<usize> {
-        matches!(self.right, Right::Target | Right::Help | Right::Branches)
+        matches!(self.right, Right::Target | Right::Help | Right::Branch)
             .then(|| view::page_rows(self).len())
     }
 
@@ -1589,8 +1614,23 @@ impl App {
         }
     }
 
+    /// 選んだジョブへの操作は、そのジョブが見えていないときは行わない。
+    fn jobs_only(&mut self) {
+        self.message
+            .set("that works on jobs; press b to go back to them".into());
+    }
+
     fn do_press(&mut self, b: Button, fx: &mut Vec<Effect>) {
         match b {
+            Button::Run
+            | Button::ForceRerun
+            | Button::StopJob
+            | Button::MarkChanged
+            | Button::Accept
+                if self.left == Left::Branches =>
+            {
+                self.jobs_only();
+            }
             Button::Run => {
                 fx.push(Effect::Plan(RunRequest {
                     targets: self.acting_on(),
@@ -1938,20 +1978,83 @@ impl App {
         }
     }
 
+    /// 左の一覧に合った、右ペインの最初のタブ。
+    fn home(&self) -> Right {
+        match self.left {
+            Left::Jobs => Right::Console,
+            Left::Branches => Right::Branch,
+        }
+    }
+
+    /// 左の一覧を切り替える。右ペインも、それに合うものに替える。
+    pub fn show_left(&mut self, left: Left, fx: &mut Vec<Effect>) {
+        if self.left == left {
+            return;
+        }
+        self.left = left;
+        self.focus = Focus::Tree;
+        self.page_scroll = 0;
+        match left {
+            Left::Jobs => self.right = self.jobs_right,
+            Left::Branches => {
+                self.jobs_right = self.right;
+                self.right = Right::Branch;
+                fx.push(Effect::LoadBranches);
+            }
+        }
+    }
+
+    /// 今開いているのはどれか(本体は `main`)。
+    pub fn here(&self) -> &str {
+        self.branch.as_deref().unwrap_or(MAIN)
+    }
+
+    /// 左の Branches に並べるもの: 本体と、全部のブランチ。
+    pub fn branch_names(&self) -> Vec<&str> {
+        let names = self.branches.iter().map(|b| b.name.as_str());
+        std::iter::once(MAIN).chain(names).collect()
+    }
+
+    pub fn branch_row(&self) -> usize {
+        let names = self.branch_names();
+        names.iter().position(|n| *n == self.branch_at).unwrap_or(0)
+    }
+
+    fn look_at_branch(&mut self, row: usize) {
+        let names = self.branch_names();
+        let name = names[row.min(names.len() - 1)].to_string();
+        if self.branch_at != name || self.right != Right::Branch {
+            self.branch_at = name;
+            self.right = Right::Branch;
+            self.page_scroll = 0;
+        }
+    }
+
+    /// 左が Branches のときの、一覧を動くキー。
+    fn branch_key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
+        let row = self.branch_row();
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => self.look_at_branch(row.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.look_at_branch(row + 1),
+            KeyCode::Home => self.look_at_branch(0),
+            KeyCode::End => self.look_at_branch(usize::MAX),
+            KeyCode::Enter if self.branch_names()[row] != self.here() => {
+                fx.push(Effect::SwitchBranch(self.branch_names()[row].to_string()));
+            }
+            KeyCode::Char('[') => self.scroll_log(5),
+            KeyCode::Char(']') => self.scroll_log(-5),
+            _ => {}
+        }
+    }
+
     /// 右ペインのタブを切り替える。
     pub fn select_tab(&mut self, tab: Right, fx: &mut Vec<Effect>) {
         match tab {
-            Right::Console | Right::Target | Right::Help => {
+            Right::Console | Right::Target | Right::Help | Right::Branch => {
                 self.right = tab;
                 self.focus = Focus::Tree;
                 self.log_scroll = 0;
                 self.page_scroll = 0;
-            }
-            Right::Branches => {
-                self.right = tab;
-                self.focus = Focus::Tree;
-                self.page_scroll = 0;
-                fx.push(Effect::LoadBranches);
             }
             Right::Params => {
                 self.right = Right::Params;
@@ -2034,11 +2137,22 @@ impl App {
                     if let Some(t) = view::tab_at(self, x) {
                         self.select_tab(t, fx);
                     }
+                } else if inside(a.left_tabs) {
+                    if let Some(l) = view::left_tab_at(self, x) {
+                        self.show_left(l, fx);
+                    }
                 } else if inside(a.tree) {
                     self.focus = Focus::Tree;
                     // 枠と表の見出しの下が、見えている先頭の行。
                     let first = a.tree.y + 1 + view::TREE_HEADER;
                     if y < first {
+                        return;
+                    }
+                    if self.left == Left::Branches {
+                        let row = usize::from(y - first) + view::branch_top(self);
+                        if y + 1 < a.tree.y + a.tree.height && row < self.branch_names().len() {
+                            self.look_at_branch(row);
+                        }
                         return;
                     }
                     let row = usize::from(y - first) + self.tree_scroll;
@@ -2106,7 +2220,7 @@ impl App {
                                 self.editing = Some(self.params[i].value.clone());
                             }
                         }
-                        Right::Target | Right::Branches => {
+                        Right::Target | Right::Branch => {
                             // 行に結びついた操作(ファイルを開く・ブランチの操作)をする。
                             let row =
                                 usize::from(y.saturating_sub(a.right.y + 1)) + self.page_scroll;
@@ -2134,7 +2248,10 @@ impl App {
                 } else {
                     3
                 };
-                if inside(a.tree) {
+                if inside(a.tree) && self.left == Left::Branches {
+                    let row = self.branch_row();
+                    self.look_at_branch(row.saturating_add_signed(delta.signum()));
+                } else if inside(a.tree) {
                     let max = self.rows().len().saturating_sub(1);
                     self.tree_scroll = self.tree_scroll.saturating_add_signed(delta).min(max);
                 } else if inside(a.notices) {
@@ -2813,86 +2930,100 @@ mod tests {
     }
 
     #[test]
-    fn branch_buttons_do_what_they_say() {
-        use fm_engine::merge::{Change, ChangeKind, Status};
-        let mut a = app();
-        a.right = Right::Branches;
-        let row = |conflict| BranchRow {
-            name: "dev".into(),
-            owner: "me".into(),
+    fn branches_are_listed_on_the_left_and_explained_on_the_right() {
+        use fm_engine::merge::{ChangeKind, Status};
+        let row = |name: &str, status| BranchRow {
+            name: name.into(),
+            owner: "alice".into(),
             scope: "stats".into(),
-            status: Status::Pending,
+            created_ms: 0,
+            status,
             message: "faster".into(),
             asked_ms: Some(0),
             changes: vec![Change {
                 path: "stats/main.c".into(),
                 kind: ChangeKind::Modified,
-                conflict,
+                conflict: false,
                 outside_scope: false,
                 rebuilt: false,
             }],
         };
-        a.branches = vec![row(false)];
-        let right = view::areas(&a).right;
-        let click_on = |a: &mut App, text: &str| {
+        let mut a = app();
+        a.branches = vec![row("dev", Status::Pending), row("dev2", Status::None)];
+        a.right = Right::Target;
+        let page = |a: &App| -> Vec<String> {
             let rows = view::page_rows(a);
-            let i = rows
-                .iter()
-                .position(|(l, _)| l.to_string().contains(text))
-                .unwrap_or_else(|| panic!("no row with {text}"));
+            rows.iter().map(|(l, _)| l.to_string()).collect()
+        };
+        let has = |a: &App, text: &str| page(a).iter().any(|l| l.contains(text));
+        let press = |a: &mut App, text: &str| {
+            let right = view::areas(a).right;
+            let i = page(a).iter().position(|l| l.contains(text));
+            let i = i.unwrap_or_else(|| panic!("no {text} in {:#?}", page(a)));
+            click(a, right.x + 4, right.y + 1 + u16::try_from(i).unwrap())
+        };
+        fn click(a: &mut App, column: u16, row: u16) -> Vec<Effect> {
             a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: right.x + 4,
-                row: right.y + 1 + u16::try_from(i).unwrap(),
+                column,
+                row,
                 modifiers: KeyModifiers::NONE,
             })))
+        }
+        assert_eq!(a.update(key(KeyCode::Char('b'))), [Effect::LoadBranches]);
+        assert_eq!((a.left, a.right), (Left::Branches, Right::Branch));
+        assert!(has(&a, "You are here"));
+        // 一覧の 2 行目をクリックすると、右にその詳細が出る。
+        let tree = view::areas(&a).tree;
+        click(&mut a, tree.x + 4, tree.y + 1 + view::TREE_HEADER + 1);
+        assert_eq!(a.branch_at, "dev");
+        for want in [
+            "Owner",
+            "alice",
+            "Scope",
+            "stats",
+            "requested",
+            "stats/main.c",
+        ] {
+            assert!(has(&a, want), "{want}: {:#?}", page(&a));
+        }
+        let switch = |n: &str| vec![Effect::SwitchBranch(n.into())];
+        let preview = |into: &str, from: &str| {
+            vec![Effect::PreviewMerge {
+                into: into.into(),
+                from: from.into(),
+            }]
         };
+        assert_eq!(press(&mut a, "[Open this branch"), switch("dev"));
+        assert_eq!(a.update(key(KeyCode::Enter)), switch("dev"));
+        // 取り込みは、いつも確認の窓を通す。
+        assert_eq!(press(&mut a, "[Accept"), preview("main", "dev"));
         assert_eq!(
-            click_on(&mut a, "Open this branch"),
-            vec![Effect::SwitchBranch("dev".into())]
+            press(&mut a, "[Reject"),
+            [Effect::MergeReject("dev".into())]
         );
-        assert_eq!(
-            click_on(&mut a, "Accept (1 file(s))"),
-            vec![Effect::MergeAccept {
-                name: "dev".into(),
-                overwrite: false
-            }]
-        );
-        assert_eq!(
-            click_on(&mut a, "Reject"),
-            vec![Effect::MergeReject("dev".into())]
-        );
-        // 衝突があると、上書きして取り込むボタンになる。
-        a.branches = vec![row(true)];
-        assert_eq!(
-            click_on(&mut a, "overwriting 1 conflicting"),
-            vec![Effect::MergeAccept {
-                name: "dev".into(),
-                overwrite: true
-            }]
-        );
-        // ブランチの中: 依頼と、本体・ほかのブランチへの切り替え。
-        a.branch = Some("dev".into());
-        let mut other = row(false);
-        other.name = "dev2".into();
-        a.branches.push(other);
-        assert_eq!(click_on(&mut a, "Ask the main"), vec![Effect::MergeRequest]);
-        assert_eq!(
-            click_on(&mut a, "what changed in main"),
-            vec![Effect::MergeFrom("main".into())]
-        );
-        assert_eq!(
-            click_on(&mut a, "what changed in dev2"),
-            vec![Effect::MergeFrom("dev2".into())]
-        );
-        assert_eq!(
-            click_on(&mut a, "main (the main"),
-            vec![Effect::SwitchBranch("main".into())]
-        );
-        assert_eq!(
-            click_on(&mut a, "dev2   ("),
-            vec![Effect::SwitchBranch("dev2".into())]
-        );
+        // 依頼のないものには、受けるかどうかの操作を出さない。
+        a.update(key(KeyCode::Down));
+        assert_eq!(a.branch_at, "dev2");
+        assert!(!has(&a, "[Accept"));
+        // 見えていないジョブには、何もしない。
+        a.selected = Some("rtl.a".into());
+        assert!(a.update(key(KeyCode::Char('r'))).is_empty());
+        assert!(a.message.get().unwrap().contains("press b"));
+        // 戻れば、前に見ていたタブになる。
+        a.update(key(KeyCode::Char('b')));
+        assert_eq!((a.left, a.right), (Left::Jobs, Right::Target));
+
+        // ブランチの中: 自分は依頼、ほかは切り替えと取り込み。
+        a.branch = Some("dev2".into());
+        a.show_left(Left::Branches, &mut Vec::new());
+        assert_eq!(press(&mut a, "[Ask main"), [Effect::MergeRequest]);
+        assert!(!has(&a, "[Open"));
+        a.look_at_branch(0);
+        assert_eq!(press(&mut a, "[Take what changed"), preview("dev2", "main"));
+        assert_eq!(press(&mut a, "[Go to main"), switch("main"));
+        a.look_at_branch(1);
+        assert_eq!(press(&mut a, "[Take what changed"), preview("dev2", "dev"));
     }
 
     #[test]

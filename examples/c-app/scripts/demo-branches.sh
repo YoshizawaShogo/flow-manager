@@ -7,7 +7,7 @@
 #   more_words      words.analyze 語の表を大きくする。どれともぶつからない
 #
 # 先に `fm run` で本体を一度ビルドしておくと、ブランチはその結果を引き継ぐ。
-# 見るには `fm tui` の Branches(b)か、そこから開く GUI(g)の Branches。
+# 見るには `fm tui` の左上の Branches(b)か、そこから開く GUI(g)の Branches。
 # 消すには `fm branch delete NAME`。すでにあるブランチには触らない。
 set -euo pipefail
 cd "$(dirname "$0")/.."
