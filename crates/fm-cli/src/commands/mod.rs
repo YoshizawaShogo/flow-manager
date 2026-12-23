@@ -87,13 +87,8 @@ fn accept(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let done = fm_engine::accept(&ws, &graph, targets)?;
-    crate::info!(
-        "accepted {} job(s) as up to date without running: {}",
-        done.len(),
-        done.join(", ")
-    );
-    Ok(ExitCode::SUCCESS)
+    let r = fm_engine::accept(&ws, &graph, targets)?;
+    Ok(tell(&accepted(&r.done), &r))
 }
 
 /// `fm mark-changed`: 次の実行で動くように、ジョブに印を付ける。
@@ -106,16 +101,35 @@ fn mark_changed(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let done = fm_engine::mark_changed(&ws, &graph, targets)?;
-    crate::info!("{}", marked(&done));
-    Ok(ExitCode::SUCCESS)
+    let r = fm_engine::mark_changed(&ws, &graph, targets)?;
+    Ok(tell(&marked(&r.done), &r))
 }
 
-/// 印を付けた結果の説明(CLI と TUI で使う)。
-pub fn marked(done: &[String]) -> String {
-    if done.is_empty() {
-        return "nothing to mark: these jobs have no result yet, so they will run anyway".into();
+/// できたことと、できなかったものの理由を出す。1 つもできなければ失敗とする。
+fn tell(did: &str, r: &fm_engine::Applied) -> ExitCode {
+    if !r.done.is_empty() {
+        crate::info!("{did}");
     }
+    for (n, why) in &r.skipped {
+        crate::warning!("{n}: {why}");
+    }
+    if r.done.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// 結果の説明(CLI と TUI で使う)。
+pub fn accepted(done: &[String]) -> String {
+    format!(
+        "accepted {} job(s) as up to date without running: {}",
+        done.len(),
+        done.join(", ")
+    )
+}
+
+pub fn marked(done: &[String]) -> String {
     format!(
         "marked {} job(s) as changed; the next run runs them: {}",
         done.len(),

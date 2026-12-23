@@ -452,6 +452,13 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             "stopped",
             "stopped by you",
         ),
+        state(
+            "✔",
+            status_style(JobStatus::Ok),
+            dim,
+            "fixed",
+            "outside this branch's scope: keeps main's result, never runs here",
+        ),
         Line::raw(""),
         head("Commands (bottom bar)"),
         key(
@@ -786,6 +793,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                         Shown::Status(JobStatus::Skipped) => Some("skipped".into()),
                         Shown::Changed => Some("changed".into()),
                         Shown::Undecided => Some("undecided".into()),
+                        _ if app.is_fixed(&node.path) => Some("fixed".into()),
                         _ => ran.and_then(|(_, d)| d).map(short),
                     };
                     (shown, started.unwrap_or_default(), took.unwrap_or_default())
@@ -817,6 +825,11 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     row_style(shown)
                 };
+                // ブランチの範囲外で動かないものは、薄くする。
+                let targets = node.targets();
+                if !targets.is_empty() && targets.iter().all(|t| app.is_fixed(t)) {
+                    style = Style::new().fg(Color::DarkGray);
+                }
                 // 反転は「操作の対象」。印はこれだけにする。
                 let cursor = app.selected.as_deref() == Some(node.path.as_str());
                 let state = app.pick_state(node);
@@ -1373,6 +1386,10 @@ fn last_run_line(app: &App, name: &str) -> Line<'static> {
             .unwrap_or_default();
         format!("{}{took}", at(t))
     });
+    if app.is_fixed(name) {
+        let text = format!("fixed: {} (last ran {when})", fm_engine::FIXED);
+        return Line::styled(text, Style::new().fg(Color::Gray));
+    }
     let text = match app.shown(name) {
         Shown::Unknown => "never run".to_string(),
         Shown::Status(JobStatus::Ok | JobStatus::UpToDate) => {

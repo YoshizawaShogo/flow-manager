@@ -10,7 +10,7 @@ use fm_engine::JobStatus;
 use fm_engine::link::{Message, Selection};
 use fm_engine::tree::{self, Pick};
 
-use crate::branches::Branches;
+use crate::branches::{Ask, Branches};
 use crate::link::Link;
 use crate::model::{Model, Shown};
 use crate::view::{self, Folds, Node, View, within};
@@ -454,11 +454,6 @@ impl GuiApp {
         egui::Panel::top("toolbar").show(ui, |ui| {
             title_bar(ui, &format!("fm — {}", self.model.ws.root.display()));
             ui.horizontal(|ui| {
-                let hint = "read everything again (this window never changes anything)";
-                if ui.button("⟳ Reload").on_hover_text(hint).clicked() {
-                    self.model.reread();
-                }
-                ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Graph, "Graph");
                 ui.selectable_value(&mut self.tab, Tab::Timeline, "Timeline");
                 ui.selectable_value(&mut self.tab, Tab::Branches, "Branches");
@@ -552,9 +547,9 @@ impl GuiApp {
                 if let Some(a) = self.branches.show(ui, self.link.is_some())
                     && let Some(link) = &self.link
                 {
-                    link.send(Message::Merge {
-                        into: a.into,
-                        from: a.from,
+                    link.send(match a {
+                        Ask::Merge { into, from } => Message::Merge { into, from },
+                        Ask::Copy { from } => Message::Copy { from },
                     });
                 }
             }
@@ -565,6 +560,11 @@ impl GuiApp {
 impl GuiApp {
     /// TUI から届いたものを反映する。
     fn hear(&mut self, ctx: &egui::Context) {
+        // 窓に戻ってきたら読み直す(ほかの窓で入力ファイルを直したかもしれない)。
+        let back = |e: &egui::Event| matches!(e, egui::Event::WindowFocused(true));
+        if ctx.input(|i| i.events.iter().any(back)) {
+            self.model.reread();
+        }
         let Some(link) = &mut self.link else { return };
         let (messages, open) = link.receive();
         if !open {
@@ -590,7 +590,7 @@ impl GuiApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Message::Merge { .. } => {}
+                Message::Merge { .. } | Message::Copy { .. } => {}
             }
         }
         if !open {

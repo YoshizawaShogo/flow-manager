@@ -375,6 +375,8 @@ pub struct App {
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
+    /// ブランチの中なら、そこで動かせるジョブ。ほかは本体から引き継いだ結果に固定されている。
+    pub scope: Option<std::collections::BTreeSet<String>>,
     /// 本体と各ブランチの今の状態(裏で調べるので、少し遅れて入る)。
     pub health: BTreeMap<String, fm_engine::health::Health>,
     /// 自分が本体に書けるか。
@@ -453,6 +455,7 @@ impl App {
             seen_merge: None,
             main_writers: fm_engine::who::Writers::default(),
             health: BTreeMap::new(),
+            scope: None,
             left: Left::Jobs,
             jobs_right: Right::Console,
             branch_at: MAIN.into(),
@@ -684,6 +687,45 @@ impl App {
 
     pub fn status_of(&self, name: &str) -> JobStatus {
         self.status.get(name).copied().unwrap_or(JobStatus::Waiting)
+    }
+
+    /// ブランチの範囲外で、動かないジョブか(作られた子は、親と同じ)。
+    pub fn is_fixed(&self, name: &str) -> bool {
+        let Some(scope) = &self.scope else {
+            return false;
+        };
+        let mut n = name;
+        loop {
+            if scope.contains(n) {
+                return false;
+            }
+            let up = self.infos.iter().find(|i| i.name == n);
+            match up.and_then(|i| i.parent.as_deref()) {
+                Some(p) => n = p,
+                None => return true,
+            }
+        }
+    }
+
+    /// 選んだものが全部、ブランチの範囲外か。そうなら、効かないことと理由を知らせる。
+    fn refuse_fixed(&mut self) -> bool {
+        let on = self.acting_on();
+        let inside = |job: &str, g: &str| {
+            job.strip_prefix(g)
+                .is_some_and(|r| r.is_empty() || r.starts_with('.'))
+        };
+        let mut jobs = self
+            .infos
+            .iter()
+            .filter(|i| on.iter().any(|g| inside(&i.name, g)))
+            .peekable();
+        if jobs.peek().is_none() || !jobs.all(|i| self.is_fixed(&i.name)) {
+            return false;
+        }
+        let text = format!("{}: {}", on.join(", "), fm_engine::FIXED);
+        self.message.set("not in this branch; see notices".into());
+        self.notify(Level::Warning, None, text);
+        true
     }
 
     /// 作られた子で、今もあるはずとは言えないなら、その理由。
@@ -966,6 +1008,12 @@ impl App {
             E::Checked(result) => {
                 self.checking = false;
                 if let Ok(c) = result {
+                    // 履歴になくても、成功した記録があるもの(ブランチが引き継いだ結果など)は、済んでいる。
+                    for i in &self.infos {
+                        if c.last_ran.contains_key(&i.name) && !self.status.contains_key(&i.name) {
+                            self.status.insert(i.name.clone(), JobStatus::UpToDate);
+                        }
+                    }
                     self.last_ran.extend(c.last_ran);
                     self.outdated = c.outdated;
                     let found = c.missing.iter().map(|m| {
@@ -1028,6 +1076,17 @@ impl App {
                     "looking at what merging {from} into {into} changes…"
                 ));
                 fx.push(Effect::PreviewMerge { into, from });
+            }
+            Link::Copy { from } => {
+                if self.confirm.is_some() || self.merge.is_some() || self.reload.is_some() {
+                    self.message
+                        .set("answer this first, then copy again from the GUI".into());
+                    return;
+                }
+                self.menu = false;
+                self.show_left(Left::Branches, fx);
+                self.branch_at.clone_from(&from);
+                self.ask_copy(from);
             }
             Link::Merged { .. } | Link::Raise => {}
         }
@@ -1781,6 +1840,8 @@ impl App {
             {
                 self.jobs_only();
             }
+            Button::Run | Button::ForceRerun | Button::MarkChanged | Button::Accept
+                if self.refuse_fixed() => {}
             Button::Run => {
                 fx.push(Effect::Plan(RunRequest {
                     targets: self.acting_on(),
@@ -3633,6 +3694,12 @@ mod tests {
         let l = view::merge_layout(&a).unwrap();
         assert!(click(&mut a, l.cancel).is_empty() && a.merge.is_none());
         assert_eq!(answer(), Err("cancelled in the TUI".into()));
+        // 複製も GUI から頼める。名前はここで聞く。
+        a.update(AppEvent::Gui(Link::Copy {
+            from: "main".into(),
+        }));
+        assert_eq!(a.left, Left::Branches);
+        assert_eq!(a.copy.take().unwrap().name, "try");
         // 取り込むものがなければ、窓は出さない。
         ask(&mut a, "x", Vec::new());
         assert!(a.merge.is_none() && answer().is_err());
@@ -3880,6 +3947,53 @@ mod tests {
         click(&mut a, 5, 1 + 3);
         assert!(!a.notices_big);
         assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
+    }
+
+    #[test]
+    fn jobs_outside_the_branch_refuse_what_would_have_no_effect() {
+        let mut a = app();
+        a.right = Right::Target;
+        a.branch = Some("dev".into());
+        a.scope = Some(["cpu.alu".to_string()].into());
+        assert!(a.is_fixed("rtl.a") && !a.is_fixed("cpu.alu"));
+        a.selected = Some("rtl".into());
+        for k in ['r', 'F', 'C', 'A'] {
+            assert!(a.update(key(KeyCode::Char(k))).is_empty(), "{k}");
+        }
+        assert!(
+            a.notices[0]
+                .text
+                .starts_with("rtl: outside this branch's scope")
+        );
+        // 範囲内のものが混ざっていれば、進める。
+        a.picked = ["rtl.a".to_string(), "cpu.alu".into()].into();
+        assert_eq!(
+            a.update(key(KeyCode::Char('C'))),
+            [Effect::MarkChanged(vec!["rtl.a".into(), "cpu".into()])]
+        );
+        a.scope = None;
+        assert!(!a.is_fixed("rtl.a"));
+    }
+
+    #[test]
+    fn a_result_taken_over_by_a_branch_counts_as_done() {
+        let mut a = app();
+        let check = |outdated: &[&str]| {
+            AppEvent::Checked(Ok(Checked {
+                last_ran: [("rtl.a".to_string(), (1, 2))].into(),
+                outdated: outdated
+                    .iter()
+                    .map(|n| (n.to_string(), "x".into()))
+                    .collect(),
+                ..Checked::default()
+            }))
+        };
+        assert_eq!(a.shown("rtl.a"), Shown::Unknown);
+        a.update(check(&[]));
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::Ok));
+        assert_eq!(a.shown("rtl.b"), Shown::Unknown);
+        a.update(check(&["rtl.a"]));
+        assert_eq!(a.shown("rtl.a"), Shown::Changed);
     }
 
     #[test]

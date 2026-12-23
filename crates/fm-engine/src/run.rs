@@ -1300,81 +1300,131 @@ impl Runner<'_> {
     }
 }
 
-/// 中間表現を読み、なければコンパイルする。(グラフ, 新たにコンパイルしたか)
-/// 今のファイルの状態を、ジョブの「前回の結果」として記録し直す(実行はしない)。
+/// 選んだジョブに行った操作の結果。できないものが混ざっていても、できるものは行う。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub done: Vec<String>,
+    /// できなかったジョブと、その理由。
+    pub skipped: Vec<(String, String)>,
+}
+
+/// ブランチの範囲外のジョブ(動かさず、今の結果を使う)。
+pub const FIXED: &str = "outside this branch's scope; it keeps its result and does not run here";
+
+/// 対象のジョブと、作られた子(それを作る ManagedTarget つき)。
+type Picked = (Vec<String>, Vec<(String, String)>);
+
+/// 名前(ジョブ・namespace・glob・作られた子)から、対象のジョブを集める。知らない名前はエラー。
+fn pick(
+    ws: &Workspace,
+    graph: &Graph,
+    names: &[String],
+    out: &mut Applied,
+) -> anyhow::Result<Picked> {
+    let scope = crate::branch::current(ws).map(|b| b.targets);
+    let fixed = |n: &String| scope.as_ref().is_some_and(|s| !s.contains(n));
+    let mut jobs = BTreeSet::new();
+    let mut children = Vec::new();
+    for name in names {
+        for n in crate::branch::scope_targets(graph, std::slice::from_ref(name))? {
+            // 作られた子は、名前としては通るが中間表現にはない。
+            match graph.managed_ancestor(&n) {
+                Some(a) if graph.target(&n).is_none() => children.push((n.clone(), a.to_string())),
+                _ => {
+                    jobs.insert(n);
+                }
+            }
+        }
+    }
+    jobs.retain(|n| graph.target(n).is_some_and(|t| !t.run.is_empty()));
+    let (no, yes): (Vec<String>, Vec<String>) = jobs.into_iter().partition(fixed);
+    out.skipped
+        .extend(no.into_iter().map(|n| (n, FIXED.to_string())));
+    children.retain(|(n, a)| {
+        if fixed(a) {
+            out.skipped.push((n.clone(), FIXED.to_string()));
+        }
+        !fixed(a)
+    });
+    Ok((yes, children))
+}
+
+/// 今のファイルの状態を、ジョブの結果として認める(実行せずに最新にする)。
 ///
-/// 中身は変わったが意味は同じ(空白を足しただけ、など)ときに、利用者が明示して使う。`names` は
-/// ターゲット名・namespace 名・glob(namespace なら配下の全部)。所要時間と「最後に実行した時刻」は、
-/// 実際に実行したときのものを残す。ほかの実行が動かしているジョブと、出力がないジョブは受け付けない。
-pub fn accept(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result<Vec<String>> {
-    let selected = crate::branch::scope_targets(graph, names)?;
+/// 出力がないものなど、できないジョブは飛ばして理由を返す。
+pub fn accept(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result<Applied> {
+    let mut out = Applied::default();
+    let (jobs, children) = pick(ws, graph, names, &mut out)?;
+    for (n, a) in children {
+        let why = format!("made by {a} when it runs; accept {a} instead");
+        out.skipped.push((n, why));
+    }
     let mut state = StateDb::open(&ws.state_dir())?;
     let cache = HashCache::new(state.known_sigs(&ws.root));
-    let mut locks = Vec::new();
-    let mut jobs = Vec::new();
-    for name in &selected {
-        let Some(t) = graph.target(name) else {
-            continue;
+    for name in jobs {
+        let t = graph.target(&name).expect("picked from the graph");
+        let _lock = match crate::lock::JobLock::try_acquire(ws, &name, "fm accept")? {
+            crate::lock::TryLock::Acquired(l) => l,
+            crate::lock::TryLock::Held(by) => {
+                out.skipped.push((name, format!("running in {by}")));
+                continue;
+            }
         };
-        if t.run.is_empty() {
+        if let Some((_, o)) = t.outputs.iter().find(|(_, o)| !ws.view(o).exists()) {
+            let why = format!("no output {o} yet; run it instead");
+            out.skipped.push((name, why));
             continue;
         }
-        match crate::lock::JobLock::try_acquire(ws, name, "fm accept")? {
-            crate::lock::TryLock::Acquired(l) => locks.push(l),
-            crate::lock::TryLock::Held(by) => anyhow::bail!("{name} is running in {by}"),
-        }
-        if let Some((_, o)) = t.outputs.iter().find(|(_, o)| !ws.view(o).exists()) {
-            anyhow::bail!("{name} has no output {o} yet; run it instead");
-        }
-        jobs.push(t);
-    }
-    let mut done = Vec::new();
-    for t in jobs {
-        state.refresh(&t.name);
-        let old = state.get(&t.name).cloned();
+        state.refresh(&name);
+        let old = state.get(&name).cloned();
         let mut rec = make_record(ws, t, &cache, old.as_ref().map_or(0, |r| r.duration_ms));
         rec.params = crate::state::param_values(graph, t);
         if let Some(o) = old {
             rec.finished_ms = o.finished_ms;
             rec.enables = o.enables;
         }
-        state.put(&t.name, rec)?;
-        done.push(t.name.clone());
+        state.put(&name, rec)?;
+        out.done.push(name);
     }
-    drop(locks);
-    Ok(done)
+    Ok(out)
 }
 
 /// ジョブに「変わった」と印を付け、次の実行で動くようにする(ここでは実行しない)。`accept` の逆。
 ///
 /// 宣言していない入力が変わったときや、乱数などで結果を取り直したいときに、利用者が明示して使う。
-/// `names` は `accept` と同じ。一度も成功していないジョブはどのみち動くので、何もしない。
-pub fn mark_changed(
-    ws: &Workspace,
-    graph: &Graph,
-    names: &[String],
-) -> anyhow::Result<Vec<String>> {
-    let selected = crate::branch::scope_targets(graph, names)?;
+/// `names` は `accept` と同じ。作られた子は、それを作る ManagedTarget にも付ける(親が動かないと、子も
+/// 動かないため)。できないジョブは飛ばして理由を返す。
+pub fn mark_changed(ws: &Workspace, graph: &Graph, names: &[String]) -> anyhow::Result<Applied> {
+    let mut out = Applied::default();
+    let (jobs, children) = pick(ws, graph, names, &mut out)?;
+    let mut all: BTreeSet<String> = jobs.into_iter().collect();
+    for (n, a) in children {
+        all.extend([n, a]);
+    }
     let mut state = StateDb::open(&ws.state_dir())?;
-    let mut locks = Vec::new();
-    for name in &selected {
+    for name in all {
         // 動いている最中に付けた印は、終わったときの記録で消えてしまう。
-        match crate::lock::JobLock::try_acquire(ws, name, "fm mark-changed")? {
-            crate::lock::TryLock::Acquired(l) => locks.push(l),
-            crate::lock::TryLock::Held(by) => anyhow::bail!("{name} is running in {by}"),
-        }
-    }
-    let mut done = Vec::new();
-    for name in selected {
+        let _lock = match crate::lock::JobLock::try_acquire(ws, &name, "fm mark-changed")? {
+            crate::lock::TryLock::Acquired(l) => l,
+            crate::lock::TryLock::Held(by) => {
+                out.skipped.push((name, format!("running in {by}")));
+                continue;
+            }
+        };
         state.refresh(&name);
-        if let Some(mut rec) = state.get(&name).cloned() {
-            rec.marked = true;
-            state.put(&name, rec)?;
-            done.push(name);
+        match state.get(&name).cloned() {
+            Some(mut rec) => {
+                rec.marked = true;
+                state.put(&name, rec)?;
+                out.done.push(name);
+            }
+            None => {
+                let why = "no successful result yet, so it runs anyway".to_string();
+                out.skipped.push((name, why));
+            }
         }
     }
-    drop(locks);
-    Ok(done)
+    Ok(out)
 }
 
 /// 実行する理由を、分かる範囲で具体的にする(コマンドが変わったなら、どのパラメータか)。

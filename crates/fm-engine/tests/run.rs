@@ -907,7 +907,9 @@ Target after
     // 中身は変わったが意味は同じ: accept すると、実行せずに最新として扱う。
     write(&env, "src/app.c", "int  x;\n");
     let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
-    let done = fm_engine::accept(&env.ws, &graph, &["app".into()]).unwrap();
+    let done = fm_engine::accept(&env.ws, &graph, &["app".into()])
+        .unwrap()
+        .done;
     assert_eq!(done, ["app"]);
     let (ok, r) = run(&env, &[]);
     assert!(ok);
@@ -915,7 +917,11 @@ Target after
     assert_eq!(status_of(&r, "after"), JobStatus::UpToDate);
     assert_eq!(read(&env, "runs.log"), "built\n", "app ran only once");
     // 印を付けると、何も変わっていなくても次の実行で一度だけ動く。accept でも消える。
-    let mark = || fm_engine::mark_changed(&env.ws, &graph, &["app".into()]).unwrap();
+    let mark = || {
+        fm_engine::mark_changed(&env.ws, &graph, &["app".into()])
+            .unwrap()
+            .done
+    };
     assert_eq!(mark(), ["app"]);
     let checked = fm_engine::check::check(&env.ws).unwrap().outdated;
     assert_eq!(checked["app"], "marked as changed by hand");
@@ -936,10 +942,10 @@ Target after
     assert_eq!(status_of(&r, "app"), JobStatus::UpToDate);
     // 出力がないジョブは受け付けない。
     std::fs::remove_file(env.ws.root.join("out/after.txt")).unwrap();
-    let err = fm_engine::accept(&env.ws, &graph, &["after".into()])
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("no output out/after.txt"), "{err}");
+    let r = fm_engine::accept(&env.ws, &graph, &["app".into(), "after".into()]).unwrap();
+    assert_eq!(r.done, ["app"], "what can be accepted still is");
+    assert_eq!(r.skipped[0].0, "after");
+    assert!(r.skipped[0].1.contains("no output out/after.txt"), "{r:?}");
 }
 
 #[test]
@@ -1263,4 +1269,46 @@ fn a_branch_tells_if_it_is_clean_and_runs_jobs_added_in_it() {
     assert!(run(&dev, &[]).0);
     assert!(dir.join("out/b").exists());
     assert!(look().is_clean());
+}
+
+#[test]
+fn marking_reaches_generated_jobs_and_refuses_what_a_branch_does_not_run() {
+    use fm_engine::{FIXED, branch, mark_changed};
+    let env = setup(
+        r#"ManagedTarget m
+    Run
+        printf 't\tAs\ta\nt\tAs\tb\n' >> "$FM_ENABLE_FILE"
+    Template t
+        Run
+            true
+Target up
+    Run
+        true
+Target down
+    Input
+        l = plain.txt
+    Run
+        cat ${l}
+"#,
+    );
+    write(&env, "plain.txt", "x\n");
+    assert!(run(&env, &[]).0);
+    let graph = compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    // 作られた子が混ざっていても、ほかのジョブと一緒に効く。親にも付く。
+    let r = mark_changed(&env.ws, &graph, &["m.a".into(), "down".into()]).unwrap();
+    assert_eq!(r.done, ["down", "m", "m.a"], "{r:?}");
+    let (ok, got) = run(&env, &[]);
+    assert!(ok);
+    assert_eq!(status_of(&got, "m.a"), JobStatus::Ok);
+    assert_eq!(status_of(&got, "m.b"), JobStatus::UpToDate);
+    assert!(mark_changed(&env.ws, &graph, &["typo".into()]).is_err());
+
+    // ブランチの範囲外のジョブは動かないので、付いたことにしない。
+    let state = StateDb::open(&env.ws.state_dir()).unwrap();
+    branch::create(&env.ws, &graph, &state, "dev", &["down".into()]).unwrap();
+    drop(state);
+    let dev = Workspace::find(&branch::branch_dir(&env.ws, "dev"), None).unwrap();
+    let r = mark_changed(&dev, &graph, &["up".into(), "down".into()]).unwrap();
+    assert_eq!(r.done, ["down"]);
+    assert_eq!(r.skipped, [("up".to_string(), FIXED.to_string())]);
 }

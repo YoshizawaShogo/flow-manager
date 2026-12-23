@@ -164,7 +164,7 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
         }
     };
     let mut app = App::new(Vec::new(), tz_offset());
-    apply_graph(&mut app, &graph);
+    apply_graph(&mut app, &ws, &graph);
     load_history(&ws, &mut app);
     app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
     app.branches = load_branches(&ws);
@@ -440,15 +440,31 @@ fn execute_effect(
                     }
                 });
             match result {
-                Ok(done) => {
-                    app.message.set(if accept {
-                        format!(
-                            "accepted {} job(s) as up to date without running",
-                            done.len()
-                        )
+                Ok(r) => {
+                    let all = r.done.len() + r.skipped.len();
+                    app.message.set(if r.done.is_empty() {
+                        "nothing was done; see notices".into()
+                    } else if !r.skipped.is_empty() {
+                        let did = if accept { "accepted" } else { "marked" };
+                        format!("{did} {} of {all} job(s); see notices", r.done.len())
+                    } else if accept {
+                        crate::commands::accepted(&r.done)
                     } else {
-                        crate::commands::marked(&done)
+                        crate::commands::marked(&r.done)
                     });
+                    // 同じ理由のものは、まとめて 1 つの知らせにする。
+                    let mut why: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+                    for (n, w) in &r.skipped {
+                        why.entry(w).or_default().push(n);
+                    }
+                    let what = if accept { "not accepted" } else { "not marked" };
+                    for (w, names) in why {
+                        app.notify(
+                            Level::Warning,
+                            Some(names[0].to_string()),
+                            format!("{what}: {} ({w})", names.join(", ")),
+                        );
+                    }
                     let mut more = Vec::new();
                     app.check_outdated(&mut more);
                     for e in more {
@@ -654,7 +670,7 @@ fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, 
 }
 
 /// 中間表現の内容(ターゲット・変数)を画面に反映する。
-fn apply_graph(app: &mut App, graph: &fm_graph::Graph) {
+fn apply_graph(app: &mut App, ws: &Workspace, graph: &fm_graph::Graph) {
     let mut infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
     // 実行時に生成された子は中間表現にないので、残しておく。
     for i in &app.infos {
@@ -668,6 +684,7 @@ fn apply_graph(app: &mut App, graph: &fm_graph::Graph) {
     for t in &graph.targets {
         app.targets.insert(t.name.clone(), t.clone());
     }
+    app.scope = fm_engine::branch::current(ws).map(|b| b.targets);
     app.vars = graph
         .symbols
         .iter()
@@ -1028,7 +1045,7 @@ fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
         Ok(c) => {
             let names = c.graph.targets.iter().map(|t| t.name.as_str());
             let gone = app.gone_with(&names.collect());
-            apply_graph(app, &c.graph);
+            apply_graph(app, ws, &c.graph);
             if let Some(first) = gone.first() {
                 let text = format!(
                     "no longer in the flow: {}; the logs are kept (fm log {first})",

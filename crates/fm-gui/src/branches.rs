@@ -43,6 +43,8 @@ enum Step {
     Check(String, String),
     /// TUI に渡し、答えを待っている。
     Asked(String, String),
+    /// 複製を TUI に頼んだ: (元, そのときにあったブランチ)。
+    Copying(String, Vec<String>),
     Done {
         into: String,
         from: String,
@@ -55,11 +57,11 @@ type Preview = Result<Vec<Change>, String>;
 /// 調べ終わった (取り込む側, 相手, 変わるもの)。
 type Reply = (String, String, Preview);
 
-/// `into` に `from` を取り込みたい、という TUI への頼み。
+/// TUI への頼み。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ask {
-    pub into: String,
-    pub from: String,
+pub enum Ask {
+    Merge { into: String, from: String },
+    Copy { from: String },
 }
 
 pub struct Branches {
@@ -119,6 +121,12 @@ impl Branches {
         self.rows = branch::list(&self.main);
         self.who = fm_engine::who::all(&self.ws);
         self.previews.clear();
+        // 頼んだ複製ができたら、それを選ぶ。
+        if let Step::Copying(_, before) = &self.step
+            && let Some(new) = self.names().into_iter().find(|n| !before.contains(n))
+        {
+            self.step = Step::Into(new);
+        }
     }
 
     fn row(&self, name: &str) -> Option<&BranchMeta> {
@@ -182,6 +190,9 @@ impl Branches {
 
     /// TUI が閉じたので、答えはもう来ない。
     pub fn unlinked(&mut self) {
+        if let Step::Copying(from, _) = &self.step {
+            self.step = Step::Into(from.clone());
+        }
         if let Step::Asked(into, from) = self.step.clone() {
             self.answered(into, from, Err("the TUI was closed".into()));
         }
@@ -212,8 +223,12 @@ impl Branches {
             ui.add_space(8.0);
             ask = self.panel(ui, linked);
         });
-        if let Some(a) = &ask {
-            self.step = Step::Asked(a.into.clone(), a.from.clone());
+        match &ask {
+            Some(Ask::Merge { into, from }) => {
+                self.step = Step::Asked(into.clone(), from.clone());
+            }
+            Some(Ask::Copy { from }) => self.step = Step::Copying(from.clone(), self.names()),
+            None => {}
         }
         ask
     }
@@ -221,6 +236,7 @@ impl Branches {
     fn click(&mut self, name: &str) {
         self.step = match &self.step {
             Step::Asked(..) => return,
+            Step::Copying(..) => Step::Into(name.into()),
             Step::What(into) if self.worth_taking(into, name) => {
                 Step::Check(into.clone(), name.into())
             }
@@ -238,7 +254,7 @@ impl Branches {
                     "Click the one you want to change"
                 });
             }
-            Step::Into(a) => {
+            Step::Into(a) | Step::Copying(a, _) => {
                 ui.heading(RichText::new(a).color(INTO));
             }
             Step::What(a) => {
@@ -339,7 +355,7 @@ impl Branches {
 
         let (into, from) = match &self.step {
             Step::Look => (None, None),
-            Step::Into(a) | Step::What(a) => (Some(a.as_str()), None),
+            Step::Into(a) | Step::What(a) | Step::Copying(a, _) => (Some(a.as_str()), None),
             Step::Check(a, b)
             | Step::Asked(a, b)
             | Step::Done {
@@ -430,7 +446,36 @@ impl Branches {
                     ui.label("Make one with: fm branch create NAME TARGET...");
                 }
             }
+            Step::Copying(a, _) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let text =
+                        format!("Now answer in the TUI: it asks for the name of the copy of {a}.");
+                    ui.label(RichText::new(text).size(15.0));
+                    if ui.button("Back").clicked() {
+                        self.step = Step::Into(a.clone());
+                    }
+                });
+                ui.weak(VIEW_ONLY);
+            }
             Step::Into(a) => {
+                let mut copy = None;
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(linked, |ui| {
+                        if big_button(ui, &format!("Send to the TUI: copy {a}"), FROM).clicked() {
+                            copy = Some(Ask::Copy { from: a.clone() });
+                        }
+                    });
+                    ui.label(if linked {
+                        format!("To try something: {a} stays as it is.")
+                    } else {
+                        "To copy it, open this window from `fm tui` (press g).".into()
+                    });
+                });
+                ui.add_space(6.0);
+                if copy.is_some() {
+                    return copy;
+                }
                 if !self.mine(&a) {
                     ui.label(format!(
                         "You cannot write to {a}, so you cannot change it. You can still merge it into yours: click yours first."
@@ -527,7 +572,7 @@ impl Branches {
             ui.add_enabled_ui(linked, |ui| {
                 let text = format!("Send to the TUI: merge {b} into {a}");
                 if big_button(ui, &text, INTO).clicked() {
-                    ask = Some(Ask {
+                    ask = Some(Ask::Merge {
                         into: a.into(),
                         from: b.into(),
                     });
@@ -646,6 +691,13 @@ mod tests {
         b.step = Step::Asked("x".into(), "y".into());
         b.unlinked();
         assert!(matches!(&b.step, Step::Done { result: Err(_), .. }));
+        // 頼んだ複製ができたら、それを選んだ状態になる。
+        b.step = Step::Copying("x".into(), b.names());
+        b.reload();
+        assert!(matches!(b.step, Step::Copying(..)));
+        branch::copy(&ws, "x", "x-2").unwrap();
+        b.reload();
+        assert_eq!(b.step, Step::Into("x-2".into()));
         // 変わるのは取り込む側だけ。
         let read = |r: &std::path::Path| std::fs::read_to_string(r.join("b.src")).unwrap();
         assert_eq!(read(&x), "edited in y\n");

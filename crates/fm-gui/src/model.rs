@@ -20,6 +20,8 @@ pub enum Feed {
     Moved {
         /// 今実行したら動くジョブと理由。
         changed: BTreeMap<String, String>,
+        /// 成功した記録のあるジョブ(履歴になくても、済んでいる)。
+        done: Vec<String>,
         /// 図のもとの Flowfile が、そのあとで変わっていれば、その説明。
         stale: Vec<String>,
     },
@@ -138,7 +140,7 @@ impl Model {
         m
     }
 
-    /// 利用者が頼んだ読み直し。表示を新しくするだけで、`fm build` はしない(それは TUI の Reload)。
+    /// 読み直す(窓に戻ってきたときなど)。表示を新しくするだけで、`fm build` はしない(それは TUI の Reload)。
     pub fn reread(&mut self) {
         let _ = self.reread.send(());
     }
@@ -222,13 +224,22 @@ impl Model {
                     self.reload();
                 }
                 Feed::Event(e) => self.apply(*e),
-                Feed::Moved { changed, stale } => {
+                Feed::Moved {
+                    changed,
+                    done,
+                    stale,
+                } => {
                     moved = true;
                     self.stale = stale;
                     self.changed = changed;
                     // 実行中の状態はイベントの方が新しいので、履歴では上書きしない。
                     if !(self.live && self.finished.is_none()) {
                         self.reload();
+                    }
+                    for n in done {
+                        if self.infos.iter().any(|i| i.name == n) {
+                            self.status.entry(n).or_insert(JobStatus::UpToDate);
+                        }
                     }
                 }
             }
@@ -402,11 +413,12 @@ fn watch(ws: Workspace, tx: Sender<Feed>, asked: Receiver<()>, ctx: eframe::egui
         loop {
             let now = fm_engine::check::stamp(&ws);
             if now == last && handled.as_ref() != Some(&now) {
-                let outdated = fm_engine::check::check(&ws).map(|c| c.outdated);
+                let checked = fm_engine::check::check(&ws).unwrap_or_default();
                 handled = Some(now.clone());
                 let graph = fm_engine::load_graph(&ws).ok().flatten();
                 let moved = Feed::Moved {
-                    changed: outdated.unwrap_or_default(),
+                    changed: checked.outdated,
+                    done: checked.last_ran.into_keys().collect(),
                     stale: graph.map_or(Vec::new(), |g| fm_engine::stale_reasons(&ws, &g)),
                 };
                 if tx.send(moved).is_err() {

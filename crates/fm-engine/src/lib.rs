@@ -29,8 +29,8 @@ pub mod workspace;
 
 pub use events::{Bus, Counts, Event, JobStatus, TargetInfo};
 pub use run::{
-    Outcome, Plan, RunHandle, RunOptions, accept, execute, load_or_compile, mark_changed, plan,
-    prepare,
+    Applied, FIXED, Outcome, Plan, RunHandle, RunOptions, accept, execute, load_or_compile,
+    mark_changed, plan, prepare,
 };
 pub use state::StateDb;
 pub use workspace::{Compiled, FLOWFILE, Workspace, compile, load_graph, stale_reasons};
