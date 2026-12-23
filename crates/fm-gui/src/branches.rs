@@ -269,7 +269,7 @@ impl Branches {
                     Status::None => "",
                 };
                 (
-                    format!("{} · {}", b.scope.join(" "), self.who(name)),
+                    format!("{} · {}", b.scope_text(), self.who(name)),
                     note.to_string(),
                     if note.starts_with("asks") { FROM } else { LINE },
                 )

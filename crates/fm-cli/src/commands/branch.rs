@@ -21,7 +21,7 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&BranchAction>) -> anyhow::Result<ExitC
                 variant: None,
             };
             branch::copy(&main, from, name)?;
-            info!("copied branch {from} to {name}; enter it with `fm switch {name}`");
+            info!("copied {from} to branch {name}; enter it with `fm switch {name}`");
             Ok(ExitCode::SUCCESS)
         }
         Some(BranchAction::Delete { name }) => delete(&ws, name),
@@ -33,7 +33,7 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
         info!(
             "you are in branch {} (scope: {}); `fm switch NAME` or `fm switch main` to go elsewhere",
             b.name,
-            b.scope.join(" ")
+            b.scope_text()
         );
     }
     let all = branch::list(ws);
@@ -70,7 +70,7 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
             can(&b.name),
             ago(b.created_ms, now),
             state(&b.name),
-            b.scope.join(" ")
+            b.scope_text()
         );
     }
     Ok(ExitCode::SUCCESS)

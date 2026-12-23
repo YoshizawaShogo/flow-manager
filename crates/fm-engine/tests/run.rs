@@ -1186,6 +1186,14 @@ fn a_copied_branch_is_tried_and_merged_without_asking() {
     assert_eq!(paths("try"), ["a.src", "b.src"]);
     assert_eq!(paths("dev_a"), ["a.src"]);
 
+    // 本体の複製は、全部のジョブを動かせる。
+    let all = branch::copy(&main.ws, "main", "all").unwrap();
+    assert_eq!(
+        (all.scope_text().as_str(), all.targets.len()),
+        ("everything", 2)
+    );
+    assert!(paths("all").is_empty());
+
     // 依頼がなくても本体に取り込める。相手には何も書かない。
     assert_eq!(merge::status(&main.ws, "try"), Status::None);
     merge::accept(&main.ws, "try", false).unwrap();

@@ -168,9 +168,9 @@ pub enum BranchAction {
         #[arg(required = true)]
         scope: Vec<String>,
     },
-    /// Copy a branch, to try something without touching it
+    /// Copy a branch (or `main`, with all its jobs), to try something without touching it
     Copy {
-        /// Branch to copy
+        /// Branch to copy, or `main`
         from: String,
         /// Name of the copy
         name: String,

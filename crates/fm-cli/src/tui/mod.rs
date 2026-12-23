@@ -764,9 +764,9 @@ fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
             let req = merge::read_request(&main, &b.name);
             app::BranchRow {
                 owner: crate::commands::branch_owner(b.owner_uid),
+                scope: b.scope_text(),
                 copied_from: b.copied_from,
                 writers: who.remove(&b.name).unwrap_or_default(),
-                scope: b.scope.join(" "),
                 created_ms: b.created_ms,
                 status: merge::status(&main, &b.name),
                 message: req.as_ref().map(|r| r.message.clone()).unwrap_or_default(),

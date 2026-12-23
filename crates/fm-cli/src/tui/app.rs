@@ -2113,12 +2113,15 @@ impl App {
     /// ブランチの複製の名前を聞く。空いている名前(`x-2` など)を入れておく。
     pub fn ask_copy(&mut self, from: String) {
         let stem = match from.rsplit_once('-') {
+            _ if from == MAIN => "try",
             Some((s, n)) if n.parse::<u32>().is_ok() && !s.is_empty() => s,
             _ => &from,
         };
         let taken = self.branch_names();
-        let name = (2..)
-            .map(|k| format!("{stem}-{k}"))
+        let first = (from == MAIN).then(|| stem.to_string());
+        let name = first
+            .into_iter()
+            .chain((2..).map(|k| format!("{stem}-{k}")))
             .find(|n| !taken.contains(&n.as_str()))
             .unwrap_or_default();
         self.copy = Some(CopyAsk { from, name });
@@ -3117,6 +3120,12 @@ mod tests {
             }]
         };
         assert_eq!(press(&mut a, "[Open this branch"), switch("dev"));
+        // 本体も複製できる。
+        a.look_at_branch(0);
+        assert_eq!(press(&mut a, "[Copy it"), [Effect::AskCopy("main".into())]);
+        a.ask_copy("main".into());
+        assert_eq!(a.copy.take().unwrap().name, "try");
+        a.look_at_branch(1);
         // 状態と、最後に編集したとき。ファイルは差分を開く。
         a.health.insert(
             "dev".into(),

@@ -49,6 +49,20 @@ pub struct BranchMeta {
     pub copied_from: Option<String>,
 }
 
+/// 全部のジョブ(本体を複製したブランチのスコープ)。あとで足したジョブも入る。
+const EVERYTHING: &str = "**";
+
+impl BranchMeta {
+    /// 画面に出すスコープ。
+    pub fn scope_text(&self) -> String {
+        if self.scope.iter().any(|s| s == EVERYTHING) {
+            "everything".into()
+        } else {
+            self.scope.join(" ")
+        }
+    }
+}
+
 /// ブランチの中では、スコープとその上流(スコープが入力に使うものを作るターゲット)だけを見せる。
 /// 下流や関係のないターゲットは隠す(意図せず実行しないように)。上流は動かさず、今の結果を使う。
 pub fn restrict(ws: &Workspace, graph: &mut Graph) {
@@ -266,8 +280,20 @@ fn make_dir(dir: &Path) -> anyhow::Result<()> {
 ///
 /// 中身・ジョブの記録・履歴を引き継ぎ、自分のものになる。比べる元(`base`)も元のブランチと同じなので、
 /// 本体へは、元のブランチと同じように取り込める。マージの依頼は引き継がない。
+///
+/// 本体(`main`)を複製すると、全部のジョブを動かせるブランチになる。
 pub fn copy(ws: &Workspace, from: &str, name: &str) -> anyhow::Result<BranchMeta> {
     check_name(ws, name)?;
+    if from == crate::merge::MAIN {
+        let Some(graph) = crate::load_graph(ws)? else {
+            anyhow::bail!("the flow has not been built yet; run `fm build`");
+        };
+        let state = StateDb::read_only(&ws.state_dir());
+        let mut meta = create(ws, &graph, &state, name, &[EVERYTHING.to_string()])?;
+        meta.copied_from = Some(from.to_string());
+        write_meta(&branch_dir(ws, name), &meta)?;
+        return Ok(meta);
+    }
     let src = branch_dir(ws, from);
     let Some(meta) = read_meta(&src) else {
         anyhow::bail!("no branch named {from}; see `fm branch`");

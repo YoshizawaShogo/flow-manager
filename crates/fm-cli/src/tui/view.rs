@@ -1397,6 +1397,11 @@ fn branch_lines(app: &App) -> Vec<Row> {
             ]
         }
     };
+    let copy = button(
+        "Copy it to try something…".into(),
+        Color::Cyan,
+        Effect::AskCopy(name.clone()),
+    );
     let Some(b) = app.branches.iter().find(|b| b.name == name) else {
         out.push(field(
             "",
@@ -1420,12 +1425,13 @@ fn branch_lines(app: &App) -> Vec<Row> {
             ));
             out.push(take(MAIN));
         } else if app.branches.is_empty() {
-            let how = "No branches yet. Make one with `fm branch create NAME TARGET...`";
+            let how = "No branches yet. Copy main to try something, or `fm branch create NAME TARGET...` for a part of it";
             out.push((Line::raw(how), None));
         } else {
             let how = "Select a branch on the left to see it, open it or merge it.";
             out.push((Line::raw(how), None));
         }
+        out.push(copy);
         return out;
     };
     out.push(field("Made by", b.owner.clone(), Color::Reset));
@@ -1507,11 +1513,6 @@ fn branch_lines(app: &App) -> Vec<Row> {
             },
         )
     };
-    let copy = button(
-        "Copy it to try something…".into(),
-        Color::Cyan,
-        Effect::AskCopy(name.clone()),
-    );
     let differs = !b.changes.is_empty();
     if name == here {
         if differs && app.main_writable {
