@@ -49,6 +49,9 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([480.0, 320.0])
+            // 題の帯は自前で描く。Wayland で付く簡易的な枠は、ボタンが見えず、端もつかみにくいため。
+            .with_decorations(false)
             .with_title(title),
         ..Default::default()
     };

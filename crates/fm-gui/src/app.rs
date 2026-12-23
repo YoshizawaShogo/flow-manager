@@ -29,7 +29,6 @@ pub struct GuiApp {
     tab: Tab,
     selected: Option<String>,
     scene_rect: Rect,
-    note: Option<String>,
     /// 動作確認用: `FM_GUI_SCREENSHOT=path.ppm` なら数フレーム描いてから画面を保存して終了する。
     screenshot: Option<String>,
     frames: usize,
@@ -50,7 +49,6 @@ impl GuiApp {
                 _ => Tab::Graph,
             },
             scene_rect: Rect::ZERO,
-            note: None,
             screenshot: std::env::var("FM_GUI_SCREENSHOT").ok(),
             selected: std::env::var("FM_GUI_SELECT").ok(),
             frames: 0,
@@ -60,10 +58,8 @@ impl GuiApp {
     }
 }
 
-/// 窓の内側の端をつかんでも、大きさを変えられるようにする。
-///
-/// 枠を環境の側が細く描く場合(WSLg など)、枠だけではつかみにくいため。上の端は題の帯があるので除く。
-fn resize_from_inside(ctx: &egui::Context) {
+/// 窓の端をつかんで大きさを変える(枠を自前で描いているので、これも自前で行う)。
+fn resize_from_edges(ctx: &egui::Context) {
     let (rect, pos, pressed, fixed) = ctx.input(|i| {
         let v = i.viewport();
         (
@@ -82,26 +78,114 @@ fn resize_from_inside(ctx: &egui::Context) {
     }
 }
 
-/// 端は 6、角は 18 ピクセルまでをつかめる範囲にする。
+/// 端は 6、角は 18 ピクセルまでをつかめる範囲にする。上の角だけは、× を押せるように 6 まで。
 fn resize_zone(r: Rect, p: Pos2) -> Option<(egui::ResizeDirection, egui::CursorIcon)> {
     use egui::{CursorIcon as C, ResizeDirection as D};
     if !r.contains(p) {
         return None;
     }
-    let (left, right, bottom) = (p.x - r.left(), r.right() - p.x, r.bottom() - p.y);
+    let (left, right) = (p.x - r.left(), r.right() - p.x);
+    let (top, bottom) = (p.y - r.top(), r.bottom() - p.y);
     let corner = |side: f32| side <= 18.0 && bottom <= 18.0;
-    if corner(right) {
-        Some((D::SouthEast, C::ResizeSouthEast))
+    let top_corner = |side: f32| side <= 6.0 && top <= 6.0;
+    Some(if corner(right) {
+        (D::SouthEast, C::ResizeSouthEast)
     } else if corner(left) {
-        Some((D::SouthWest, C::ResizeSouthWest))
+        (D::SouthWest, C::ResizeSouthWest)
+    } else if top_corner(right) {
+        (D::NorthEast, C::ResizeNorthEast)
+    } else if top_corner(left) {
+        (D::NorthWest, C::ResizeNorthWest)
     } else if right <= 6.0 {
-        Some((D::East, C::ResizeEast))
+        (D::East, C::ResizeEast)
     } else if left <= 6.0 {
-        Some((D::West, C::ResizeWest))
+        (D::West, C::ResizeWest)
     } else if bottom <= 6.0 {
-        Some((D::South, C::ResizeSouth))
+        (D::South, C::ResizeSouth)
+    } else if top <= 6.0 {
+        (D::North, C::ResizeNorth)
     } else {
-        None
+        return None;
+    })
+}
+
+/// 題の帯のボタン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// 題の帯: つかんで動かす、ダブルクリックで最大化、右に最小化・最大化・閉じる。
+fn title_bar(ui: &mut egui::Ui, title: &str) {
+    let size = Vec2::new(ui.available_width(), 28.0);
+    let (bar, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let ctx = ui.ctx().clone();
+    ui.painter().with_clip_rect(bar).text(
+        bar.left_center() + Vec2::new(4.0, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.0),
+        Color32::from_gray(210),
+    );
+    if resp.double_clicked() {
+        toggle_maximized(&ctx);
+    } else if resp.drag_started_by(egui::PointerButton::Primary) {
+        // 端をつかんだときは、大きさを変える方だけにする。
+        let from = ctx.input(|i| i.pointer.press_origin());
+        let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if max || from.is_none_or(|p| resize_zone(ctx.content_rect(), p).is_none()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+    let mut right = bar.right();
+    for (b, hint) in [
+        (WindowButton::Close, "Close"),
+        (WindowButton::Maximize, "Maximize / restore (F11)"),
+        (WindowButton::Minimize, "Minimize"),
+    ] {
+        let r = Rect::from_min_max(
+            Pos2::new(right - 40.0, bar.top() + 2.0),
+            Pos2::new(right, bar.bottom() - 2.0),
+        );
+        right -= 44.0;
+        let resp = ui
+            .interact(r, ui.scope_id().with(hint), Sense::click())
+            .on_hover_text(hint);
+        let hot = resp.hovered();
+        // 閉じるは、いつでも見つけられるように赤くしておく。
+        let back = match (b, hot) {
+            (WindowButton::Close, false) => Color32::from_rgb(198, 40, 40),
+            (WindowButton::Close, true) => Color32::from_rgb(244, 67, 54),
+            (_, false) => Color32::from_gray(55),
+            (_, true) => Color32::from_gray(90),
+        };
+        let p = ui.painter();
+        p.rect_filled(r, CornerRadius::same(4), back);
+        let line = Stroke::new(1.8, Color32::WHITE);
+        let c = Rect::from_center_size(r.center(), Vec2::splat(10.0));
+        match b {
+            WindowButton::Close => {
+                p.line_segment([c.left_top(), c.right_bottom()], line);
+                p.line_segment([c.right_top(), c.left_bottom()], line);
+            }
+            WindowButton::Maximize => {
+                p.rect_stroke(c, CornerRadius::ZERO, line, StrokeKind::Middle);
+            }
+            WindowButton::Minimize => {
+                p.line_segment([c.left_center(), c.right_center()], line);
+            }
+        }
+        if resp.clicked() {
+            match b {
+                WindowButton::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                WindowButton::Maximize => toggle_maximized(&ctx),
+                WindowButton::Minimize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
+        }
     }
 }
 
@@ -228,16 +312,14 @@ impl eframe::App for GuiApp {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        resize_from_inside(ui.ctx());
-        // 窓の枠からの最大化は、環境によって効かないことがあるので、自前でも用意する。
+        resize_from_edges(ui.ctx());
         if ui.input(|i| i.key_pressed(egui::Key::F11)) {
             toggle_maximized(ui.ctx());
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
+            title_bar(ui, &format!("fm — {}", self.model.ws.root.display()));
             ui.horizontal(|ui| {
-                ui.heading("fm");
-                ui.separator();
                 let hint = "rebuild from the Flowfile and recheck every job";
                 if ui.button("⟳ Reload").on_hover_text(hint).clicked() {
                     self.model.rebuild();
@@ -262,26 +344,21 @@ impl eframe::App for GuiApp {
                     ui.label(format!("run {id}"));
                 }
                 ui.label(state);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-                    let label = if max { "Restore" } else { "Maximize" };
-                    if ui.button(label).on_hover_text("F11").clicked() {
-                        toggle_maximized(ui.ctx());
-                    }
-                });
             });
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(self.model.ws.root.display().to_string())
-                        .weak()
-                        .small(),
-                );
-                if let Some(n) = &self.note {
-                    ui.separator();
-                    ui.label(RichText::new(n).weak().small());
-                }
-            });
+            ui.add_space(2.0);
         });
+        // 影が付かないので、背景の窓との境が分かるように縁を引く。
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("edge"),
+            ))
+            .rect_stroke(
+                ui.ctx().content_rect(),
+                CornerRadius::ZERO,
+                Stroke::new(1.0, Color32::from_gray(110)),
+                StrokeKind::Inside,
+            );
 
         egui::Panel::left("tree")
             .resizable(true)
@@ -712,15 +789,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_inner_edge_can_be_grabbed_to_resize() {
+    fn the_edges_can_be_grabbed_to_resize() {
         let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let dir = |x, y| resize_zone(r, Pos2::new(x, y)).map(|(d, _)| d);
         assert_eq!(dir(785.0, 585.0), Some(egui::ResizeDirection::SouthEast));
         assert_eq!(dir(10.0, 590.0), Some(egui::ResizeDirection::SouthWest));
         assert_eq!(dir(797.0, 300.0), Some(egui::ResizeDirection::East));
         assert_eq!(dir(400.0, 596.0), Some(egui::ResizeDirection::South));
-        // 中身と、題の帯に接する上の端はそのまま。
+        assert_eq!(dir(400.0, 2.0), Some(egui::ResizeDirection::North));
+        // 中身と、右上の × はそのまま。
         assert_eq!(dir(400.0, 300.0), None);
-        assert_eq!(dir(400.0, 2.0), None);
+        assert_eq!(dir(785.0, 15.0), None);
     }
 }
