@@ -74,7 +74,14 @@ pub fn pool_slot(
 impl Drop for JobLock {
     fn drop(&mut self) {
         let _ = self.file.set_len(0);
+        unlock(&self.file);
     }
+}
+
+/// 閉じるのに任せず、はっきり外す。別のジョブを起動している最中は、その子が exec するまで同じファイルを
+/// 持っているので、閉じただけではロックが少しの間残る。
+fn unlock(file: &File) {
+    let _ = flock(file, FlockOperation::Unlock);
 }
 
 /// `.fm/state.jsonl` を使っている間の共有ロック。書き直し(compaction)は、ほかに誰も
@@ -82,6 +89,12 @@ impl Drop for JobLock {
 #[derive(Debug)]
 pub struct StateLock {
     file: File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        unlock(&self.file);
+    }
 }
 
 impl StateLock {
@@ -146,6 +159,25 @@ mod tests {
             JobLock::try_acquire(&ws, "chip.alu", "run B").unwrap(),
             TryLock::Acquired(_)
         ));
+    }
+
+    #[test]
+    fn a_child_being_started_does_not_keep_a_released_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace {
+            root: dir.path().to_path_buf(),
+            variant: None,
+        };
+        let take = || match JobLock::try_acquire(&ws, "a", "run").unwrap() {
+            TryLock::Acquired(l) => l,
+            TryLock::Held(by) => panic!("still held by '{by}'"),
+        };
+        let lock = take();
+        // fork した子は、exec するまで同じファイルを持っている。
+        let in_child = lock.file.try_clone().unwrap();
+        drop(lock);
+        take();
+        drop(in_child);
     }
 
     #[test]
