@@ -17,6 +17,7 @@ pub mod health;
 pub mod history;
 pub mod link;
 pub mod lock;
+pub mod managed;
 pub mod merge;
 pub mod run;
 pub mod sandbox;

@@ -20,6 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
+use fm_engine::managed::Undecided;
 use fm_engine::tree::TreeNode;
 
 use super::app::{App, Focus, Left, Level, Open, Pick, Right, Shown};
@@ -313,6 +314,7 @@ fn row_style(s: Shown) -> Style {
     match s {
         Shown::Input => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         Shown::Unknown
+        | Shown::Undecided
         | Shown::Status(JobStatus::Waiting | JobStatus::Skipped | JobStatus::Cancelled) => {
             Style::new().fg(Color::DarkGray)
         }
@@ -334,6 +336,7 @@ fn mark(app: &App, s: Shown) -> (String, Style) {
             (if on { "⌨".into() } else { " ".into() }, style)
         }
         Shown::Changed => ("↻".into(), Style::new().fg(Color::Magenta)),
+        Shown::Undecided => ("?".into(), Style::new().fg(Color::Magenta)),
         Shown::Unknown => ("·".into(), Style::new().fg(Color::DarkGray)),
         Shown::Status(s) => {
             let m = match s {
@@ -426,6 +429,13 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             dim,
             "skipped",
             "not run because something upstream failed",
+        ),
+        state(
+            "?",
+            Style::new().fg(Color::Magenta),
+            dim,
+            "undecided",
+            "a generated job; its ManagedTarget may not make it again",
         ),
         state(
             "↻",
@@ -766,6 +776,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                         }
                         Shown::Status(JobStatus::Skipped) => Some("skipped".into()),
                         Shown::Changed => Some("changed".into()),
+                        Shown::Undecided => Some("undecided".into()),
                         _ => ran.and_then(|(_, d)| d).map(short),
                     };
                     (shown, started.unwrap_or_default(), took.unwrap_or_default())
@@ -1299,6 +1310,15 @@ fn last_run_line(app: &App, name: &str) -> Line<'static> {
             format!("done: last ran {when}; nothing changed since")
         }
         Shown::Changed => format!("last ran {when}; changed since (↻)"),
+        Shown::Undecided => match app.undecided(name) {
+            Some(Undecided::NotMade(p)) => {
+                format!("{p} did not make it the last time; this is from before (ran {when})")
+            }
+            Some(Undecided::Next(p)) => {
+                format!("may not be made again: {p} decides when it runs (last ran {when})")
+            }
+            None => format!("last ran {when}"),
+        },
         Shown::Status(JobStatus::Failed) => format!("failed {when}"),
         Shown::Status(JobStatus::Cancelled) => format!("stopped {when}"),
         Shown::Status(JobStatus::Skipped) => "skipped: something upstream failed".to_string(),

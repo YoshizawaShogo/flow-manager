@@ -34,17 +34,20 @@ pub enum Shown {
     Status(JobStatus),
     /// 前回は成功したが、そのあとで入力などが変わった。次の実行で動く。
     Changed,
+    /// ManagedTarget が前に作ったジョブで、次も作られるか分からない(TUI の `?` と同じ)。
+    Undecided,
 }
 
 impl Shown {
     /// グループのまとめで、どれを代表にするか(大きいほど目立たせる)。
     fn rank(self) -> u8 {
         match self {
-            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 7,
-            Shown::Status(JobStatus::Running) => 6,
-            Shown::Status(JobStatus::Queued) => 5,
-            Shown::Status(JobStatus::Skipped) => 4,
-            Shown::Changed => 3,
+            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 8,
+            Shown::Status(JobStatus::Running) => 7,
+            Shown::Status(JobStatus::Queued) => 6,
+            Shown::Status(JobStatus::Skipped) => 5,
+            Shown::Changed => 4,
+            Shown::Undecided => 3,
             Shown::Status(JobStatus::Waiting) => 2,
             Shown::Status(JobStatus::Ok | JobStatus::UpToDate) => 1,
         }
@@ -58,6 +61,8 @@ pub struct Model {
     pub generation: u64,
     /// 今実行したら動くジョブと理由。
     pub changed: BTreeMap<String, String>,
+    /// ManagedTarget ごとの、最後に動いたときに作った子。
+    made: fm_engine::managed::Made,
     /// Flowfile が変わっていて、図が古いかもしれない理由。
     pub stale: Vec<String>,
     pub tree: Vec<fm_engine::tree::TreeNode>,
@@ -113,6 +118,7 @@ impl Model {
             infos: Vec::new(),
             generation: 0,
             changed: BTreeMap::new(),
+            made: Default::default(),
             stale: Vec::new(),
             tree: Vec::new(),
             status: HashMap::new(),
@@ -190,6 +196,7 @@ impl Model {
                 }
             }
         }
+        self.made = fm_engine::managed::last_made(&runs, &infos);
         self.finished = history::read_summary(latest).map(|s| s.ok);
         self.run_id = Some(id.clone());
         if infos.len() != self.infos.len() {
@@ -253,7 +260,11 @@ impl Model {
                 }
                 self.set_infos(infos);
             }
-            Event::TargetsAdded { targets, .. } => {
+            Event::TargetsAdded { parent, targets } => {
+                for t in &targets {
+                    let p = t.parent.clone().unwrap_or_else(|| parent.clone());
+                    self.made.entry(p).or_default().insert(t.name.clone());
+                }
                 let mut infos = self.infos.clone();
                 infos.extend(targets);
                 self.set_infos(infos);
@@ -263,6 +274,9 @@ impl Model {
             }
             Event::JobStarted { name, at_ms } => {
                 self.changed.remove(&name);
+                if self.infos.iter().any(|i| i.managed && i.name == name) {
+                    self.made.insert(name.clone(), Default::default());
+                }
                 self.status.insert(name.clone(), JobStatus::Running);
                 self.start_ms.insert(name, at_ms);
             }
@@ -314,7 +328,12 @@ impl Model {
     /// 画面に出す状態。「変わった」は、前回成功したものにだけ出す。
     pub fn shown(&self, name: &str) -> Shown {
         let s = self.status_of(name);
-        if s.is_success() && self.changed.contains_key(name) {
+        let undecided = || {
+            fm_engine::managed::undecided(&self.infos, &self.changed, &self.made, name).is_some()
+        };
+        if s.is_success() && undecided() {
+            Shown::Undecided
+        } else if s.is_success() && self.changed.contains_key(name) {
             Shown::Changed
         } else {
             Shown::Status(s)

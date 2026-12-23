@@ -278,6 +278,7 @@ fn toggle_maximized(ctx: &egui::Context) {
 fn color(s: impl Into<Shown>) -> Color32 {
     let s = match s.into() {
         Shown::Changed => return Color32::from_rgb(186, 104, 200),
+        Shown::Undecided => return Color32::from_rgb(126, 100, 134),
         Shown::Status(s) => s,
     };
     match s {
@@ -306,6 +307,7 @@ fn fill(s: Shown) -> Color32 {
 fn mark(s: Shown) -> &'static str {
     let s = match s {
         Shown::Changed => return "⟳",
+        Shown::Undecided => return "?",
         Shown::Status(s) => s,
     };
     match s {
@@ -329,6 +331,7 @@ impl From<JobStatus> for Shown {
 fn word(s: Shown) -> &'static str {
     match s {
         Shown::Changed => "changed since its last run",
+        Shown::Undecided => "undecided: its ManagedTarget may not make it again",
         Shown::Status(JobStatus::Ok | JobStatus::UpToDate) => "done",
         Shown::Status(JobStatus::Failed) => "failed",
         Shown::Status(JobStatus::Cancelled) => "stopped",

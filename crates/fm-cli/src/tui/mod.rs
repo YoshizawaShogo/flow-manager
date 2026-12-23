@@ -688,6 +688,7 @@ fn load_history(ws: &Workspace, app: &mut App) {
             });
         }
     }
+    app.made = fm_engine::managed::last_made(&runs, &infos);
     app.set_infos(infos);
     for j in jobs {
         app.status.insert(j.name.clone(), j.status);

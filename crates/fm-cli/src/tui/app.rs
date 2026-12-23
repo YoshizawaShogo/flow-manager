@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use fm_engine::events::{Event, JobStatus, TargetInfo};
 use fm_engine::link::{Message as Link, Selection};
+use fm_engine::managed::{self, Undecided};
 use fm_engine::merge::{Change, MAIN, OnConflict};
 use fm_engine::session::{Notice as SessionNotice, Request, RunRequest};
 pub use fm_engine::tree::Pick;
@@ -175,6 +176,8 @@ pub enum Shown {
     Status(JobStatus),
     /// 前回は成功したが、そのあとで入力・コマンドが変わった(または上流が動く)。次の実行で動く。
     Changed,
+    /// ManagedTarget が前に作ったジョブで、次も作られるか分からない(か、最後の実行では作られなかった)。
+    Undecided,
     /// 結果がない(一度も実行していない)。
     Unknown,
 }
@@ -183,13 +186,14 @@ impl Shown {
     /// 階層のまとめで、どれを代表にするか(大きいほど目立たせる)。
     fn rank(self) -> u8 {
         match self {
-            Shown::Input => 9,
-            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 8,
-            Shown::Status(JobStatus::Running) => 7,
-            Shown::Status(JobStatus::Queued) => 6,
-            Shown::Status(JobStatus::Waiting) => 5,
-            Shown::Status(JobStatus::Skipped) => 4,
-            Shown::Changed => 3,
+            Shown::Input => 10,
+            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 9,
+            Shown::Status(JobStatus::Running) => 8,
+            Shown::Status(JobStatus::Queued) => 7,
+            Shown::Status(JobStatus::Waiting) => 6,
+            Shown::Status(JobStatus::Skipped) => 5,
+            Shown::Changed => 4,
+            Shown::Undecided => 3,
             Shown::Unknown => 2,
             Shown::Status(JobStatus::Ok) => 1,
             Shown::Status(JobStatus::UpToDate) => 0,
@@ -372,6 +376,8 @@ pub struct App {
     /// 実行していない間に確かめ直す。
     /// 存在せず、どのジョブも作らない入力。
     pub missing: Vec<fm_engine::check::Missing>,
+    /// ManagedTarget ごとの、最後に動いたときに作った子。
+    pub made: managed::Made,
     pub outdated: BTreeMap<String, String>,
     /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。
     pub last_ran: HashMap<String, (u64, u64)>,
@@ -449,6 +455,7 @@ impl App {
             branch: None,
             branches: Vec::new(),
             missing: Vec::new(),
+            made: managed::Made::new(),
             outdated: BTreeMap::new(),
             last_ran: HashMap::new(),
             checking: false,
@@ -658,6 +665,17 @@ impl App {
         self.status.get(name).copied().unwrap_or(JobStatus::Waiting)
     }
 
+    /// 作られた子で、今もあるはずとは言えないなら、その理由。
+    pub fn undecided(&self, name: &str) -> Option<Undecided<'_>> {
+        match managed::undecided(&self.infos, &self.outdated, &self.made, name) {
+            // 親がまだ動いている間は、これから作られるかもしれない。
+            Some(Undecided::NotMade(p)) if self.status_of(p) == JobStatus::Running => {
+                Some(Undecided::Next(p))
+            }
+            u => u,
+        }
+    }
+
     /// ノード配下のターゲットの状態をまとめる: (完了数, 総数, 代表の状態)。
     /// ジョブの、画面に出す状態。失敗などの結果は「変わった」より優先する(失敗したものは、
     /// どのみち次の実行で動くので)。「変わった」は、前回成功したものにだけ出す。
@@ -668,7 +686,9 @@ impl App {
         match self.status.get(name).copied() {
             // 今回動いたか、前の結果をそのまま使ったかは分けない(いつ動いたかは時刻で分かる)。
             Some(JobStatus::Ok | JobStatus::UpToDate) => {
-                if self.outdated_reason(name).is_some() {
+                if self.undecided(name).is_some() {
+                    Shown::Undecided
+                } else if self.outdated_reason(name).is_some() {
                     Shown::Changed
                 } else {
                     Shown::Status(JobStatus::Ok)
@@ -1120,6 +1140,10 @@ impl App {
             }
             Event::TargetsAdded { parent, targets } => {
                 let names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+                for t in &targets {
+                    let p = t.parent.clone().unwrap_or_else(|| parent.clone());
+                    self.made.entry(p).or_default().insert(t.name.clone());
+                }
                 let mut infos = self.infos.clone();
                 infos.retain(|i| !names.contains(&i.name));
                 infos.extend(targets);
@@ -1145,6 +1169,9 @@ impl App {
             Event::JobStarted { name, at_ms } => {
                 self.running_by.insert(name.clone(), self.event_run);
                 self.no_longer_outdated(&name);
+                if self.infos.iter().any(|i| i.managed && i.name == name) {
+                    self.made.insert(name.clone(), Default::default());
+                }
                 self.status.insert(name.clone(), JobStatus::Running);
                 self.start_ms.insert(name, at_ms);
             }
@@ -3592,6 +3619,47 @@ mod tests {
         assert!(a.confirm.is_some());
         a.confirm = None;
         assert!(a.update(ctrl('r')).is_empty());
+    }
+
+    #[test]
+    fn a_generated_job_is_undecided_until_its_parent_makes_it_again() {
+        let child = |n: &str| TargetInfo {
+            parent: Some("m".into()),
+            ..info(n, 1, &[])
+        };
+        let mut m = info("m", 0, &[]);
+        m.managed = true;
+        let mut a = App::new(vec![m, child("m.a"), child("m.b")], 0);
+        for n in ["m", "m.a", "m.b"] {
+            a.status.insert(n.into(), JobStatus::Ok);
+        }
+        a.start_ms.insert("m.b".into(), 5);
+        a.made
+            .insert("m".into(), ["m.a".to_string(), "m.b".into()].into());
+        let look = |a: &App| [a.shown("m"), a.shown("m.a"), a.shown("m.b")];
+        let ok = Shown::Status(JobStatus::Ok);
+        assert_eq!(look(&a), [ok, ok, ok]);
+        a.outdated.insert("m".into(), "input changed".into());
+        assert_eq!(
+            look(&a),
+            [Shown::Changed, Shown::Undecided, Shown::Undecided]
+        );
+        // 親が動いて、a だけを作り直した。b は前の結果が残っているだけ。
+        a.update(run(Event::JobStarted {
+            name: "m".into(),
+            at_ms: 9,
+        }));
+        assert_eq!(a.undecided("m.b"), Some(Undecided::Next("m")));
+        a.update(run(Event::TargetsAdded {
+            parent: "m".into(),
+            targets: vec![child("m.a")],
+        }));
+        a.update(finished("m", JobStatus::Ok));
+        a.update(finished("m.a", JobStatus::Ok));
+        assert_eq!(look(&a), [ok, ok, Shown::Undecided]);
+        assert_eq!(a.undecided("m.b"), Some(Undecided::NotMade("m")));
+        // 前の時刻は残る。
+        assert_eq!(a.ran("m.b").unwrap().0, 5);
     }
 
     #[test]
