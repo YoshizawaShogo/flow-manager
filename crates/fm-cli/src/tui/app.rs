@@ -316,7 +316,7 @@ pub struct App {
     pub dragging: bool,
     pub size: (u16, u16),
     pub tick: u64,
-    pub message: Option<String>,
+    pub message: super::status::Status,
     pub confirm: Option<Confirm>,
     /// 動いている実行(セッションの ticket)。
     pub active_runs: std::collections::BTreeSet<u64>,
@@ -394,7 +394,7 @@ impl App {
             dragging: false,
             size: (120, 40),
             tick: 0,
-            message: None,
+            message: super::status::Status::default(),
             confirm: None,
             active_runs: std::collections::BTreeSet::new(),
             running_by: HashMap::new(),
@@ -506,12 +506,13 @@ impl App {
     fn unpick(&mut self) {
         if !self.picked.is_empty() {
             self.picked.clear();
-            self.message = Some("picks cleared (□, Ctrl+click or Shift+↑↓ picks several)".into());
+            self.message
+                .set("picks cleared (□, Ctrl+click or Shift+↑↓ picks several)".into());
         }
     }
 
     fn say_picked(&mut self) {
-        self.message = Some(match self.picked.len() {
+        self.message.set(match self.picked.len() {
             0 => "nothing picked: commands work on the current row".into(),
             n => format!("{n} job(s) picked: Run and the other commands work on them; Esc clears"),
         });
@@ -814,7 +815,7 @@ impl App {
                     self.right = Right::Console;
                     self.focus = Focus::Tree;
                 }
-                self.message = Some("the shell exited".into());
+                self.message.set("the shell exited".into());
             }
             E::Planned(result) => match result {
                 Ok(c) if !c.request.force => {
@@ -826,7 +827,10 @@ impl App {
                     self.planned(c);
                 }
                 Ok(c) => self.planned(c),
-                Err(e) => self.notify(Level::Error, None, e),
+                Err(e) => {
+                    self.message.set("cannot run; see notices".into());
+                    self.notify(Level::Error, None, e);
+                }
             },
             E::LogLoaded { target, lines } => {
                 self.history_logs.insert(target, lines);
@@ -836,16 +840,16 @@ impl App {
                     self.targets.insert(t.name.clone(), t);
                 }
             }
-            E::Message(m) => self.message = Some(m),
+            E::Message(m) => self.message.set(m),
             E::Problem(m) => {
-                self.message = Some("see notices".into());
+                self.message.set("see notices".into());
                 self.notify(Level::Error, None, m);
             }
             E::GuiOpened(to) => {
                 self.gui = Some(to);
                 self.shared = None;
-                self.message =
-                    Some("opened the GUI: what you select there is selected here".into());
+                self.message
+                    .set("opened the GUI: what you select there is selected here".into());
             }
             E::GuiClosed => {
                 self.gui = None;
@@ -866,7 +870,8 @@ impl App {
                     });
                     let found = found.collect();
                     if self.set_findings(About::Paths, found) {
-                        self.message = Some("warning: an input does not exist; see notices".into());
+                        self.message
+                            .set("warning: an input does not exist; see notices".into());
                     }
                     self.missing = c.missing;
                     for n in std::mem::take(&mut self.moved_while_checking) {
@@ -900,7 +905,7 @@ impl App {
                     });
                     return;
                 }
-                self.message = Some(format!(
+                self.message.set(format!(
                     "looking at what merging {from} into {into} changes…"
                 ));
                 fx.push(Effect::PreviewMerge { into, from });
@@ -973,7 +978,7 @@ impl App {
         match result {
             Ok(changes) => {
                 self.menu = false;
-                self.message = None;
+                self.message.clear();
                 self.merge = Some(MergeAsk {
                     into,
                     from,
@@ -988,7 +993,9 @@ impl App {
     pub fn merge_done(&mut self, into: String, from: String, result: Result<String, String>) {
         match &result {
             Ok(s) => self.notify(Level::Info, None, format!("{into}: {s}")),
-            Err(e) => self.message = Some(format!("not merged: {}", e.replace('\n', "; "))),
+            Err(e) => self
+                .message
+                .set(format!("not merged: {}", e.replace('\n', "; "))),
         }
         self.tell_gui(Link::Merged { into, from, result });
     }
@@ -1168,7 +1175,7 @@ impl App {
                 let run = self.event_run;
                 self.running_by.retain(|_, r| *r != run);
                 self.check_outdated(fx);
-                self.message = Some(if ok {
+                self.message.set(if ok {
                     "run finished".into()
                 } else {
                     "run finished with errors".into()
@@ -1323,7 +1330,9 @@ impl App {
             KeyCode::Char('i') => self.start_typing(),
             KeyCode::Char('e') => match self.definition() {
                 Some(o) => fx.push(Effect::Open(o)),
-                None => self.message = Some("select a job to edit its definition".into()),
+                None => self
+                    .message
+                    .set("select a job to edit its definition".into()),
             },
             KeyCode::Char(c) if view::TABS.iter().any(|t| view::tab_key(*t) == c) => {
                 if let Some(t) = view::TABS.into_iter().find(|t| view::tab_key(*t) == c) {
@@ -1350,7 +1359,8 @@ impl App {
             KeyCode::Enter => self.toggle_fold(),
             KeyCode::Esc if !self.picked.is_empty() => {
                 self.picked.clear();
-                self.message = Some("nothing picked: commands work on the current row".into());
+                self.message
+                    .set("nothing picked: commands work on the current row".into());
             }
             KeyCode::Char('[') => self.scroll_log(5),
             KeyCode::Char(']') => self.scroll_log(-5),
@@ -1401,9 +1411,11 @@ impl App {
                 self.focus = Focus::Terminal;
                 self.log_scroll = 0;
                 self.page_scroll = 0;
-                self.message = Some(format!("typing into {t}; Ctrl-O to stop"));
+                self.message.set(format!("typing into {t}; Ctrl-O to stop"));
             }
-            _ => self.message = Some("select a running job to type into it".into()),
+            _ => self
+                .message
+                .set("select a running job to type into it".into()),
         }
     }
 
@@ -1475,7 +1487,7 @@ impl App {
 
     fn confirm_run(&mut self, fx: &mut Vec<Effect>) {
         if let Some(c) = self.confirm.take() {
-            self.message = Some(format!(
+            self.message.set(format!(
                 "starting {} job(s), up to {} at a time",
                 c.will_run, self.run_jobs
             ));
@@ -1488,7 +1500,7 @@ impl App {
 
     fn confirm_cancel(&mut self) {
         self.confirm = None;
-        self.message = Some("cancelled".into());
+        self.message.set("cancelled".into());
     }
 
     fn planned(&mut self, c: Confirm) {
@@ -1500,8 +1512,10 @@ impl App {
                 [a, b] => format!("{a}, {b}"),
                 [a, rest @ ..] => format!("{a} and {} more", rest.len()),
             };
-            self.message = Some(format!("{what}: already up to date; F to rerun anyway"));
+            self.message
+                .set(format!("{what}: already up to date; F to rerun anyway"));
         } else {
+            self.message.clear();
             self.confirm = Some(c);
         }
     }
@@ -1554,6 +1568,14 @@ impl App {
     }
 
     pub fn press(&mut self, b: Button, fx: &mut Vec<Effect>) {
+        self.do_press(b, fx);
+        if matches!(fx.last(), Some(Effect::Plan(_))) {
+            // 調べ終わるまでの間も、押したことが分かるように。
+            self.message.set("checking what has to run…".into());
+        }
+    }
+
+    fn do_press(&mut self, b: Button, fx: &mut Vec<Effect>) {
         match b {
             Button::Run => {
                 fx.push(Effect::Plan(RunRequest {
@@ -1564,7 +1586,7 @@ impl App {
             Button::RunAll => fx.push(Effect::Plan(RunRequest::default())),
             // 選んだターゲット(グループなら配下)を、最新でもやり直す。依存先は普通に判定する。
             Button::ForceRerun => match self.acting_on() {
-                on if on.is_empty() => self.message = Some("select what to rerun".into()),
+                on if on.is_empty() => self.message.set("select what to rerun".into()),
                 targets => fx.push(Effect::Plan(RunRequest {
                     targets,
                     force: true,
@@ -1580,7 +1602,7 @@ impl App {
                     .filter(|n| self.infos.iter().any(|i| &i.name == n && i.has_run))
                     .collect();
                 if failed.is_empty() {
-                    self.message = Some("nothing has failed".into());
+                    self.message.set("nothing has failed".into());
                 } else {
                     fx.push(Effect::Plan(RunRequest {
                         targets: failed,
@@ -1595,43 +1617,45 @@ impl App {
                 }
                 on.retain(|t| self.status_of(t) == JobStatus::Running);
                 if on.is_empty() {
-                    self.message = Some("select a running job to stop it".into());
+                    self.message.set("select a running job to stop it".into());
                 } else {
-                    self.message = Some(format!("stopping {}", on.join(", ")));
+                    self.message.set(format!("stopping {}", on.join(", ")));
                     for name in on {
                         fx.push(Effect::Session(Request::StopJob { name }));
                     }
                 }
             }
             Button::StopAll => {
-                self.message = Some("stopping the run".into());
+                self.message.set("stopping the run".into());
                 fx.push(Effect::Session(Request::Stop));
             }
             Button::More => self.menu = true,
             Button::Gui => {
                 if self.gui_open {
                     self.tell_gui(Link::Raise);
-                    self.message = Some("the GUI is already open".into());
+                    self.message.set("the GUI is already open".into());
                 } else {
                     self.gui_open = true;
-                    self.message = Some("opening the GUI…".into());
+                    self.message.set("opening the GUI…".into());
                     fx.push(Effect::OpenGui);
                 }
             }
             Button::MarkChanged => match self.acting_on() {
                 on if on.is_empty() => {
-                    self.message = Some("select a job or a namespace to mark".into());
+                    self.message
+                        .set("select a job or a namespace to mark".into());
                 }
                 on => fx.push(Effect::MarkChanged(on)),
             },
             Button::Accept => match self.acting_on() {
                 on if on.is_empty() => {
-                    self.message = Some("select a job or a namespace to accept".into());
+                    self.message
+                        .set("select a job or a namespace to accept".into());
                 }
                 on => fx.push(Effect::Accept(on)),
             },
             Button::Reload => {
-                self.message = Some("reloading…".into());
+                self.message.set("reloading…".into());
                 fx.push(Effect::Reload);
             }
             Button::Quit => self.quit_unless_running(fx),
@@ -1641,7 +1665,7 @@ impl App {
     /// 終了する。実行中は終了しない(動かしたまま忘れないように、先に止めてもらう)。
     fn quit_unless_running(&mut self, fx: &mut Vec<Effect>) {
         if self.running {
-            self.message = Some("cannot quit while running".into());
+            self.message.set("cannot quit while running".into());
             self.notify(
                 Level::Warning,
                 None,
@@ -1719,7 +1743,8 @@ impl App {
         if let Some(p) = visible.get(self.param_selected).map(|&i| &self.params[i])
             && p.value != typed
         {
-            self.message = Some(format!("{} not changed (Enter saves)", p.label));
+            self.message
+                .set(format!("{} not changed (Enter saves)", p.label));
         }
     }
 
@@ -1732,7 +1757,7 @@ impl App {
         };
         let word = if step == Step::Undo { "undo" } else { "redo" };
         let Some(e) = last.cloned() else {
-            self.message = Some(format!("nothing to {word}"));
+            self.message.set(format!("nothing to {word}"));
             return;
         };
         let (now, next) = match step {
@@ -1751,7 +1776,7 @@ impl App {
                 step,
             }),
             _ => {
-                self.message = Some(format!(
+                self.message.set(format!(
                     "cannot {word}: {} was changed elsewhere",
                     e.param.label
                 ));
@@ -1919,7 +1944,8 @@ impl App {
                 self.focus = Focus::Terminal;
                 self.editing = None;
                 fx.push(Effect::LoadParams);
-                self.message = Some("↑↓ select, Enter edit, Ctrl-O leave".into());
+                self.message
+                    .set("↑↓ select, Enter edit, Ctrl-O leave".into());
             }
             Right::Shell => {
                 self.right = Right::Shell;
@@ -1931,7 +1957,7 @@ impl App {
                         cols: r.width.saturating_sub(2),
                     });
                 }
-                self.message = Some("shell; Ctrl-O to leave".into());
+                self.message.set("shell; Ctrl-O to leave".into());
             }
         }
     }
@@ -2044,7 +2070,7 @@ impl App {
                                 self.start_typing();
                             } else if self.focus != Focus::Terminal {
                                 self.focus = Focus::Tree;
-                                self.message = Some("i: type into the running job".into());
+                                self.message.set("i: type into the running job".into());
                             }
                         }
                         Right::Shell => self.focus = Focus::Terminal,
@@ -2920,7 +2946,7 @@ mod tests {
         for k in [key(KeyCode::Char('q')), ctrl_c()] {
             assert!(!a.update(k).contains(&Effect::Quit));
             assert!(!a.quit);
-            assert!(a.message.as_ref().unwrap().contains("cannot quit"));
+            assert!(a.message.get().unwrap().contains("cannot quit"));
             assert!(a.notices.last().unwrap().text.contains("Stop all (S)"));
         }
         let mut fx = Vec::new();
@@ -3153,7 +3179,7 @@ mod tests {
         // 空いた所: 編集はやめるが、Params の行は選んだまま。書き込みもしない。
         assert!(click(&mut a, right.x + 5, first + 5).is_empty());
         assert_eq!((a.editing.clone(), a.focus), (None, Focus::Terminal));
-        assert!(a.message.as_ref().unwrap().contains("Enter saves"));
+        assert!(a.message.get().unwrap().contains("Enter saves"));
         // 別の行なら、そちらの編集に移る。
         start(&mut a);
         click(&mut a, right.x + 5, first + 1);
@@ -3192,7 +3218,7 @@ mod tests {
         let mut a = app();
         a.params = vec![p(1, "a")];
         assert!(a.update(ctrl('z')).is_empty());
-        assert_eq!(a.message.as_deref(), Some("nothing to undo"));
+        assert_eq!(a.message.get(), Some("nothing to undo"));
         a.param_written(p(1, "a"), vec![p(1, "b")], Step::Edit);
         // 上に行が増えて場所が動いても、今の場所に書き戻す。
         a.params = vec![p(5, "b")];
@@ -3211,7 +3237,7 @@ mod tests {
         // ほかで変えられていたら、手を出さない。
         a.params = vec![p(5, "someone else's")];
         assert!(a.update(ctrl('z')).is_empty());
-        assert!(a.message.as_ref().unwrap().contains("changed elsewhere"));
+        assert!(a.message.get().unwrap().contains("changed elsewhere"));
         // 新しく変えたら、やり直しはなくなる。
         a.params = vec![p(5, "b")];
         a.param_written(p(5, "b"), vec![p(5, "a")], Step::Undo);
@@ -3245,14 +3271,14 @@ mod tests {
         }];
         a.update(checked(missing.clone()));
         assert_eq!(a.notices.len(), 1);
-        assert!(a.message.as_ref().unwrap().starts_with("warning"));
+        assert!(a.message.get().unwrap().starts_with("warning"));
         assert_eq!(a.missing_for("lib"), Some("libs/typo.lib"));
         assert_eq!(a.missing_for("dir"), Some("libs/typo.lib"));
         assert_eq!(a.missing_for("mode"), None);
         // 確かめ直しても重ならず、下の行の文も出し直さない。
-        a.message = None;
+        a.message.clear();
         a.update(checked(missing));
-        assert_eq!((a.notices.len(), a.message.is_none()), (1, true));
+        assert_eq!((a.notices.len(), a.message.get().is_none()), (1, true));
         a.update(checked(Vec::new()));
         assert!(a.notices.is_empty() && a.missing_for("lib").is_none());
     }

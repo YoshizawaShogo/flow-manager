@@ -15,6 +15,7 @@
 mod app;
 mod keys;
 mod shell;
+mod status;
 mod view;
 
 use std::io::Write as _;
@@ -36,6 +37,8 @@ use self::app::{About, App, Confirm, Effect, Level, Open};
 use crate::commands::{Ctx, report_diags};
 
 const TICK: Duration = Duration::from_millis(250);
+/// 知らせを書いている間に描き直す間隔。
+const TYPING: Duration = Duration::from_millis(24);
 /// 起動時に結果を読む過去の実行の数。
 const HISTORY_DEPTH: usize = 30;
 /// イベントをまとめて処理する上限の時間(出力が大量に流れても描画と操作を止めない)。
@@ -170,7 +173,10 @@ fn event_loop(
         }
     }
     loop {
-        let first = match rx.recv_timeout(TICK * 4) {
+        // 知らせを書いている間は、何も起きなくても描き進める。
+        let typing = app.message.is_typing();
+        draw(terminal, app)?;
+        let first = match rx.recv_timeout(if typing { TYPING } else { TICK * 4 }) {
             Ok(e) => e,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -212,7 +218,6 @@ fn event_loop(
             }
             return Ok(());
         }
-        draw(terminal, app)?;
     }
 }
 
@@ -292,7 +297,7 @@ fn execute_effect(
                 });
             match result {
                 Ok(done) => {
-                    app.message = Some(if accept {
+                    app.message.set(if accept {
                         format!(
                             "accepted {} job(s) as up to date without running",
                             done.len()
@@ -319,7 +324,7 @@ fn execute_effect(
         Effect::MergeRequest => {
             match fm_engine::merge::request(ws, "") {
                 Ok(b) => {
-                    app.message = Some(format!(
+                    app.message.set(format!(
                         "asked the main work directory to merge branch {}",
                         b.name
                     ));
@@ -346,7 +351,7 @@ fn execute_effect(
                     execute_effect(Effect::Reload, app, tx, ws, link);
                 }
                 Err(e) => {
-                    app.message = Some("not merged; see notices".into());
+                    app.message.set("not merged; see notices".into());
                     app.notify(
                         Level::Error,
                         None,
@@ -361,7 +366,9 @@ fn execute_effect(
         }
         Effect::MergeReject(name) => {
             match fm_engine::merge::reject(ws, &name) {
-                Ok(()) => app.message = Some(format!("declined the merge request of {name}")),
+                Ok(()) => app
+                    .message
+                    .set(format!("declined the merge request of {name}")),
                 Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
             }
             app.branches = load_branches(ws);
@@ -371,7 +378,7 @@ fn execute_effect(
             if !rebuild(app, ws, "reload") {
                 return false;
             }
-            app.message = Some("reloaded".into());
+            app.message.set("reloaded".into());
             if let Ok(ps) = fm_lang::params::collect(&ws.root) {
                 app.params = ps;
             }
@@ -418,18 +425,18 @@ fn execute_effect(
                 match link.as_mut() {
                     Some(s) => {
                         if let Err(e) = session::send(s, &req) {
-                            app.message = Some(format!("cannot reach the session: {e}"));
+                            app.message.set(format!("cannot reach the session: {e}"));
                             *link = None;
                         }
                     }
-                    None => app.message = Some("no run is in progress".into()),
+                    None => app.message.set("no run is in progress".into()),
                 }
             }
         }
         Effect::SpawnShell { rows, cols } => {
             match shell::Shell::spawn(&ws.root, rows, cols, tx.clone()) {
                 Ok(s) => app.shell = Some(s),
-                Err(e) => app.message = Some(format!("cannot start a shell: {e}")),
+                Err(e) => app.message.set(format!("cannot start a shell: {e}")),
             }
         }
         Effect::ShellWrite(data) => {
@@ -451,11 +458,11 @@ fn execute_effect(
                 app.params = ps;
                 app.param_selected = app.param_selected.min(app.params.len().saturating_sub(1));
             }
-            Err(d) => app.message = Some(format!("cannot read the Flowfile: {d}")),
+            Err(d) => app.message.set(format!("cannot read the Flowfile: {d}")),
         },
         Effect::SetParam { param, value, step } => {
             if let Err(e) = fm_lang::params::set(&ws.root, &param, &value) {
-                app.message = Some(e);
+                app.message.set(e);
                 return false;
             }
             let label = param.label.clone();
@@ -469,7 +476,7 @@ fn execute_effect(
                     app::Step::Undo => "undone (Ctrl+Y to redo)",
                     app::Step::Redo => "redone (Ctrl+Z to undo)",
                 };
-                app.message = Some(format!("{label} = {value}; {how}"));
+                app.message.set(format!("{label} = {value}; {how}"));
             }
             let mut more = Vec::new();
             app.check_outdated(&mut more);
@@ -753,16 +760,16 @@ fn switch_branch(
     let exe = match fm_sandbox::current_exe() {
         Ok(e) => e,
         Err(e) => {
-            app.message = Some(format!("cannot find fm: {e}"));
+            app.message.set(format!("cannot find fm: {e}"));
             return;
         }
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["tui", "--branch", name]);
     match hand_over(terminal, paused, &mut cmd) {
-        Ok(s) if s.success() => app.message = Some(format!("back from branch {name}")),
-        Ok(s) => app.message = Some(format!("branch {name} exited with {s}")),
-        Err(e) => app.message = Some(format!("cannot open branch {name}: {e}")),
+        Ok(s) if s.success() => app.message.set(format!("back from branch {name}")),
+        Ok(s) => app.message.set(format!("branch {name} exited with {s}")),
+        Err(e) => app.message.set(format!("cannot open branch {name}: {e}")),
     }
 }
 
@@ -786,7 +793,7 @@ fn open_external(
         Open::View { file } => (env(&["PAGER"], "less"), file, None),
     };
     if matches!(open, Open::View { .. }) && !ws.root.join(file).exists() {
-        app.message = Some(format!("{file} has not been made yet"));
+        app.message.set(format!("{file} has not been made yet"));
         return;
     }
     // 変数には引数を含めてよい(`code -w` など)ので、シェルに分けてもらう。
@@ -801,9 +808,9 @@ fn open_external(
     cmd.arg(file);
     match hand_over(terminal, paused, &mut cmd) {
         Ok(s) if s.success() => {}
-        Ok(s) => app.message = Some(format!("{program} exited with {s}")),
+        Ok(s) => app.message.set(format!("{program} exited with {s}")),
         Err(e) => {
-            app.message = Some(format!("cannot run {program}: {e}"));
+            app.message.set(format!("cannot run {program}: {e}"));
             return;
         }
     }
@@ -828,7 +835,8 @@ fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
             let text: Vec<String> = diags.iter().map(ToString::to_string).collect();
             let text = format!("fm build failed after {after}: {}", text.join("; "));
             app.set_findings(About::Flowfile, vec![(Level::Error, None, text)]);
-            app.message = Some("the Flowfile has errors; see notices".into());
+            app.message
+                .set("the Flowfile has errors; see notices".into());
             false
         }
     }
