@@ -34,12 +34,23 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
     }
     let now = fm_engine::hash::now_ms();
     let w = all.iter().map(|b| b.name.len()).max().unwrap_or(4).max(4);
-    println!("{:<w$}  {:<10}  {:<10}  scope", "name", "owner", "created");
+    let who = fm_engine::who::all(ws);
+    let can = |n: &str| who.get(n).map(|w| w.short()).unwrap_or_default();
+    let o = all
+        .iter()
+        .map(|b| can(&b.name).len())
+        .max()
+        .unwrap_or(0)
+        .max(9);
+    println!(
+        "{:<w$}  {:<o$}  {:<10}  scope",
+        "name", "can write", "created"
+    );
     for b in all {
         println!(
-            "{:<w$}  {:<10}  {:<10}  {}",
+            "{:<w$}  {:<o$}  {:<10}  {}",
             b.name,
-            branch::user_name(b.owner_uid),
+            can(&b.name),
             ago(b.created_ms, now),
             b.scope.join(" ")
         );
@@ -114,6 +125,11 @@ pub fn switch(
     // `-C` で外から指定したときも、そのワークディレクトリの中で動かす。
     if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {
         cmd.current_dir(&ws.root);
+    }
+    if here.is_none()
+        && let Ok(text) = serde_json::to_string(&fm_engine::who::all(&ws))
+    {
+        cmd.env(fm_engine::who::ENV, text);
     }
     if here.is_none() && name == "main" {
         // 本体で本体を開く(TUI から): そのまま動かす。

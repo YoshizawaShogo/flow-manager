@@ -121,11 +121,9 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     load_history(&ws, &mut app);
     app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
     app.branches = load_branches(&ws);
-    app.main_owner = {
-        use std::os::unix::fs::MetadataExt as _;
-        let dir = std::fs::metadata(&main_of(&ws).root);
-        dir.map_or(String::new(), |m| crate::commands::branch_owner(m.uid()))
-    };
+    app.main_writers = fm_engine::who::all(&ws)
+        .remove(fm_engine::merge::MAIN)
+        .unwrap_or_default();
     app.branch_at = app.here().to_string();
     if start.list {
         // 一覧は、このすぐ上で読んである。
@@ -718,12 +716,14 @@ fn main_of(ws: &Workspace) -> Workspace {
 fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
     use fm_engine::{branch, merge};
     let main = main_of(ws);
+    let mut who = fm_engine::who::all(ws);
     branch::list(&main)
         .into_iter()
         .map(|b| {
             let req = merge::read_request(&main, &b.name);
             app::BranchRow {
                 owner: crate::commands::branch_owner(b.owner_uid),
+                writers: who.remove(&b.name).unwrap_or_default(),
                 scope: b.scope.join(" "),
                 created_ms: b.created_ms,
                 status: merge::status(&main, &b.name),

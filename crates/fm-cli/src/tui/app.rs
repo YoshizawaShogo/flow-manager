@@ -59,7 +59,10 @@ pub enum Left {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRow {
     pub name: String,
+    /// 作った人。
     pub owner: String,
+    /// 書き込める人。
+    pub writers: fm_engine::who::Writers,
     pub scope: String,
     pub created_ms: u64,
     pub status: fm_engine::merge::Status,
@@ -333,8 +336,8 @@ pub struct App {
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
-    /// 本体の持ち主(フォルダの持ち主。マージを受けられる人)。
-    pub main_owner: String,
+    /// 本体に書き込める人(マージを受けられる人)。
+    pub main_writers: fm_engine::who::Writers,
     pub left: Left,
     /// 左が Jobs だったときの右ペイン(戻ったら、またそれを出す)。
     jobs_right: Right,
@@ -396,7 +399,7 @@ impl App {
             notice_scroll: 0,
             focus: Focus::Tree,
             right: Right::Console,
-            main_owner: String::new(),
+            main_writers: fm_engine::who::Writers::default(),
             left: Left::Jobs,
             jobs_right: Right::Console,
             branch_at: MAIN.into(),
@@ -2938,6 +2941,11 @@ mod tests {
         let row = |name: &str, status| BranchRow {
             name: name.into(),
             owner: "alice".into(),
+            writers: fm_engine::who::Writers {
+                owner: Some("alice".into()),
+                group: Some(("eda".into(), 1200)),
+                others: false,
+            },
             scope: "stats".into(),
             created_ms: 0,
             status,
@@ -2981,8 +2989,9 @@ mod tests {
         click(&mut a, tree.x + 4, tree.y + 1 + view::TREE_HEADER + 1);
         assert_eq!(a.branch_at, "dev");
         for want in [
-            "Owner",
-            "alice",
+            "Made by",
+            "alice, group eda (gid 1200)",
+            ".fm/branches/dev",
             "Scope",
             "stats",
             "requested",

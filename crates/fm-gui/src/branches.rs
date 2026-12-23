@@ -64,6 +64,9 @@ pub struct Branches {
     /// 今開いているのはどれか。
     here: String,
     rows: Vec<BranchMeta>,
+    /// 開いている場所と、書き込める人(本体と各ブランチ)。
+    ws: Workspace,
+    who: std::collections::BTreeMap<String, fm_engine::who::Writers>,
     step: Step,
     previews: HashMap<(String, String), Preview>,
     tx: Sender<Reply>,
@@ -88,6 +91,8 @@ impl Branches {
         let mut b = Self {
             here: branch::current(ws).map_or(MAIN.into(), |b| b.name),
             rows: branch::list(&main),
+            who: fm_engine::who::all(ws),
+            ws: ws.clone(),
             main,
             step: Step::Look,
             previews: HashMap::new(),
@@ -108,6 +113,7 @@ impl Branches {
 
     pub fn reload(&mut self) {
         self.rows = branch::list(&self.main);
+        self.who = fm_engine::who::all(&self.ws);
         self.previews.clear();
     }
 
@@ -115,13 +121,14 @@ impl Branches {
         self.rows.iter().find(|b| b.name == name)
     }
 
+    /// 書き込める人。
+    fn who(&self, name: &str) -> String {
+        self.who.get(name).map(|w| w.short()).unwrap_or_default()
+    }
+
+    /// 自分が書けるか。
     fn mine(&self, name: &str) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let me = std::fs::metadata("/proc/self").map(|m| m.uid());
-        match self.row(name) {
-            Some(b) => me.is_ok_and(|u| u == b.owner_uid),
-            None => true,
-        }
+        fm_engine::who::can_write(&merge::place(&self.main, name).root)
     }
 
     /// `into` に取り込める相手か。だめなら、その理由。
@@ -252,7 +259,11 @@ impl Branches {
 
     fn card(&self, name: &str) -> Card {
         let (detail, mut note, mut color) = match self.row(name) {
-            None => ("the main work directory".to_string(), String::new(), LINE),
+            None => (
+                format!("the main work directory · {}", self.who(name)),
+                String::new(),
+                LINE,
+            ),
             Some(b) => {
                 let note = match merge::status(&self.main, name) {
                     Status::Pending => "asks to be merged into main",
@@ -261,7 +272,7 @@ impl Branches {
                     Status::None => "",
                 };
                 (
-                    format!("{} · {}", b.scope.join(" "), branch::user_name(b.owner_uid)),
+                    format!("{} · {}", b.scope.join(" "), self.who(name)),
                     note.to_string(),
                     if note.starts_with("asks") { FROM } else { LINE },
                 )
@@ -421,7 +432,7 @@ impl Branches {
             Step::Into(a) => {
                 if !self.mine(&a) {
                     ui.label(format!(
-                        "{a} belongs to someone else, so you cannot change it. You can still merge it into yours: click yours first."
+                        "You cannot write to {a}, so you cannot change it. You can still merge it into yours: click yours first."
                     ));
                     return None;
                 }

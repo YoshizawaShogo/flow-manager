@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod session;
 pub mod state;
 pub mod tree;
+pub mod who;
 pub mod workspace;
 
 pub use events::{Bus, Counts, Event, JobStatus, TargetInfo};

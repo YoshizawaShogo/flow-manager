@@ -1102,15 +1102,21 @@ pub fn branch_top(app: &App) -> usize {
     (app.branch_row() + 1).saturating_sub(usize::from(height).max(1))
 }
 
-/// 左の Branches: 名前・作った人・本体へのマージの状態。
+/// 左の Branches: 名前・書き込める人・本体へのマージの状態。
 fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
-    const OWNER_W: usize = 10;
     const MERGE_W: usize = 9;
     let blk = block(" branches ".into(), app.focus == Focus::Tree);
     let inner = blk.inner(area);
     f.render_widget(blk, area);
+    let who = |name: &str| {
+        let b = app.branches.iter().find(|b| b.name == name);
+        b.map_or(&app.main_writers, |b| &b.writers).short()
+    };
+    let names = app.branch_names();
+    let widest = names.iter().map(|n| who(n).chars().count()).max();
+    let who_w = widest.unwrap_or(0).clamp(9, 20);
     let name_w = usize::from(inner.width)
-        .saturating_sub(OWNER_W + MERGE_W + 6)
+        .saturating_sub(who_w + MERGE_W + 6)
         .max(8);
     let rule = Style::new().fg(Color::DarkGray);
     let sep = Span::styled(" │ ", rule);
@@ -1119,7 +1125,7 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
         Line::from(vec![
             Span::styled(format!("{:<name_w$}", "  branch"), head),
             sep.clone(),
-            Span::styled(format!("{:<OWNER_W$}", "owner"), head),
+            Span::styled(format!("{:<who_w$}", "can write"), head),
             sep.clone(),
             Span::styled("merge", head),
         ]),
@@ -1127,14 +1133,13 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
             format!(
                 "{}┼{}┼{}",
                 "─".repeat(name_w + 1),
-                "─".repeat(OWNER_W + 2),
+                "─".repeat(who_w + 2),
                 "─".repeat(MERGE_W + 1)
             ),
             rule,
         ),
     ];
     let height = usize::from(inner.height.saturating_sub(TREE_HEADER));
-    let names = app.branch_names();
     let on = app.branch_row();
     for (i, name) in names.iter().enumerate().skip(branch_top(app)).take(height) {
         let b = app.branches.iter().find(|b| b.name == *name);
@@ -1152,7 +1157,7 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(here, Style::new().fg(Color::Green)),
             Span::styled(fit_head(name, name_w - 2), style),
             sep.clone(),
-            Span::raw(fit_head(b.map_or(&app.main_owner, |b| &b.owner), OWNER_W)),
+            Span::raw(fit_head(&who(name), who_w)),
             sep.clone(),
             Span::styled(merge, Style::new().fg(color)),
         ]));
@@ -1300,7 +1305,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
     let head = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let field = |label: &str, value: String, color: Color| -> Row {
         let line = Line::from(vec![
-            Span::styled(format!("{label:<9}"), Style::new().fg(Color::Cyan)),
+            Span::styled(format!("{label:<11}"), Style::new().fg(Color::Cyan)),
             Span::styled(value, Style::new().fg(color)),
         ]);
         (line, None)
@@ -1314,7 +1319,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
     let name_style = Style::new().add_modifier(Modifier::BOLD);
     let mut out: Vec<Row> = vec![(
         Line::from(vec![
-            Span::styled(format!("{:<9}", "Branch"), Style::new().fg(Color::Cyan)),
+            Span::styled(format!("{:<11}", "Branch"), Style::new().fg(Color::Cyan)),
             Span::styled(name.clone(), name_style),
             Span::styled(
                 if name == here {
@@ -1344,10 +1349,12 @@ fn branch_lines(app: &App) -> Vec<Row> {
             "the main work directory; branches are copies of it".into(),
             Color::Reset,
         ));
+        out.push(field("Can write", app.main_writers.long(), Color::Reset));
         out.push(field(
-            "Owner",
-            format!("{}   (accepts the merges)", app.main_owner),
-            Color::Reset,
+            "",
+            "They can accept merges. To change who: chmod / chgrp this work directory and .fm in it."
+                .into(),
+            Color::Gray,
         ));
         out.push(blank());
         if here != MAIN {
@@ -1366,7 +1373,14 @@ fn branch_lines(app: &App) -> Vec<Row> {
         }
         return out;
     };
-    out.push(field("Owner", b.owner.clone(), Color::Reset));
+    out.push(field("Made by", b.owner.clone(), Color::Reset));
+    out.push(field("Can write", b.writers.long(), Color::Reset));
+    // 権限は fm では変えない。どこを変えればよいかだけを示す。
+    out.push(field(
+        "",
+        format!("To change who: chmod / chgrp -R .fm/branches/{name}"),
+        Color::Gray,
+    ));
     out.push(field(
         "Scope",
         format!("{}   (the jobs that run in it)", b.scope),

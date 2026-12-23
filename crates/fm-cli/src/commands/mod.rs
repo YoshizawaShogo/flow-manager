@@ -118,7 +118,7 @@ pub fn marked(done: &[String]) -> String {
 
 /// ブランチの持ち主の名前。
 pub fn branch_owner(uid: u32) -> String {
-    fm_engine::branch::user_name(uid)
+    fm_engine::who::user_name(uid)
 }
 
 pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
