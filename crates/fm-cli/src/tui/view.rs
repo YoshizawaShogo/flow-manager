@@ -226,7 +226,8 @@ pub fn areas(app: &App) -> Areas {
         Layout::horizontal([Constraint::Length(left_w), Constraint::Min(1)]).areas(main);
     let [tabs, right] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(right_col);
-    let wanted = u16::try_from(app.notices.len())
+    let inner_w = usize::from(left.width.saturating_sub(2));
+    let wanted = u16::try_from(notice_rows(app, inner_w).len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
     let notices_h = wanted.clamp(3, (left.height / 3).max(3));
@@ -772,30 +773,75 @@ fn draw_notices(f: &mut Frame<'_>, app: &App, area: Rect) {
     let blk = block(title, app.focus == Focus::Notices);
     let inner = blk.inner(area);
     f.render_widget(blk, area);
-    let lines: Vec<Line<'_>> = app
-        .notices
-        .iter()
-        .enumerate()
-        .skip(app.notice_scroll)
+    let rows = notice_rows(app, usize::from(inner.width));
+    let lines: Vec<Line<'_>> = rows
+        .into_iter()
+        .skip(notice_top(app))
         .take(usize::from(inner.height))
-        .map(|(i, n)| {
-            let (m, color) = match n.level {
-                Level::Error => ("✘", Color::Red),
-                Level::Warning if n.input_wait => ("⌨", Color::Yellow),
-                Level::Warning => ("!", Color::Yellow),
-                Level::Info => ("·", Color::Blue),
-            };
-            let mut style = Style::new();
-            if app.focus == Focus::Notices && i == app.notice_selected {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            Line::from(vec![
-                Span::styled(format!("{m} "), Style::new().fg(color)),
-                Span::styled(n.text.clone(), style),
-            ])
-        })
+        .map(|(_, l)| l)
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// お知らせの、見えている先頭の行。
+pub fn notice_top(app: &App) -> usize {
+    let a = areas(app).notices;
+    let rows = notice_rows(app, usize::from(a.width.saturating_sub(2))).len();
+    let height = usize::from(a.height.saturating_sub(2));
+    app.notice_scroll.min(rows.saturating_sub(height))
+}
+
+/// お知らせの行(何番目のお知らせか、も添える)。切らずに、幅で折り返す。
+pub fn notice_rows(app: &App, width: usize) -> Vec<(usize, Line<'static>)> {
+    let mut out = Vec::new();
+    for (i, n) in app.notices.iter().enumerate() {
+        let (m, color) = match n.level {
+            Level::Error => ("✘", Color::Red),
+            Level::Warning if n.input_wait => ("⌨", Color::Yellow),
+            Level::Warning => ("!", Color::Yellow),
+            Level::Info => ("·", Color::Blue),
+        };
+        let mut style = Style::new();
+        if app.focus == Focus::Notices && i == app.notice_selected {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        for (k, text) in wrap_words(&n.text, width.saturating_sub(2).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let head = if k == 0 { format!("{m} ") } else { "  ".into() };
+            let line = Line::from(vec![
+                Span::styled(head, Style::new().fg(color)),
+                Span::styled(text, style),
+            ]);
+            out.push((i, line));
+        }
+    }
+    out
+}
+
+/// 空白の所で折り返す。1 語が幅より長ければ、語の途中でも切る。
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() {
+            if cur.width() + 1 + word.width() <= width {
+                cur.push(' ');
+            } else {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        for c in word.chars() {
+            if !cur.is_empty() && cur.width() + c.width().unwrap_or(0) > width {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
 }
 
 fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
@@ -2047,6 +2093,26 @@ mod tests {
             "echo 合成が終わりました done"
         );
         assert!(texts[1].starts_with("    "), "{texts:?}");
+    }
+
+    #[test]
+    fn notices_are_wrapped_at_spaces_and_never_cut() {
+        let text = "the flow changed since the last `fm build` (Flowfile was modified)";
+        let rows = wrap_words(text, 20);
+        assert_eq!(rows.join(" "), text);
+        assert!(rows.iter().all(|r| r.chars().count() <= 20), "{rows:?}");
+        // 幅より長い語と、全角の文字。
+        assert_eq!(
+            wrap_words("a build/lib/x.a", 6),
+            ["a", "build/", "lib/x.", "a"]
+        );
+        assert_eq!(wrap_words("合成終了", 5), ["合成", "終了"]);
+        // 枠は中身に合わせて高くなる。
+        let mut app = App::new(vec![], 0);
+        app.size = (100, 30);
+        assert_eq!(areas(&app).notices.height, 3);
+        app.notify(Level::Warning, None, text.into());
+        assert_eq!(areas(&app).notices.height, 4);
     }
 
     #[test]

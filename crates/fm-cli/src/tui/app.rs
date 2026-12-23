@@ -548,6 +548,8 @@ impl App {
         // 同じ知らせは重ねず、新しいものとして末尾に移す。
         self.notices
             .retain(|n| !(n.level == level && n.target == target && n.text == text));
+        // 新しいものは末尾に付くので、そこを見せる。
+        self.notice_scroll = usize::MAX;
         self.notices.push(NoticeItem {
             level,
             target,
@@ -588,7 +590,9 @@ impl App {
         self.notice_selected = self
             .notice_selected
             .min(self.notices.len().saturating_sub(1));
-        self.notice_scroll = self.notice_scroll.min(self.notices.len().saturating_sub(1));
+        if new {
+            self.notice_scroll = usize::MAX;
+        }
         new
     }
 
@@ -1377,7 +1381,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.notice_selected = (self.notice_selected + 1).min(n.saturating_sub(1));
             }
-            KeyCode::Enter => self.open_notice(self.notice_selected),
+            KeyCode::Enter => return self.open_notice(self.notice_selected),
             KeyCode::Char('c') => {
                 self.notices.retain(|x| x.input_wait);
                 self.notice_selected = 0;
@@ -1385,6 +1389,16 @@ impl App {
                 self.focus = Focus::Tree;
             }
             _ => {}
+        }
+        // 選んだお知らせの全体が見えるところまで動かす。
+        let a = view::areas(self).notices;
+        let height = usize::from(a.height.saturating_sub(2)).max(1);
+        let rows = view::notice_rows(self, usize::from(a.width.saturating_sub(2)));
+        let mine = |(i, _): &(usize, _)| *i == self.notice_selected;
+        if let (Some(first), Some(last)) = (rows.iter().position(mine), rows.iter().rposition(mine))
+        {
+            let top = view::notice_top(self);
+            self.notice_scroll = top.max((last + 1).saturating_sub(height)).min(first);
         }
     }
 
@@ -2054,8 +2068,11 @@ impl App {
                         }
                     }
                 } else if inside(a.notices) {
-                    let row = usize::from(y.saturating_sub(a.notices.y + 1)) + self.notice_scroll;
-                    if row < self.notices.len() {
+                    let row =
+                        usize::from(y.saturating_sub(a.notices.y + 1)) + view::notice_top(self);
+                    let width = usize::from(a.notices.width.saturating_sub(2));
+                    let row = view::notice_rows(self, width).get(row).map(|(i, _)| *i);
+                    if let Some(row) = row {
                         self.open_notice(row);
                     }
                 } else if inside(a.right) {
@@ -2115,8 +2132,7 @@ impl App {
                     let max = self.rows().len().saturating_sub(1);
                     self.tree_scroll = self.tree_scroll.saturating_add_signed(delta).min(max);
                 } else if inside(a.notices) {
-                    let max = self.notices.len().saturating_sub(1);
-                    self.notice_scroll = self.notice_scroll.saturating_add_signed(delta).min(max);
+                    self.notice_scroll = view::notice_top(self).saturating_add_signed(delta);
                 } else if inside(a.right) {
                     self.scroll_log(-delta);
                 }

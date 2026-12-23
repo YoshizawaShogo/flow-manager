@@ -94,14 +94,8 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     }
     let stale = fm_engine::stale_reasons(&ws, &graph);
     if !stale.is_empty() {
-        app.notify(
-            Level::Warning,
-            None,
-            format!(
-                "the flow changed since the last `fm build` ({})",
-                stale.join(", ")
-            ),
-        );
+        let text = format!("{}; press R to reload it", stale.join(", "));
+        app.set_findings(About::Flowfile, vec![(Level::Warning, None, text)]);
     }
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
