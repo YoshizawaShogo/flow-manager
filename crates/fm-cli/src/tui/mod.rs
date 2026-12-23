@@ -398,6 +398,25 @@ fn execute_effect(
                 let _ = tx.send(AppEvent::Copied { name, result });
             });
         }
+        Effect::CreateBranch { name, scope } => {
+            let (main, tx) = (main_of(ws), tx.clone());
+            std::thread::spawn(move || {
+                let make = || {
+                    let Some(graph) = fm_engine::load_graph(&main)? else {
+                        anyhow::bail!("the flow has not been built yet");
+                    };
+                    let state = StateDb::read_only(&main.state_dir());
+                    fm_engine::branch::create(&main, &graph, &state, &name, &scope).map(|_| ())
+                };
+                let result = make().map_err(|e| format!("{e:#}"));
+                let _ = tx.send(AppEvent::Copied { name, result });
+            });
+        }
+        Effect::ChooseScope => {
+            app.show_left(app::Left::Jobs, &mut Vec::new());
+            app.message
+                .set("pick the jobs or groups it works on (□ or Ctrl+click), then press B".into());
+        }
         Effect::PreviewMerge { into, from } => {
             let (main, tx) = (main_of(ws), tx.clone());
             std::thread::spawn(move || {

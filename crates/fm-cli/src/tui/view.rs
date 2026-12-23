@@ -45,13 +45,14 @@ pub enum Button {
     Reload,
     MarkChanged,
     Accept,
+    MakeBranch,
     Gui,
     More,
 }
 
 impl Button {
     /// すべてのコマンド(キーを探すとき)。
-    pub const ALL: [Button; 12] = [
+    pub const ALL: [Button; 13] = [
         Button::Run,
         Button::RunAll,
         Button::ForceRerun,
@@ -62,6 +63,7 @@ impl Button {
         Button::Reload,
         Button::MarkChanged,
         Button::Accept,
+        Button::MakeBranch,
         Button::Gui,
         Button::More,
     ];
@@ -75,7 +77,7 @@ impl Button {
         Button::More,
     ];
     /// More のメニュー: 系統の見出しと、そのコマンド(下の列のものも含めて、全部)。
-    pub const MENU: [(&'static str, &'static [Button]); 4] = [
+    pub const MENU: [(&'static str, &'static [Button]); 5] = [
         (
             "run",
             &[
@@ -90,6 +92,7 @@ impl Button {
             "decide what the next run does (nothing runs now)",
             &[Button::Reload, Button::MarkChanged, Button::Accept],
         ),
+        ("branch", &[Button::MakeBranch]),
         ("screen", &[Button::Gui, Button::Quit]),
     ];
 
@@ -105,6 +108,7 @@ impl Button {
             Button::Reload => 'R',
             Button::MarkChanged => 'C',
             Button::Accept => 'A',
+            Button::MakeBranch => 'B',
             Button::Gui => 'g',
             Button::More => 'm',
         }
@@ -121,6 +125,7 @@ impl Button {
             Button::StopAll => "stop the whole run",
             Button::Quit => "quit (stop the run first if one is in progress)",
             Button::Reload => "re-read files and the Flowfile; mark what changed (↻)",
+            Button::MakeBranch => "make a branch that works on the selection",
             Button::MarkChanged => "make the selection run next time, whatever changed or not",
             Button::Accept => "treat the selection as up to date (undoes Mark changed)",
             Button::Gui => "open the graph and the timeline in a window",
@@ -138,6 +143,7 @@ impl Button {
             Button::StopAll => "Stop all",
             Button::Quit => "Quit",
             Button::Reload => "Reload",
+            Button::MakeBranch => "Make a branch",
             Button::MarkChanged => "Mark changed",
             Button::Accept => "Accept",
             Button::Gui => "Open GUI",
@@ -470,6 +476,10 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         key(
             "b",
             "switch the left side between jobs and branches (open, merge, …)",
+        ),
+        key(
+            "B",
+            "make a branch that works on the selected jobs and groups",
         ),
         key("+ / -", "before a run: jobs at a time (-j)"),
         key(
@@ -1531,11 +1541,20 @@ fn branch_lines(app: &App) -> Vec<Row> {
             ));
             out.push(take(MAIN));
         } else if app.branches.is_empty() {
-            let how = "No branches yet. Copy main to try something, or `fm branch create NAME TARGET...` for a part of it";
+            let how =
+                "No branches yet. Make one for a part of the flow, or copy main to try something.";
             out.push((Line::raw(how), None));
         } else {
             let how = "Select a branch on the left to see it, open it or merge it.";
             out.push((Line::raw(how), None));
+        }
+        if here == MAIN {
+            out.push(blank());
+            out.push(button(
+                "Make a branch for a part of the flow…".into(),
+                Color::Cyan,
+                Effect::ChooseScope,
+            ));
         }
         out.push(copy);
         return out;
@@ -2347,7 +2366,7 @@ pub struct CopyLayout {
     pub cancel: Rect,
 }
 
-const COPY_YES: &str = "[Copy (Enter)]";
+const COPY_YES: &str = "[Make (Enter)]";
 const COPY_CANCEL: &str = "[Cancel (Esc)]";
 
 pub fn copy_layout(app: &App) -> Option<CopyLayout> {
@@ -2366,16 +2385,24 @@ fn draw_copy(f: &mut Frame<'_>, app: &App) {
         return;
     };
     let dim = Style::new().fg(Color::Gray);
+    let (title, about) = match &c.scope {
+        Some(s) => (
+            " Make a branch ".to_string(),
+            format!("Works on: {}", s.join(", ")),
+        ),
+        None => (
+            format!(" Copy {} ", c.from),
+            format!("{} stays as it is.", c.from),
+        ),
+    };
+    let width = usize::from(l.area.width.saturating_sub(4));
     let lines = vec![
         Line::from(vec![
             Span::raw("Name  "),
             Span::styled(format!("{}▏", c.name), press(Color::Yellow)),
         ]),
-        Line::raw(""),
-        Line::styled(
-            format!("{} stays as it is. a-z, 0-9, _ and - only.", c.from),
-            dim,
-        ),
+        Line::styled("      a-z, 0-9, _ and - only", dim),
+        Line::styled(fit_head(&about, width).trim_end().to_string(), dim),
         Line::raw(""),
         Line::from(vec![
             Span::styled(COPY_YES, press(Color::Green)),
@@ -2384,8 +2411,7 @@ fn draw_copy(f: &mut Frame<'_>, app: &App) {
         ]),
     ];
     f.render_widget(Clear, l.area);
-    let blk =
-        block(format!(" Copy {} ", c.from), true).padding(ratatui::widgets::Padding::horizontal(1));
+    let blk = block(title, true).padding(ratatui::widgets::Padding::horizontal(1));
     f.render_widget(Paragraph::new(lines).block(blk), l.area);
 }
 

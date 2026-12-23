@@ -491,7 +491,7 @@ impl GuiApp {
                 if !self.picked.is_empty() {
                     ui.separator();
                     let hint = if self.link.is_some() {
-                        "they are selected in the TUI too: r there runs them"
+                        "they are selected in the TUI too: r there runs them, B makes a branch for them"
                     } else {
                         "open this window from `fm tui` (press g) to run what you select"
                     };

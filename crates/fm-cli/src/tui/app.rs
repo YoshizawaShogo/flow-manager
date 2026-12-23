@@ -146,10 +146,12 @@ impl MergeAsk {
     }
 }
 
-/// ブランチの複製の名前を聞く窓。
+/// 新しいブランチの名前を聞く窓。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyAsk {
     pub from: String,
+    /// 範囲を決めて本体から作るなら、そのジョブやグループ。`None` は `from` の複製。
+    pub scope: Option<Vec<String>>,
     pub name: String,
 }
 
@@ -282,6 +284,13 @@ pub enum Effect {
         from: String,
         name: String,
     },
+    /// 範囲を決めて、本体からブランチを作る。
+    CreateBranch {
+        name: String,
+        scope: Vec<String>,
+    },
+    /// ジョブの一覧に移って、作るブランチの範囲を選んでもらう。
+    ChooseScope,
     /// 別のブランチ(か本体)に移る。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
@@ -992,13 +1001,14 @@ impl App {
             E::MergePreview { into, from, result } => self.merge_previewed(into, from, result),
             E::Copied { name, result } => match result {
                 Ok(()) => {
+                    self.show_left(Left::Branches, &mut fx);
                     self.branch_at.clone_from(&name);
                     self.page_scroll = 0;
                     self.message.set(format!("made {name}; Enter opens it"));
                     fx.push(Effect::LoadBranches);
                 }
                 Err(e) => {
-                    self.message.set("not copied; see notices".into());
+                    self.message.set("no branch was made; see notices".into());
                     self.notify(Level::Error, None, e);
                 }
             },
@@ -1835,6 +1845,7 @@ impl App {
             | Button::ForceRerun
             | Button::StopJob
             | Button::MarkChanged
+            | Button::MakeBranch
             | Button::Accept
                 if self.left == Left::Branches =>
             {
@@ -1905,6 +1916,7 @@ impl App {
                     fx.push(Effect::OpenGui);
                 }
             }
+            Button::MakeBranch => self.ask_create(),
             Button::MarkChanged => match self.acting_on() {
                 on if on.is_empty() => {
                     self.message
@@ -2288,7 +2300,54 @@ impl App {
             .chain((2..).map(|k| format!("{stem}-{k}")))
             .find(|n| !taken.contains(&n.as_str()))
             .unwrap_or_default();
-        self.copy = Some(CopyAsk { from, name });
+        self.copy = Some(CopyAsk {
+            from,
+            scope: None,
+            name,
+        });
+    }
+
+    /// 選んでいるジョブやグループを範囲にして、ブランチを作る窓を出す。
+    fn ask_create(&mut self) {
+        if self.branch.is_some() {
+            self.message
+                .set("branches of a part are made in main; go there first (b)".into());
+            return;
+        }
+        // 作られた子は、それを作る親で表す。
+        let mut scope: Vec<String> = Vec::new();
+        for mut n in self.acting_on() {
+            let up = |n: &str| self.infos.iter().find(|i| i.name == n)?.parent.clone();
+            while let Some(p) = up(&n) {
+                n = p;
+            }
+            if !scope.contains(&n) {
+                scope.push(n);
+            }
+        }
+        let Some(first) = scope.first() else {
+            self.message
+                .set("select the jobs or groups it works on first".into());
+            return;
+        };
+        let stem: String = first
+            .rsplit('.')
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let taken = self.branch_names();
+        let name = std::iter::once(stem.clone())
+            .chain((2..).map(|k| format!("{stem}-{k}")))
+            .find(|n| !taken.contains(&n.as_str()))
+            .unwrap_or_default();
+        self.copy = Some(CopyAsk {
+            from: MAIN.into(),
+            scope: Some(scope),
+            name,
+        });
     }
 
     /// `names`(新しい Flowfile のジョブ)で作り直すと一覧から消える、動いたことのあるジョブ。
@@ -2331,10 +2390,16 @@ impl App {
             self.message.set("cancelled".into());
             return;
         }
-        self.message.set(format!("copying {}…", c.from));
-        fx.push(Effect::CopyBranch {
-            from: c.from,
-            name: c.name,
+        self.message.set(format!("making branch {}…", c.name));
+        fx.push(match c.scope {
+            Some(scope) => Effect::CreateBranch {
+                name: c.name,
+                scope,
+            },
+            None => Effect::CopyBranch {
+                from: c.from,
+                name: c.name,
+            },
         });
     }
 
@@ -3994,6 +4059,41 @@ mod tests {
         assert_eq!(a.shown("rtl.b"), Shown::Unknown);
         a.update(check(&["rtl.a"]));
         assert_eq!(a.shown("rtl.a"), Shown::Changed);
+    }
+
+    #[test]
+    fn a_branch_is_made_for_what_is_selected() {
+        let mut a = app();
+        a.right = Right::Target;
+        a.infos.push(TargetInfo {
+            parent: Some("cpu.alu".into()),
+            ..info("cpu.alu.x", 9, &[])
+        });
+        let infos = a.infos.clone();
+        a.set_infos(infos);
+        a.picked = ["rtl.a".to_string(), "rtl.b".into(), "cpu.alu.x".into()].into();
+        a.update(key(KeyCode::Char('B')));
+        let c = a.copy.clone().unwrap();
+        // グループにまとめ、作られた子は親で表す。
+        assert_eq!(c.scope.unwrap(), ["rtl", "cpu.alu"]);
+        assert_eq!(c.name, "rtl");
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            [Effect::CreateBranch {
+                name: "rtl".into(),
+                scope: vec!["rtl".into(), "cpu.alu".into()]
+            }]
+        );
+        a.update(AppEvent::Copied {
+            name: "rtl".into(),
+            result: Ok(()),
+        });
+        assert_eq!((a.left, a.branch_at.as_str()), (Left::Branches, "rtl"));
+        // ブランチの中では作らない。
+        a.show_left(Left::Jobs, &mut Vec::new());
+        a.branch = Some("dev".into());
+        a.update(key(KeyCode::Char('B')));
+        assert!(a.copy.is_none());
     }
 
     #[test]
