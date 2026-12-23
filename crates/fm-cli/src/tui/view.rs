@@ -24,8 +24,8 @@ use super::app::{App, Focus, Level, Open, Pick, Right, Shown};
 
 pub const MIN_LEFT: u16 = 24;
 pub const MIN_RIGHT: u16 = 20;
-/// ボタンの列の、左端の余白。
-const BAR_START: u16 = 1;
+/// ボタンの列の左端にある状態表示の幅。
+const BAR_STATE_WIDTH: u16 = 11;
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 /// コマンド(右ペインのタブとは別)。よく使うものは下の列に並べ、残りは More のメニューに入れる。
@@ -202,20 +202,13 @@ pub struct Areas {
     pub tabs: Rect,
     pub right: Rect,
     pub bar: Rect,
-    /// 一番下の行: 動いているジョブの数と知らせ。
-    pub status: Rect,
     /// 左右の境界の列(ドラッグで幅を変える)。
     pub divider: u16,
 }
 
 pub fn areas(app: &App) -> Areas {
     let area = Rect::new(0, 0, app.size.0, app.size.1);
-    let [main, bar, status] = Layout::vertical([
-        Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let [main, bar] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let left_w = app.left_width.clamp(
         MIN_LEFT.min(main.width),
         main.width
@@ -239,14 +232,13 @@ pub fn areas(app: &App) -> Areas {
         tabs,
         right,
         bar,
-        status,
         divider: left.x + left.width.saturating_sub(1),
     }
 }
 
 /// ボタンの列の、`x` の位置にあるボタン。
 pub fn button_at(app: &App, x: u16) -> Option<Button> {
-    let mut pos = BAR_START;
+    let mut pos = BAR_STATE_WIDTH;
     for b in Button::BAR {
         let w = button_width(b);
         if x >= pos && x < pos + w {
@@ -462,6 +454,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         key("← → Enter", "fold / unfold a group"),
         key("Tab", "switch between jobs and notices"),
         key("[ ]  wheel", "scroll the right pane"),
+        key("drag", "the line between the panes changes their width"),
         key("Ctrl-O", "leave the right pane (stop typing / editing)"),
     ]
 }
@@ -533,8 +526,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     draw_notices(f, app, a.notices);
     draw_tabs(f, app, a.tabs);
     draw_right(f, app, a.right);
-    draw_bar(f, a.bar);
-    draw_status(f, app, a.status);
+    draw_bar(f, app, a.bar);
     if app.menu {
         draw_menu(f, app);
     }
@@ -571,7 +563,7 @@ pub fn menu_area(app: &App) -> Rect {
     let h = u16::try_from(menu_rows().len() + 2)
         .unwrap_or(u16::MAX)
         .min(a.bar.y);
-    let mut x = BAR_START;
+    let mut x = BAR_STATE_WIDTH;
     for b in Button::BAR {
         if b == Button::More {
             break;
@@ -1692,8 +1684,15 @@ fn namespace_lines(app: &App, name: &str) -> Vec<Line<'static>> {
     out
 }
 
-fn draw_bar(f: &mut Frame<'_>, area: Rect) {
-    let mut spans = vec![Span::raw(" ".repeat(usize::from(BAR_START)))];
+fn draw_bar(f: &mut Frame<'_>, app: &App, area: Rect) {
+    let state = if app.running {
+        Span::styled(" ● running ", Style::new().fg(Color::Blue))
+    } else if app.live {
+        Span::styled(" ● session ", Style::new().fg(Color::Blue))
+    } else {
+        Span::styled(" idle      ", Style::new().fg(Color::DarkGray))
+    };
+    let mut spans = vec![state];
     for b in Button::BAR {
         let style = Style::new().bg(Color::DarkGray).fg(Color::White);
         spans.push(Span::styled(
@@ -1702,27 +1701,11 @@ fn draw_bar(f: &mut Frame<'_>, area: Rect) {
         ));
         spans.push(Span::raw(" "));
     }
+    spans.push(Span::styled(
+        format!(" {}", app.message.shown()),
+        Style::new().fg(Color::Gray),
+    ));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn draw_status(f: &mut Frame<'_>, app: &App, area: Rect) {
-    let n = app
-        .status
-        .values()
-        .filter(|s| **s == JobStatus::Running)
-        .count();
-    let state = match (app.running, n) {
-        (false, _) => Span::styled(" no job is running", Style::new().fg(Color::DarkGray)),
-        (true, 0) => Span::styled(" ● running", Style::new().fg(Color::Blue)),
-        (true, 1) => Span::styled(" ● 1 job running", Style::new().fg(Color::Blue)),
-        (true, n) => Span::styled(format!(" ● {n} jobs running"), Style::new().fg(Color::Blue)),
-    };
-    let line = Line::from(vec![
-        state,
-        Span::styled(" │ ", Style::new().fg(Color::DarkGray)),
-        Span::raw(app.message.shown().to_string()),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
 }
 
 /// 実行の確認の窓: 何が動くか(報告)・設定・押すところの 3 つに分ける。
@@ -2266,7 +2249,6 @@ mod tests {
             "Password:",
             "Run (r)",
             "Quit (q)",
-            "no job is running │",
             "Console (c)",
             "⌨",
         ] {
