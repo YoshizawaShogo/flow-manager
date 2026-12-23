@@ -1199,6 +1199,8 @@ fn a_copied_branch_is_tried_and_merged_without_asking() {
     );
     assert_eq!(merge::status(&main.ws, "try"), Status::None);
     assert!(!dir("try").join(".fm/request.json").exists());
+    // 開いているほかの画面が気づけるように、取り込んだ側に印が残る。
+    assert_eq!(merge::read_mark(&main.ws).unwrap().from, "try");
     assert!(!history::runs(&main.ws).is_empty());
 }
 

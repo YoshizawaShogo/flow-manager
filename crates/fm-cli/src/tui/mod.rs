@@ -40,6 +40,8 @@ use crate::commands::{Ctx, report_diags};
 const TICK: Duration = Duration::from_millis(250);
 /// 知らせを書いている間に描き直す間隔。
 const TYPING: Duration = Duration::from_millis(24);
+/// ほかの画面での取り込みに気づくために、印のファイル(1 つだけ)を見る間隔。
+const LOOK: Duration = Duration::from_secs(2);
 /// 起動時に結果を読む過去の実行の数。
 const HISTORY_DEPTH: usize = 30;
 /// イベントをまとめて処理する上限の時間(出力が大量に流れても描画と操作を止めない)。
@@ -140,6 +142,7 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     if let Some(w) = start.left {
         app.left_width = w;
     }
+    app.seen_merge = fm_engine::merge::read_mark(&ws);
     let stale = fm_engine::stale_reasons(&ws, &graph);
     if !stale.is_empty() {
         let text = format!("{}; press R to reload it", stale.join(", "));
@@ -216,6 +219,7 @@ fn event_loop(
             execute_effect(e, app, tx, ws, &mut link);
         }
     }
+    let mut looked = Instant::now();
     if how.next.is_none()
         && !how.stay
         && app.branch.is_none()
@@ -224,6 +228,10 @@ fn event_loop(
         let _ = tx.send(AppEvent::Restore(name));
     }
     loop {
+        if looked.elapsed() > LOOK {
+            looked = Instant::now();
+            app.notice_merge(fm_engine::merge::read_mark(ws));
+        }
         // 知らせを書いている間は、何も起きなくても描き進める。
         let typing = app.message.is_typing();
         draw(terminal, app)?;
@@ -950,6 +958,8 @@ c=; diff --color=always /dev/null /dev/null 2>/dev/null && c=--color=always
 ///
 /// 存在しない入力は、このあと必ず行う `check_outdated` で分かる。
 fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
+    app.seen_merge = fm_engine::merge::read_mark(ws);
+    app.notice_merge(app.seen_merge.clone());
     match fm_engine::compile(ws) {
         Ok(c) => {
             apply_graph(app, &c.graph);

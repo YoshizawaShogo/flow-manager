@@ -100,6 +100,8 @@ pub enum About {
     Paths,
     /// Flowfile の誤りと指摘。
     Flowfile,
+    /// ほかの画面での取り込みで、ここの表示が古くなったこと。
+    Merged,
 }
 
 /// 実行の確認(TUI の中で出す)。
@@ -357,6 +359,8 @@ pub struct App {
     pub health: BTreeMap<String, fm_engine::health::Health>,
     /// 自分が本体に書けるか。
     pub main_writable: bool,
+    /// 読み直したときまでに済んでいた、最後の取り込み。
+    pub seen_merge: Option<fm_engine::merge::Mark>,
     /// 本体に書き込める人(マージを受けられる人)。
     pub main_writers: fm_engine::who::Writers,
     pub left: Left,
@@ -422,6 +426,7 @@ impl App {
             focus: Focus::Tree,
             right: Right::Console,
             main_writable: true,
+            seen_merge: None,
             main_writers: fm_engine::who::Writers::default(),
             health: BTreeMap::new(),
             left: Left::Jobs,
@@ -948,6 +953,21 @@ impl App {
             fx.push(e);
         }
         fx
+    }
+
+    /// ほかの人や端末が、開いている所に取り込んだなら知らせる。画面は勝手に変えない。
+    pub fn notice_merge(&mut self, now: Option<fm_engine::merge::Mark>) {
+        let found = match now {
+            Some(m) if self.seen_merge.as_ref() != Some(&m) => {
+                let text = format!("{} merged {} here; press R to see it", m.by, m.from);
+                vec![(Level::Warning, None, text)]
+            }
+            _ => Vec::new(),
+        };
+        if self.set_findings(About::Merged, found) {
+            self.message
+                .set("this is not the latest any more; see notices".into());
+        }
     }
 
     fn gui_message(&mut self, m: Link, fx: &mut Vec<Effect>) {
@@ -3563,6 +3583,32 @@ mod tests {
         assert!(a.confirm.is_some());
         a.confirm = None;
         assert!(a.update(ctrl('r')).is_empty());
+    }
+
+    #[test]
+    fn a_merge_by_someone_else_is_told_until_reloaded() {
+        let mark = |at_ms| {
+            Some(fm_engine::merge::Mark {
+                at_ms,
+                from: "dev".into(),
+                by: "alice".into(),
+            })
+        };
+        let mut a = app();
+        a.seen_merge = mark(1);
+        a.notice_merge(mark(1));
+        assert!(a.notices.is_empty());
+        a.notice_merge(mark(2));
+        a.notice_merge(mark(2));
+        assert_eq!(a.notices.len(), 1);
+        assert_eq!(
+            a.notices[0].text,
+            "alice merged dev here; press R to see it"
+        );
+        // 読み直したら消える。
+        a.seen_merge = mark(2);
+        a.notice_merge(mark(2));
+        assert!(a.notices.is_empty());
     }
 
     #[test]

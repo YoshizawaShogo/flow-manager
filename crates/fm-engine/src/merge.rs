@@ -231,6 +231,32 @@ pub fn changes(ws: &Workspace, name: &str) -> anyhow::Result<Vec<Change>> {
     ))
 }
 
+/// 最後に取り込んだときの印。開いているほかの画面が、古くなったことを知るために見る。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub at_ms: u64,
+    pub from: String,
+    /// 取り込んだ人。
+    pub by: String,
+}
+
+pub fn read_mark(ws: &Workspace) -> Option<Mark> {
+    let text = fs::read_to_string(ws.fm_dir().join("merged.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 印を付ける(付けられなくても取り込みは済んでいるので、失敗は無視する)。
+fn leave_mark(ws: &Workspace, from: &str) {
+    let m = Mark {
+        at_ms: now_ms(),
+        from: from.to_string(),
+        by: crate::who::user_name(rustix::process::getuid().as_raw()),
+    };
+    if let Ok(text) = serde_json::to_string(&m) {
+        let _ = fs::write(ws.fm_dir().join("merged.json"), text);
+    }
+}
+
 /// 両方で変わったファイルをどうするか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnConflict {
@@ -443,6 +469,7 @@ pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Mer
     )?;
     let merged = apply(ws, &dir, &list, &meta.targets, on)?;
     import_runs(ws, &dir, &meta.name)?;
+    leave_mark(ws, name);
     // 依頼が来ていたなら、済んだことを伝える。
     if let Some(req) = read_request(ws, name) {
         decide(ws, name, &req, true)?;
@@ -616,6 +643,7 @@ pub fn pull(
         }
     }
     branch::write_meta(&ws.root, &me)?;
+    leave_mark(ws, from);
     Ok(merged)
 }
 
