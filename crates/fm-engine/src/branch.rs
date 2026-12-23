@@ -98,6 +98,15 @@ pub fn read_meta(root: &Path) -> Option<BranchMeta> {
     serde_json::from_str(&text).ok()
 }
 
+/// ブランチの説明を書く(途中で落ちても壊れないように、書き終えてから差し替える)。
+pub fn write_meta(root: &Path, meta: &BranchMeta) -> anyhow::Result<()> {
+    let path = meta_path(root);
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(meta)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 /// 実行の対象。ブランチの中で何も指定しなければ、ブランチのスコープ全体。
 pub fn default_targets(ws: &Workspace, targets: &[String]) -> Vec<String> {
     match current(ws) {
@@ -211,7 +220,7 @@ pub fn create(
         base,
         added,
     };
-    fs::write(meta_path(&dir), serde_json::to_string_pretty(&meta)?)?;
+    write_meta(&dir, &meta)?;
     Ok(meta)
 }
 

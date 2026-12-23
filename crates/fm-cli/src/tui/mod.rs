@@ -276,15 +276,35 @@ fn execute_effect(
                     app.notify(
                         Level::Info,
                         None,
-                        format!(
-                            "merged branch {name}: {} file(s); {} job(s) up to date without rerunning",
-                            m.files,
-                            m.kept.len()
-                        ),
+                        crate::commands::merge::summary(&name, &m),
                     );
                     execute_effect(Effect::Reload, app, tx, ws, link);
                 }
                 Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
+            }
+            app.branches = load_branches(ws);
+        }
+        Effect::MergeFrom(from) => {
+            match fm_engine::merge::pull(ws, &from, &[], fm_engine::merge::OnConflict::Refuse) {
+                Ok(m) => {
+                    app.notify(
+                        Level::Info,
+                        None,
+                        crate::commands::merge::summary(&from, &m),
+                    );
+                    execute_effect(Effect::Reload, app, tx, ws, link);
+                }
+                Err(e) => {
+                    app.message = Some("not merged; see notices".into());
+                    app.notify(
+                        Level::Error,
+                        None,
+                        format!(
+                            "fm merge from {from}: {}",
+                            format!("{e:#}").replace('\n', "; ")
+                        ),
+                    );
+                }
             }
             app.branches = load_branches(ws);
         }
@@ -296,22 +316,11 @@ fn execute_effect(
             app.branches = load_branches(ws);
         }
         Effect::Reload => {
-            match fm_engine::load_or_compile(ws) {
-                Ok((g, _)) => {
-                    apply_graph(app, &g);
-                    app.message = Some("reloaded".into());
-                }
-                Err(diags) => {
-                    let text = diags
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    app.notify(Level::Error, None, format!("fm build failed: {text}"));
-                    app.message = Some("the Flowfile has errors; see notices".into());
-                    return false;
-                }
+            // Flowfile が変わっているかもしれないので、`fm build` からやり直す。
+            if !rebuild(app, ws, "reload") {
+                return false;
             }
+            app.message = Some("reloaded".into());
             if let Ok(ps) = fm_lang::params::collect(&ws.root) {
                 app.params = ps;
             }

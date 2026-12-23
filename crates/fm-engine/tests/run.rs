@@ -1020,3 +1020,104 @@ fn a_pool_is_shared_by_runs_at_the_same_time() {
     assert!(a.0 && b.0, "{a:?} {b:?}");
     assert_eq!(read(&env, "bad.log"), "", "both held the only slot");
 }
+
+#[test]
+fn branches_take_in_main_and_each_other() {
+    use fm_engine::merge::{self, OnConflict};
+    let job = |n: &str| {
+        format!(
+            "Target {n}\n    Input\n        s = {n}.src\n        c = common.txt\n    Output\n        o = out/{n}\n    Run\n        cat ${{s}} ${{c}} > ${{o}}\n"
+        )
+    };
+    let main = setup(&format!("{}{}", job("a"), job("b")));
+    for f in ["a.src", "b.src", "common.txt", "note.txt"] {
+        write(&main, f, "v1\n");
+    }
+    assert!(run(&main, &[]).0);
+    let make = |name: &str, scope: &str| {
+        let graph = compile(&main.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+        let state = StateDb::open(&main.ws.state_dir()).unwrap();
+        fm_engine::branch::create(&main.ws, &graph, &state, name, &[scope.into()]).unwrap();
+        let dir = fm_engine::branch::branch_dir(&main.ws, name);
+        // `fm switch` は本体をここに重ねて見せる。試験では symlink で代える。
+        std::fs::remove_dir(dir.join(".fm/main")).unwrap();
+        std::os::unix::fs::symlink(&main.ws.root, dir.join(".fm/main")).unwrap();
+        Env {
+            _dir: tempfile::tempdir().unwrap(),
+            ws: Workspace::find(&dir, None).unwrap(),
+        }
+    };
+    let paths = |c: Vec<merge::Change>| c.into_iter().map(|c| c.path).collect::<Vec<_>>();
+
+    // sub1 を作った後に本体が進み、その本体から sub2 を作る。
+    let sub1 = make("sub1", "a");
+    write(&sub1, "a.src", "sub1\n");
+    assert!(run(&sub1, &[]).0);
+    write(&main, "common.txt", "main v2\n");
+    write(&main, "note.txt", "main v2\n");
+    assert!(run(&main, &[]).0);
+    let sub2 = make("sub2", "b");
+    write(&sub2, "b.src", "sub2\n");
+    assert!(run(&sub2, &[]).0);
+
+    // 本体から一部だけ取り込む。残りは後でも取り込める。
+    let m = merge::pull(&sub1.ws, "main", &["note.txt".into()], OnConflict::Refuse).unwrap();
+    assert_eq!(m.files, 1);
+    assert_eq!(read(&sub1, "common.txt"), "v1\n");
+    assert!(merge::pull(&sub1.ws, "main", &["nope".into()], OnConflict::Refuse).is_err());
+    // 残り。両方で作り直した out/a は衝突にせず、sub1 のものを残す。
+    let list = merge::incoming(&sub1.ws, "main", &[]).unwrap();
+    assert!(
+        list.iter()
+            .any(|c| c.path == "out/a" && c.rebuilt && !c.conflict)
+    );
+    let m = merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap();
+    assert_eq!(m.kept, ["b"], "main's result for b comes along");
+    assert_eq!(read(&sub1, "common.txt"), "main v2\n");
+    assert_eq!(read(&sub1, "out/a"), "sub1\nv1\n");
+    // 本体から来た変更は、sub1 での変更にならない。
+    assert_eq!(
+        paths(merge::changes(&main.ws, "sub1").unwrap()),
+        ["a.src", "out/a"]
+    );
+
+    // sub2 を合わせると、b も sub1 で動かせるようになり、sub2 での結果をそのまま使う。
+    let m = merge::pull(&sub1.ws, "sub2", &[], OnConflict::Refuse).unwrap();
+    assert_eq!(
+        (m.added_scope, m.kept),
+        (vec!["b".into()], vec!["b".into()])
+    );
+    let (ok, r) = run(&sub1, &[]);
+    assert!(ok, "{r:?}");
+    assert_eq!(status_of(&r, "a"), JobStatus::Ok, "common.txt changed");
+    assert_eq!(status_of(&r, "b"), JobStatus::UpToDate);
+    assert_eq!(read(&sub1, "out/a"), "sub1\nmain v2\n");
+    assert_eq!(read(&sub1, "out/b"), "sub2\nmain v2\n");
+    // 本体に戻すと、両方の変更が行く。
+    assert_eq!(
+        paths(merge::changes(&main.ws, "sub1").unwrap()),
+        ["a.src", "b.src", "out/a", "out/b"]
+    );
+
+    // 両方で変えたソースは衝突。自分のものを残すと決めれば、本体に戻すときはもう衝突しない。
+    write(&main, "a.src", "main edit\n");
+    let err = merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap_err();
+    assert!(err.to_string().contains("a.src"), "{err}");
+    let m = merge::pull(&sub1.ws, "main", &[], OnConflict::Mine).unwrap();
+    assert_eq!(m.mine, ["a.src"]);
+    assert_eq!(read(&sub1, "a.src"), "sub1\n");
+    assert!(
+        merge::changes(&main.ws, "sub1")
+            .unwrap()
+            .iter()
+            .all(|c| !c.conflict)
+    );
+    // 使っているジョブが動いている間は、取り込まない。
+    write(&main, "common.txt", "main v3\n");
+    let lock = fm_engine::lock::JobLock::try_acquire(&sub1.ws, "a", "run X").unwrap();
+    let err = merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap_err();
+    assert!(err.to_string().contains("running in run X"), "{err}");
+    drop(lock);
+    merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap();
+    assert_eq!(read(&sub1, "common.txt"), "main v3\n");
+}

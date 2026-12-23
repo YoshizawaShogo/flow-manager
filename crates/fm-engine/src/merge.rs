@@ -11,20 +11,29 @@
 //! - 今の本体が base のまま → ブランチの変更を取り込める
 //! - それ以外(両方が別々に変えた) → 衝突
 //!
+//! ジョブの出力が両方で変わっているのは衝突にしない。取り込む側のものを残し、入力が変わっていれば
+//! 作り直す(`--overwrite` なら、入力とそろえて相手のものを採る)。
+//!
+//! 同じ比べ方で、ブランチの中へも取り込める(`pull`)。本体から取り込むと、そのファイルの「作ったときの
+//! 状態」を今の本体に合わせる(後で本体に戻すときに、本体から来た変更を送り返さないように)。別の
+//! ブランチから取り込んだものは、このブランチでの変更として扱い、スコープも合わせる。
+//!
 //! スコープのジョブが宣言していないファイルの変更には「スコープの外」と印を付ける(取り込むかは
 //! 本体の側が決める)。取り込むときは、ブランチでの実行の履歴(ログ)と、スコープのジョブの記録も
 //! 運ぶ。記録は、その入出力が取り込んだ後の本体と全部一致するものだけ(本体で作り直さずに最新に
 //! なる)。一致しなければ、本体で作り直す。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use fm_graph::Graph;
 use serde::{Deserialize, Serialize};
 
 use crate::branch::{self, BranchMeta};
 use crate::hash::{HashCache, now_ms};
-use crate::state::StateDb;
+use crate::lock::{JobLock, TryLock};
+use crate::state::{Record, StateDb};
 use crate::workspace::Workspace;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +68,8 @@ pub struct Change {
     pub conflict: bool,
     /// スコープのジョブが宣言していないファイル(取り込むかは慎重に)。
     pub outside_scope: bool,
+    /// 両方で作り直されたジョブの出力(衝突ではない。取り込む側のものを残して、必要なら作り直す)。
+    pub rebuilt: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +124,8 @@ pub fn status(ws: &Workspace, name: &str) -> Status {
     }
 }
 
-/// ブランチの中のファイル(`.fm` を除く)。
-fn branch_files(dir: &Path) -> BTreeSet<String> {
+/// `dir` の中のファイル(`.fm` を除く)。
+fn files_in(dir: &Path) -> BTreeSet<String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -140,73 +151,213 @@ fn branch_files(dir: &Path) -> BTreeSet<String> {
     out
 }
 
+/// 中間表現(ブランチの中でも、隠さずに全部)。
+fn full_graph(root: &Path) -> Option<Graph> {
+    let text = fs::read_to_string(root.join(".fm").join("graph")).ok()?;
+    Graph::from_text(&text).ok()
+}
+
+fn stat(p: &Path) -> Option<(i64, u64)> {
+    match crate::hash::stat(p) {
+        Ok(Some((m, sz, false))) => Some((m, sz)),
+        _ => None,
+    }
+}
+
+/// `src` で `base` から変わったファイルのうち、`dst` と中身が違うもの。
+fn diff(
+    src: &Path,
+    dst: &Path,
+    base: &BTreeMap<String, (i64, u64)>,
+    graph: Option<&Graph>,
+    scope: &BTreeSet<String>,
+) -> Vec<Change> {
+    let targets = || graph.iter().flat_map(|g| g.targets.iter());
+    let scope_files: BTreeSet<&str> = targets()
+        .filter(|t| scope.contains(&t.name))
+        .flat_map(|t| t.input_paths().chain(t.output_paths()))
+        .collect();
+    let outputs: BTreeSet<&str> = targets().flat_map(|t| t.output_paths()).collect();
+    // 相手は他人のものかもしれないので、読むだけにする(ロックも作らない)。
+    let cache = HashCache::new(Vec::new());
+    let same_content = |a: &Path, b: &Path| match (cache.sig(a), cache.sig(b)) {
+        (Ok(Some(x)), Ok(Some(y))) => x.hash == y.hash,
+        (Ok(None), Ok(None)) => true,
+        _ => false,
+    };
+    let mut paths = files_in(src);
+    paths.extend(base.keys().cloned());
+    let mut out = Vec::new();
+    for path in paths {
+        let was = base.get(&path).copied();
+        let (theirs, ours) = (src.join(&path), dst.join(&path));
+        let now = stat(&theirs);
+        if now == was || same_content(&theirs, &ours) {
+            continue;
+        }
+        let both = stat(&ours) != was;
+        let output = outputs.contains(path.as_str());
+        out.push(Change {
+            conflict: both && !output,
+            rebuilt: both && output,
+            outside_scope: !scope_files.contains(path.as_str()),
+            kind: match (was, now) {
+                (None, _) => ChangeKind::Added,
+                (Some(_), None) => ChangeKind::Deleted,
+                (Some(_), Some(_)) => ChangeKind::Modified,
+            },
+            path,
+        });
+    }
+    out
+}
+
 /// ブランチの変更(本体と比べて)。
 pub fn changes(ws: &Workspace, name: &str) -> anyhow::Result<Vec<Change>> {
     let dir = branch::branch_dir(ws, name);
     let Some(meta) = branch::read_meta(&dir) else {
         anyhow::bail!("no branch named {name}");
     };
-    // スコープのジョブが宣言している入出力(ブランチの中間表現から。なければ本体の)。
-    let graph = std::fs::read_to_string(dir.join(".fm").join("graph"))
-        .ok()
-        .and_then(|t| fm_graph::Graph::from_text(&t).ok())
-        .or_else(|| crate::workspace::load_graph(ws).ok().flatten());
-    let scope_files: BTreeSet<String> = graph
-        .iter()
-        .flat_map(|g| g.targets.iter())
-        .filter(|t| meta.targets.contains(&t.name))
-        .flat_map(|t| t.inputs.iter().chain(&t.outputs).map(|(_, p)| p.clone()))
-        .collect();
-    // ブランチは他人のものかもしれないので、読むだけにする(ロックも作らない)。
-    let cache = HashCache::new(Vec::new());
-    let stat = |p: &Path| match crate::hash::stat(p) {
-        Ok(Some((m, sz, false))) => Some((m, sz)),
-        _ => None,
-    };
-    let same_content = |a: &Path, b: &Path| match (cache.sig(a), cache.sig(b)) {
-        (Ok(Some(x)), Ok(Some(y))) => x.hash == y.hash,
-        (Ok(None), Ok(None)) => true,
-        _ => false,
-    };
-    let mut paths = branch_files(&dir);
-    paths.extend(meta.base.keys().cloned());
-    let mut out = Vec::new();
-    for path in paths {
-        let base = meta.base.get(&path).copied();
-        let (theirs_path, ours_path) = (dir.join(&path), ws.root.join(&path));
-        let theirs = stat(&theirs_path);
-        if theirs == base {
-            // ブランチでは変えていない。
-            continue;
-        }
-        if same_content(&theirs_path, &ours_path) {
-            // 本体がすでに同じ中身。
-            continue;
-        }
-        let kind = match (&base, &theirs) {
-            (None, _) => ChangeKind::Added,
-            (Some(_), None) => ChangeKind::Deleted,
-            (Some(_), Some(_)) => ChangeKind::Modified,
-        };
-        out.push(Change {
-            conflict: stat(&ours_path) != base,
-            outside_scope: !scope_files.contains(&path),
-            path,
-            kind,
-        });
-    }
-    Ok(out)
+    let graph = full_graph(&dir).or_else(|| full_graph(&ws.root));
+    Ok(diff(
+        &dir,
+        &ws.root,
+        &meta.base,
+        graph.as_ref(),
+        &meta.targets,
+    ))
+}
+
+/// 両方で変わったファイルをどうするか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnConflict {
+    /// 何もせずに失敗する。
+    #[default]
+    Refuse,
+    /// 相手のものを採る。
+    Theirs,
+    /// 自分のものを残す(ほかは取り込む)。
+    Mine,
 }
 
 /// 取り込んだ結果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Merged {
     pub files: usize,
-    /// 記録を引き継いだ(本体で作り直さずに最新になる)ジョブ。
+    /// 記録を引き継いだ(作り直さずに最新になる)ジョブ。
     pub kept: Vec<String>,
+    /// 衝突したが、自分のものを残したファイル。
+    pub mine: Vec<String>,
+    /// 新しくスコープに入ったターゲット(別のブランチから取り込んだとき)。
+    pub added_scope: Vec<String>,
+    /// 取り込んだ後の `fm build` が失敗したなら、その理由。
+    pub build_error: Option<String>,
 }
 
-/// 取り込む。衝突があれば、`overwrite` でないかぎり何もせずに失敗する。
+/// 変更をファイルに反映し、記録を運び、`fm build` をやり直す。
+fn apply(
+    ws: &Workspace,
+    src: &Path,
+    list: &[Change],
+    jobs: &BTreeSet<String>,
+    on: OnConflict,
+) -> anyhow::Result<Merged> {
+    let conflicts: Vec<String> = list
+        .iter()
+        .filter(|c| c.conflict)
+        .map(|c| c.path.clone())
+        .collect();
+    let take = |c: &&Change| on == OnConflict::Theirs || !(c.conflict || c.rebuilt);
+    let taken: Vec<&Change> = list.iter().filter(take).collect();
+    // 書き換えるファイルを使うジョブが動いている間は、取り込まない。
+    let touched: BTreeSet<&str> = taken.iter().map(|c| c.path.as_str()).collect();
+    let mut locks = Vec::new();
+    for t in full_graph(&ws.root).iter().flat_map(|g| g.targets.iter()) {
+        if t.input_paths()
+            .chain(t.output_paths())
+            .any(|p| touched.contains(p))
+        {
+            match JobLock::try_acquire(ws, &t.name, "fm merge")? {
+                TryLock::Acquired(l) => locks.push(l),
+                TryLock::Held(by) => {
+                    anyhow::bail!(
+                        "{} uses files this merge changes and is running in {by}; try again when it is done",
+                        t.name
+                    )
+                }
+            }
+        }
+    }
+    for c in &taken {
+        let dst = ws.root.join(&c.path);
+        match c.kind {
+            ChangeKind::Deleted => {
+                let _ = fs::remove_file(&dst);
+            }
+            ChangeKind::Added | ChangeKind::Modified => {
+                branch::copy_path(&src.join(&c.path), &dst)?;
+            }
+        }
+    }
+    // ジョブの記録を、取り込んだ後の中身と一致するものだけ引き継ぐ。
+    let records = crate::state::read_records(&src.join(".fm"));
+    let mut state = StateDb::open(&ws.state_dir())?;
+    let cache = HashCache::new(Vec::new());
+    let matches = |rec: &Record| {
+        rec.inputs.iter().chain(&rec.outputs).all(|(p, sig)| {
+            cache
+                .sig(&ws.abs(p))
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.hash == sig.hash)
+        })
+    };
+    let mut kept = Vec::new();
+    for t in jobs {
+        if let Some(rec) = records.get(t)
+            && matches(rec)
+            && state.get(t) != Some(rec)
+        {
+            state.put(t, rec.clone())?;
+            kept.push(t.clone());
+        }
+    }
+    drop(locks);
+    // Flowfile や、glob に当たるファイルが変わったかもしれない。
+    let build_error = crate::workspace::compile(ws).err().map(|d| {
+        d.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    Ok(Merged {
+        files: taken.len(),
+        kept,
+        mine: if on == OnConflict::Mine {
+            conflicts
+        } else {
+            Vec::new()
+        },
+        added_scope: Vec::new(),
+        build_error,
+    })
+}
+
+fn refuse_conflicts(list: &[Change], on: OnConflict, how: &str) -> anyhow::Result<()> {
+    let c: Vec<&str> = list
+        .iter()
+        .filter(|c| c.conflict)
+        .map(|c| c.path.as_str())
+        .collect();
+    anyhow::ensure!(
+        c.is_empty() || on != OnConflict::Refuse,
+        "both sides changed: {}\n{how}",
+        c.join(", ")
+    );
+    Ok(())
+}
+
+/// 本体で、ブランチの変更を取り込む。衝突があれば、`overwrite` でないかぎり何もせずに失敗する。
 pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Merged> {
     anyhow::ensure!(
         branch::current(ws).is_none(),
@@ -218,64 +369,185 @@ pub fn accept(ws: &Workspace, name: &str, overwrite: bool) -> anyhow::Result<Mer
     let dir = branch::branch_dir(ws, name);
     let meta = branch::read_meta(&dir).expect("checked by read_request");
     let list = changes(ws, name)?;
-    let conflicts: Vec<&str> = list
-        .iter()
-        .filter(|c| c.conflict)
-        .map(|c| c.path.as_str())
-        .collect();
-    anyhow::ensure!(
-        conflicts.is_empty() || overwrite,
-        "these files also changed in the main work directory: {}\n\
-         look at them, then accept with --overwrite to take the branch's version",
-        conflicts.join(", ")
-    );
-    for c in &list {
-        let dst = ws.root.join(&c.path);
-        match c.kind {
-            ChangeKind::Deleted => {
-                let _ = fs::remove_file(&dst);
-            }
-            ChangeKind::Added | ChangeKind::Modified => {
-                branch::copy_path(&dir.join(&c.path), &dst)?;
-            }
-        }
-    }
-    // スコープのジョブの記録を、本体の中身と一致するものだけ引き継ぐ。
-    let branch_records = crate::state::read_records(&dir.join(".fm"));
-    let mut main_state = StateDb::open(&ws.state_dir())?;
-    let cache = HashCache::new(Vec::new());
-    let mut kept = Vec::new();
-    for t in &meta.targets {
-        let Some(rec) = branch_records.get(t) else {
-            continue;
-        };
-        let matches = rec.inputs.iter().chain(&rec.outputs).all(|(p, sig)| {
-            cache
-                .sig(&ws.abs(p))
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.hash == sig.hash)
-        });
-        if matches {
-            main_state.put(t, rec.clone())?;
-            kept.push(t.clone());
-        }
-    }
-    import_runs(ws, &dir, &meta)?;
+    let on = if overwrite {
+        OnConflict::Theirs
+    } else {
+        OnConflict::Refuse
+    };
+    refuse_conflicts(
+        &list,
+        on,
+        "look at them, then accept with --overwrite to take the branch's version",
+    )?;
+    let merged = apply(ws, &dir, &list, &meta.targets, on)?;
+    import_runs(ws, &dir, &meta.name)?;
     decide(ws, name, &req, true)?;
-    Ok(Merged {
-        files: list.len(),
-        kept,
-    })
+    Ok(merged)
 }
 
-/// ブランチで行った実行の履歴(ジョブの結果とログ)を、本体の履歴に運ぶ
+/// ブランチの中へ取り込む相手。
+struct Source {
+    root: PathBuf,
+    /// 別のブランチなら、その説明(`None` は本体)。
+    branch: Option<BranchMeta>,
+}
+
+fn source(ws: &Workspace, from: &str) -> anyhow::Result<(BranchMeta, Source)> {
+    let Some(me) = branch::current(ws) else {
+        anyhow::bail!(
+            "merge into a branch from inside it (`fm switch NAME`); in the main work directory, use `fm merge accept`"
+        );
+    };
+    anyhow::ensure!(from != me.name, "this is branch {from} itself");
+    let src = if from == "main" {
+        Source {
+            root: branch::main_root(ws),
+            branch: None,
+        }
+    } else {
+        let root = branch::branch_dir(ws, from);
+        let Some(b) = branch::read_meta(&root) else {
+            anyhow::bail!("no branch named {from}; see `fm branch`");
+        };
+        Source {
+            root,
+            branch: Some(b),
+        }
+    };
+    // 本体が見えていないと、全部が「消えた」ように見えてしまう。
+    anyhow::ensure!(
+        src.root.join(crate::workspace::FLOWFILE).is_file(),
+        "cannot see {from} from here; enter the branch again with `fm switch {}`",
+        me.name
+    );
+    Ok((me, src))
+}
+
+/// `only`(ジョブ・namespace・パス)で選んだファイル。何も指定しなければ `None`(全部)。
+fn selection(
+    src: &Path,
+    graph: Option<&Graph>,
+    base: &BTreeMap<String, (i64, u64)>,
+    only: &[String],
+) -> anyhow::Result<Option<BTreeSet<String>>> {
+    if only.is_empty() {
+        return Ok(None);
+    }
+    let at = Workspace {
+        root: src.to_path_buf(),
+        variant: None,
+    };
+    let mut all = files_in(src);
+    all.extend(base.keys().cloned());
+    let mut wanted = BTreeSet::new();
+    for o in only {
+        let before = wanted.len();
+        let mut known = false;
+        if let Some(g) = graph
+            && let Ok(ts) = branch::scope_targets(g, std::slice::from_ref(o))
+        {
+            known = true;
+            for t in ts.iter().filter_map(|n| g.target(n)) {
+                wanted.extend(crate::state::input_files(&at, t));
+                wanted.extend(t.output_paths().map(String::from));
+            }
+        }
+        let dir = o.trim_end_matches('/');
+        wanted.extend(
+            all.iter()
+                .filter(|p| *p == dir || p.starts_with(&format!("{dir}/")))
+                .cloned(),
+        );
+        anyhow::ensure!(
+            known || wanted.len() > before,
+            "'{o}' is not a job, a namespace or a path here"
+        );
+    }
+    Ok(Some(wanted))
+}
+
+/// ブランチの中で、`from`(`main` か別のブランチ)から取り込むと変わるファイル。
+pub fn incoming(ws: &Workspace, from: &str, only: &[String]) -> anyhow::Result<Vec<Change>> {
+    let (me, src) = source(ws, from)?;
+    let base = src.branch.as_ref().map_or(&me.base, |b| &b.base);
+    let graph = full_graph(&src.root).or_else(|| full_graph(&ws.root));
+    let wanted = selection(&src.root, graph.as_ref(), base, only)?;
+    let scope = src.branch.as_ref().map_or(&me.targets, |b| &b.targets);
+    let mut list = diff(&src.root, &ws.root, base, graph.as_ref(), scope);
+    list.retain(|c| wanted.as_ref().is_none_or(|w| w.contains(&c.path)));
+    Ok(list)
+}
+
+/// ブランチの中へ、`from`(`main` か別のブランチ)の変更を取り込む。
+pub fn pull(ws: &Workspace, from: &str, only: &[String], on: OnConflict) -> anyhow::Result<Merged> {
+    let (mut me, src) = source(ws, from)?;
+    let list = incoming(ws, from, only)?;
+    refuse_conflicts(
+        &list,
+        on,
+        "look at them, then use --overwrite to take the other version or --keep-mine to keep this branch's",
+    )?;
+    let graph = full_graph(&src.root).or_else(|| full_graph(&ws.root));
+    let jobs: BTreeSet<String> = match &src.branch {
+        Some(b) => b.targets.clone(),
+        None => graph
+            .iter()
+            .flat_map(|g| g.targets.iter())
+            .map(|t| t.name.clone())
+            .collect(),
+    };
+    let mut merged = apply(ws, &src.root, &list, &jobs, on)?;
+    match &src.branch {
+        None => {
+            // 見終わった本体のファイルを、これからの比べる元にする。
+            let wanted = selection(&src.root, graph.as_ref(), &me.base, only)?;
+            let listed: BTreeSet<&str> = list.iter().map(|c| c.path.as_str()).collect();
+            let mut paths = files_in(&src.root);
+            paths.extend(me.base.keys().cloned());
+            for p in paths
+                .into_iter()
+                .filter(|p| wanted.as_ref().is_none_or(|w| w.contains(p)))
+            {
+                let now = stat(&src.root.join(&p));
+                if now == me.base.get(&p).copied() {
+                    continue;
+                }
+                match now {
+                    Some(sig) => {
+                        // 中身が同じだったものは、時刻も本体にそろえる(変更に見えないように)。
+                        if !listed.contains(p.as_str()) {
+                            branch::copy_path(&src.root.join(&p), &ws.root.join(&p))?;
+                        }
+                        me.base.insert(p, sig);
+                    }
+                    None => {
+                        me.base.remove(&p);
+                    }
+                }
+            }
+        }
+        Some(b) => {
+            merged.added_scope = b.targets.difference(&me.targets).cloned().collect();
+            me.targets.extend(b.targets.iter().cloned());
+            for s in &b.scope {
+                if !me.scope.contains(s) {
+                    me.scope.push(s.clone());
+                }
+            }
+            import_runs(ws, &src.root, &b.name)?;
+        }
+    }
+    branch::write_meta(&ws.root, &me)?;
+    Ok(merged)
+}
+
+/// ブランチで行った実行の履歴(ジョブの結果とログ)を、取り込む側の履歴に運ぶ
 /// (`<実行の ID>-<ブランチ>` という名前で。運び済みのものは飛ばす)。
-fn import_runs(ws: &Workspace, dir: &Path, meta: &BranchMeta) -> anyhow::Result<()> {
+fn import_runs(ws: &Workspace, dir: &Path, name: &str) -> anyhow::Result<()> {
     let main_runs = ws.runs_dir();
     fs::create_dir_all(&main_runs)?;
     for (id, path) in crate::history::runs_in(&dir.join(".fm").join("runs")) {
-        let dst = main_runs.join(format!("{id}-{}", meta.name));
+        let dst = main_runs.join(format!("{id}-{name}"));
         if !dst.exists() {
             branch::copy_path(&path, &dst)?;
         }

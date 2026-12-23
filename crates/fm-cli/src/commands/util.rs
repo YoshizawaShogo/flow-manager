@@ -21,7 +21,7 @@ pub fn duration(ms: u64) -> String {
 pub fn status_mark(s: JobStatus) -> String {
     match s {
         JobStatus::Ok => paint(Style::Green, "✔"),
-        JobStatus::UpToDate => paint(Style::Dim, "✔"),
+        JobStatus::UpToDate => paint(Style::Green, "✔"),
         JobStatus::Failed => paint(Style::Red, "✘"),
         JobStatus::Skipped => paint(Style::Yellow, "⊘"),
         JobStatus::Cancelled => paint(Style::Red, "■"),

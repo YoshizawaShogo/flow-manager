@@ -25,18 +25,67 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&MergeAction>) -> anyhow::Result<ExitCo
         Some(MergeAction::Show { name }) => show(&ws, name),
         Some(MergeAction::Accept { name, overwrite }) => {
             let m = merge::accept(&ws, name, *overwrite)?;
-            info!(
-                "merged branch {name}: {} file(s); {} job(s) are up to date without rerunning",
-                m.files,
-                m.kept.len()
-            );
+            info!("{}", summary(name, &m));
+            Ok(build_result(&m))
+        }
+        Some(MergeAction::From {
+            source,
+            only,
+            dry_run: true,
+            ..
+        }) => {
+            print_changes(&merge::incoming(&ws, source, only)?, source);
             Ok(ExitCode::SUCCESS)
+        }
+        Some(MergeAction::From {
+            source,
+            only,
+            overwrite,
+            keep_mine,
+            ..
+        }) => {
+            let on = match (overwrite, keep_mine) {
+                (true, _) => merge::OnConflict::Theirs,
+                (_, true) => merge::OnConflict::Mine,
+                _ => merge::OnConflict::Refuse,
+            };
+            let m = merge::pull(&ws, source, only, on)?;
+            info!("{}", summary(source, &m));
+            Ok(build_result(&m))
         }
         Some(MergeAction::Reject { name }) => {
             merge::reject(&ws, name)?;
             info!("declined the merge request of branch {name}");
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// 取り込んだ結果の 1 行の説明(TUI でも使う)。
+pub fn summary(from: &str, m: &merge::Merged) -> String {
+    let mut s = format!("merged {} file(s) from {from}", m.files);
+    if !m.kept.is_empty() {
+        s.push_str(&format!(
+            "; {} job(s) keep the results made there",
+            m.kept.len()
+        ));
+    }
+    if !m.mine.is_empty() {
+        s.push_str(&format!("; kept this side's {}", m.mine.join(", ")));
+    }
+    if !m.added_scope.is_empty() {
+        s.push_str(&format!("; {} can now run here", m.added_scope.join(", ")));
+    }
+    s
+}
+
+fn build_result(m: &merge::Merged) -> ExitCode {
+    match &m.build_error {
+        Some(e) => {
+            crate::error!("the files were merged, but `fm build` failed: {e}");
+            ExitCode::FAILURE
+        }
+        None => ExitCode::SUCCESS,
     }
 }
 
@@ -84,11 +133,16 @@ fn show(ws: &Workspace, name: &str) -> anyhow::Result<ExitCode> {
             println!("  {}", r.message);
         }
     }
+    print_changes(&changes, name);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_changes(changes: &[merge::Change], from: &str) {
     if changes.is_empty() {
-        info!("nothing to merge: the main work directory already has the branch's files");
-        return Ok(ExitCode::SUCCESS);
+        info!("nothing to merge from {from}: its changes are already here");
+        return;
     }
-    for c in &changes {
+    for c in changes {
         let kind = match c.kind {
             ChangeKind::Added => "added",
             ChangeKind::Modified => "changed",
@@ -96,7 +150,10 @@ fn show(ws: &Workspace, name: &str) -> anyhow::Result<ExitCode> {
         };
         let mut notes = Vec::new();
         if c.conflict {
-            notes.push("CONFLICT: also changed in main");
+            notes.push("CONFLICT: both sides changed it");
+        }
+        if c.rebuilt {
+            notes.push("made on both sides; this side's is kept and rebuilt if needed");
         }
         if c.outside_scope {
             notes.push("outside the branch scope");
@@ -108,5 +165,4 @@ fn show(ws: &Workspace, name: &str) -> anyhow::Result<ExitCode> {
         };
         println!("  {kind:<8} {}{notes}", c.path);
     }
-    Ok(ExitCode::SUCCESS)
 }

@@ -7,7 +7,7 @@ pub mod gui;
 mod lint;
 mod log;
 mod mcp;
-mod merge;
+pub mod merge;
 mod run;
 mod stats;
 mod status;

@@ -166,6 +166,22 @@ pub enum MergeAction {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Take changes into the branch you are in, from main or from another branch
+    From {
+        /// `main`, or the name of another branch
+        source: String,
+        /// Take only these jobs, namespaces or paths (default: everything that changed)
+        only: Vec<String>,
+        /// Where both sides changed a file, take the other side's version
+        #[arg(long, conflicts_with = "keep_mine")]
+        overwrite: bool,
+        /// Where both sides changed a file, keep this branch's version
+        #[arg(long)]
+        keep_mine: bool,
+        /// Only show what would change
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Decline a merge request
     Reject { name: String },
 }

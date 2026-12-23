@@ -185,6 +185,8 @@ pub enum Effect {
         overwrite: bool,
     },
     MergeReject(String),
+    /// ブランチの中へ、本体(`main`)か別のブランチの変更を取り込む。
+    MergeFrom(String),
     /// 読み直す: Flowfile が変わっていれば `fm build` し、値の一覧と ↻ も新しくする。
     Reload,
     Quit,
@@ -355,11 +357,12 @@ impl App {
             return Shown::Input;
         }
         match self.status.get(name).copied() {
-            Some(s @ (JobStatus::Ok | JobStatus::UpToDate)) => {
+            // 今回動いたか、前の結果をそのまま使ったかは分けない(いつ動いたかは時刻で分かる)。
+            Some(JobStatus::Ok | JobStatus::UpToDate) => {
                 if self.outdated_reason(name).is_some() {
                     Shown::Changed
                 } else {
-                    Shown::Status(s)
+                    Shown::Status(JobStatus::Ok)
                 }
             }
             Some(s) => Shown::Status(s),
@@ -2153,6 +2156,7 @@ mod tests {
                 kind: ChangeKind::Modified,
                 conflict,
                 outside_scope: false,
+                rebuilt: false,
             }],
         };
         a.branches = vec![row(false)];
@@ -2200,6 +2204,14 @@ mod tests {
         other.name = "dev2".into();
         a.branches.push(other);
         assert_eq!(click_on(&mut a, "Ask the main"), vec![Effect::MergeRequest]);
+        assert_eq!(
+            click_on(&mut a, "what changed in main"),
+            vec![Effect::MergeFrom("main".into())]
+        );
+        assert_eq!(
+            click_on(&mut a, "what changed in dev2"),
+            vec![Effect::MergeFrom("dev2".into())]
+        );
         assert_eq!(
             click_on(&mut a, "main (the main"),
             vec![Effect::SwitchBranch("main".into())]
@@ -2330,7 +2342,7 @@ mod tests {
         // 終わったら、もう一方が「最新」と知らせても、実際に動いた時刻と所要時間を残す。
         a.update(from(1, done("rtl.a", JobStatus::Ok, 700)));
         a.update(from(2, done("rtl.a", JobStatus::UpToDate, 0)));
-        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::UpToDate));
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::Ok));
         assert_eq!(a.ran("rtl.a"), Some((5, Some(700))));
         // 確かめている間に終わったジョブを、古い結果で「変わった」に戻さない。
         a.checking = false;

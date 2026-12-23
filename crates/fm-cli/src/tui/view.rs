@@ -245,8 +245,7 @@ fn button_width(b: Button) -> u16 {
 
 fn status_style(s: JobStatus) -> Style {
     let c = match s {
-        JobStatus::Ok => Color::Green,
-        JobStatus::UpToDate => Color::Rgb(70, 130, 70),
+        JobStatus::Ok | JobStatus::UpToDate => Color::Green,
         JobStatus::Waiting => Color::DarkGray,
         JobStatus::Queued | JobStatus::Skipped => Color::Yellow,
         JobStatus::Failed | JobStatus::Cancelled => Color::Red,
@@ -260,12 +259,14 @@ fn row_style(s: Shown) -> Style {
     match s {
         Shown::Input => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         Shown::Unknown
-        | Shown::Status(
-            JobStatus::Waiting | JobStatus::UpToDate | JobStatus::Skipped | JobStatus::Cancelled,
-        ) => Style::new().fg(Color::DarkGray),
+        | Shown::Status(JobStatus::Waiting | JobStatus::Skipped | JobStatus::Cancelled) => {
+            Style::new().fg(Color::DarkGray)
+        }
         Shown::Status(JobStatus::Running) => Style::new().add_modifier(Modifier::BOLD),
         Shown::Status(JobStatus::Failed) => Style::new().fg(Color::Red),
-        Shown::Changed | Shown::Status(JobStatus::Queued | JobStatus::Ok) => Style::new(),
+        Shown::Changed | Shown::Status(JobStatus::Queued | JobStatus::Ok | JobStatus::UpToDate) => {
+            Style::new()
+        }
     }
 }
 
@@ -356,14 +357,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             status_style(JobStatus::Ok),
             Style::new(),
             "done",
-            "ran and succeeded",
-        ),
-        state(
-            "✔",
-            status_style(JobStatus::UpToDate),
-            dim,
-            "up to date",
-            "nothing changed since it last ran (the time shown is that run)",
+            "succeeded, and nothing changed since (the time is when it last ran)",
         ),
         state(
             "✘",
@@ -999,11 +993,10 @@ fn last_run_line(app: &App, name: &str) -> Line<'static> {
     });
     let text = match app.shown(name) {
         Shown::Unknown => "never run".to_string(),
-        Shown::Status(JobStatus::UpToDate) => {
-            format!("up to date: last ran {when}; nothing changed since")
+        Shown::Status(JobStatus::Ok | JobStatus::UpToDate) => {
+            format!("done: last ran {when}; nothing changed since")
         }
         Shown::Changed => format!("last ran {when}; changed since (↻)"),
-        Shown::Status(JobStatus::Ok) => format!("ran {when}"),
         Shown::Status(JobStatus::Failed) => format!("failed {when}"),
         Shown::Status(JobStatus::Cancelled) => format!("stopped {when}"),
         Shown::Status(JobStatus::Skipped) => "skipped: something upstream failed".to_string(),
@@ -1035,7 +1028,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
             out.push((dim(format!("scope: {}", b.scope)), None));
         }
         out.push((
-            dim("Only the scope runs here; everything else is frozen.".into()),
+            dim("Only the scope runs here; what it depends on keeps its current results.".into()),
             None,
         ));
         out.push((Line::raw(""), None));
@@ -1051,6 +1044,19 @@ fn branch_lines(app: &App) -> Vec<Row> {
             ),
             Some(Effect::MergeRequest),
         ));
+        out.push((Line::raw(""), None));
+        out.push((head("Take into this branch".into()), None));
+        for from in std::iter::once("main").chain(
+            app.branches
+                .iter()
+                .map(|b| b.name.as_str())
+                .filter(|b| b != name),
+        ) {
+            out.push((
+                button(&format!("what changed in {from}"), Color::Green),
+                Some(Effect::MergeFrom(from.into())),
+            ));
+        }
         out.push((Line::raw(""), None));
         out.push((head("Switch to".into()), None));
         out.push((
@@ -1129,7 +1135,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
             let mut spans = vec![Span::raw(format!("    {kind} {}", c.path))];
             if c.conflict {
                 spans.push(Span::styled(
-                    "  conflict: also changed in main",
+                    "  conflict: both sides changed it",
                     Style::new().fg(Color::Red),
                 ));
             }
