@@ -58,7 +58,7 @@ fm tui
 | `fm complete` | 監視で見つけた宣言漏れの提案を表示し(`-n`)、確認して Flowfile に追加する |
 | `fm lint` / `fm fmt` | 記述の検査 / 整形(`--check`) |
 | `fm variants` | 条件の一覧と最新の結果 |
-| `fm gui` | 依存グラフとタイムラインの表示(操作は TUI で行う) |
+| `fm gui` | 依存グラフとタイムラインの表示、ブランチを図で見てマージ(ジョブの操作は TUI で行う) |
 | `fm mcp` | AI クライアント向けの MCP サーバー |
 | `fm branch` / `fm switch` / `fm merge` | ブランチ(詳しくは [DESIGN.md](DESIGN.md) の「ブランチ」) |
 

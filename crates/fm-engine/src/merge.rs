@@ -343,6 +343,29 @@ fn apply(
     })
 }
 
+impl Merged {
+    /// 1 行の説明(CLI・TUI・GUI で使う)。
+    pub fn summary(&self, from: &str) -> String {
+        let mut s = format!("merged {} file(s) from {from}", self.files);
+        if !self.kept.is_empty() {
+            s.push_str(&format!(
+                "; {} job(s) keep the results made there",
+                self.kept.len()
+            ));
+        }
+        if !self.mine.is_empty() {
+            s.push_str(&format!("; kept this side's {}", self.mine.join(", ")));
+        }
+        if !self.added_scope.is_empty() {
+            s.push_str(&format!(
+                "; {} can now run here",
+                self.added_scope.join(", ")
+            ));
+        }
+        s
+    }
+}
+
 fn refuse_conflicts(list: &[Change], on: OnConflict, how: &str) -> anyhow::Result<()> {
     let c: Vec<&str> = list
         .iter()
@@ -392,7 +415,9 @@ struct Source {
     branch: Option<BranchMeta>,
 }
 
-fn source(ws: &Workspace, from: &str) -> anyhow::Result<(BranchMeta, Source)> {
+/// `main` は本体の場所(`None` なら、ブランチの中から見える `.fm/main`)。
+fn source(ws: &Workspace, main: Option<&Path>, from: &str) -> anyhow::Result<(BranchMeta, Source)> {
+    let main = main.map_or_else(|| branch::main_root(ws), Path::to_path_buf);
     let Some(me) = branch::current(ws) else {
         anyhow::bail!(
             "merge into a branch from inside it (`fm switch NAME`); in the main work directory, use `fm merge accept`"
@@ -401,11 +426,11 @@ fn source(ws: &Workspace, from: &str) -> anyhow::Result<(BranchMeta, Source)> {
     anyhow::ensure!(from != me.name, "this is branch {from} itself");
     let src = if from == "main" {
         Source {
-            root: branch::main_root(ws),
+            root: main,
             branch: None,
         }
     } else {
-        let root = branch::branch_dir(ws, from);
+        let root = main.join(".fm").join("branches").join(from);
         let Some(b) = branch::read_meta(&root) else {
             anyhow::bail!("no branch named {from}; see `fm branch`");
         };
@@ -467,8 +492,13 @@ fn selection(
 }
 
 /// ブランチの中で、`from`(`main` か別のブランチ)から取り込むと変わるファイル。
-pub fn incoming(ws: &Workspace, from: &str, only: &[String]) -> anyhow::Result<Vec<Change>> {
-    let (me, src) = source(ws, from)?;
+pub fn incoming(
+    ws: &Workspace,
+    main: Option<&Path>,
+    from: &str,
+    only: &[String],
+) -> anyhow::Result<Vec<Change>> {
+    let (me, src) = source(ws, main, from)?;
     let base = src.branch.as_ref().map_or(&me.base, |b| &b.base);
     let graph = full_graph(&src.root).or_else(|| full_graph(&ws.root));
     let wanted = selection(&src.root, graph.as_ref(), base, only)?;
@@ -479,9 +509,15 @@ pub fn incoming(ws: &Workspace, from: &str, only: &[String]) -> anyhow::Result<V
 }
 
 /// ブランチの中へ、`from`(`main` か別のブランチ)の変更を取り込む。
-pub fn pull(ws: &Workspace, from: &str, only: &[String], on: OnConflict) -> anyhow::Result<Merged> {
-    let (mut me, src) = source(ws, from)?;
-    let list = incoming(ws, from, only)?;
+pub fn pull(
+    ws: &Workspace,
+    main: Option<&Path>,
+    from: &str,
+    only: &[String],
+    on: OnConflict,
+) -> anyhow::Result<Merged> {
+    let (mut me, src) = source(ws, main, from)?;
+    let list = incoming(ws, main, from, only)?;
     refuse_conflicts(
         &list,
         on,

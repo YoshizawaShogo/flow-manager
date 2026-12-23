@@ -5,6 +5,7 @@
 //! 実行中ならセッションにつながって、状態の変化をそのまま映す。操作(実行・停止・入力)は `fm tui` で行う。
 
 mod app;
+mod branches;
 mod layout;
 mod model;
 

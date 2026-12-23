@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 use fm_engine::JobStatus;
 
+use crate::branches::Branches;
 use crate::model::Model;
 
 const NODE_W: f32 = 170.0;
@@ -19,10 +20,12 @@ const ROW_GAP: f32 = 48.0;
 enum Tab {
     Graph,
     Timeline,
+    Branches,
 }
 
 pub struct GuiApp {
     model: Model,
+    branches: Branches,
     tab: Tab,
     selected: Option<String>,
     scene_rect: Rect,
@@ -37,11 +40,12 @@ pub struct GuiApp {
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, ws: fm_engine::Workspace) -> Self {
         Self {
+            branches: Branches::new(&ws),
             model: Model::new(ws, &cc.egui_ctx),
-            tab: if std::env::var("FM_GUI_TAB").is_ok_and(|t| t == "timeline") {
-                Tab::Timeline
-            } else {
-                Tab::Graph
+            tab: match std::env::var("FM_GUI_TAB").as_deref() {
+                Ok("timeline") => Tab::Timeline,
+                Ok("branches") => Tab::Branches,
+                _ => Tab::Graph,
             },
             scene_rect: Rect::ZERO,
             note: None,
@@ -50,6 +54,51 @@ impl GuiApp {
             frames: 0,
             fitted_for: usize::MAX,
         }
+    }
+}
+
+/// 窓の内側の端をつかんでも、大きさを変えられるようにする。
+///
+/// 枠を環境の側が細く描く場合(WSLg など)、枠だけではつかみにくいため。上の端は題の帯があるので除く。
+fn resize_from_inside(ctx: &egui::Context) {
+    let (rect, pos, pressed, fixed) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            i.content_rect(),
+            i.pointer.latest_pos(),
+            i.pointer.primary_pressed(),
+            v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false),
+        )
+    });
+    let Some((dir, cursor)) = pos.filter(|_| !fixed).and_then(|p| resize_zone(rect, p)) else {
+        return;
+    };
+    ctx.set_cursor_icon(cursor);
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+/// 端は 6、角は 18 ピクセルまでをつかめる範囲にする。
+fn resize_zone(r: Rect, p: Pos2) -> Option<(egui::ResizeDirection, egui::CursorIcon)> {
+    use egui::{CursorIcon as C, ResizeDirection as D};
+    if !r.contains(p) {
+        return None;
+    }
+    let (left, right, bottom) = (p.x - r.left(), r.right() - p.x, r.bottom() - p.y);
+    let corner = |side: f32| side <= 18.0 && bottom <= 18.0;
+    if corner(right) {
+        Some((D::SouthEast, C::ResizeSouthEast))
+    } else if corner(left) {
+        Some((D::SouthWest, C::ResizeSouthWest))
+    } else if right <= 6.0 {
+        Some((D::East, C::ResizeEast))
+    } else if left <= 6.0 {
+        Some((D::West, C::ResizeWest))
+    } else if bottom <= 6.0 {
+        Some((D::South, C::ResizeSouth))
+    } else {
+        None
     }
 }
 
@@ -130,6 +179,7 @@ impl eframe::App for GuiApp {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        resize_from_inside(ui.ctx());
         // 窓の枠からの最大化は、環境によって効かないことがあるので、自前でも用意する。
         if ui.input(|i| i.key_pressed(egui::Key::F11)) {
             toggle_maximized(ui.ctx());
@@ -141,11 +191,13 @@ impl eframe::App for GuiApp {
                 ui.separator();
                 if ui.button("⟳ Reload").clicked() {
                     self.model.reload();
+                    self.branches.reload();
                     self.fitted_for = usize::MAX;
                 }
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Graph, "Graph");
                 ui.selectable_value(&mut self.tab, Tab::Timeline, "Timeline");
+                ui.selectable_value(&mut self.tab, Tab::Branches, "Branches");
                 if self.tab == Tab::Graph && ui.button("Fit").clicked() {
                     self.fitted_for = usize::MAX;
                 }
@@ -195,17 +247,25 @@ impl eframe::App for GuiApp {
                 });
             });
 
-        egui::Panel::bottom("details")
-            .resizable(true)
-            .default_size(240.0)
-            .min_size(140.0)
-            .show(ui, |ui| {
-                self.details(ui);
-            });
+        // ブランチの図には、ジョブの詳細は要らない(その分を広く使う)。
+        if self.tab != Tab::Branches {
+            egui::Panel::bottom("details")
+                .resizable(true)
+                .default_size(240.0)
+                .min_size(140.0)
+                .show(ui, |ui| {
+                    self.details(ui);
+                });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Graph => self.graph(ui),
             Tab::Timeline => self.timeline(ui),
+            Tab::Branches => {
+                if self.branches.show(ui) {
+                    self.model.reload();
+                }
+            }
         });
     }
 }
@@ -522,5 +582,23 @@ impl GuiApp {
                     ui.label(RichText::new(l).monospace());
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_inner_edge_can_be_grabbed_to_resize() {
+        let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let dir = |x, y| resize_zone(r, Pos2::new(x, y)).map(|(d, _)| d);
+        assert_eq!(dir(785.0, 585.0), Some(egui::ResizeDirection::SouthEast));
+        assert_eq!(dir(10.0, 590.0), Some(egui::ResizeDirection::SouthWest));
+        assert_eq!(dir(797.0, 300.0), Some(egui::ResizeDirection::East));
+        assert_eq!(dir(400.0, 596.0), Some(egui::ResizeDirection::South));
+        // 中身と、題の帯に接する上の端はそのまま。
+        assert_eq!(dir(400.0, 300.0), None);
+        assert_eq!(dir(400.0, 2.0), None);
     }
 }

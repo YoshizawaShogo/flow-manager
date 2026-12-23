@@ -417,6 +417,21 @@ impl App {
             .then(|| sel.clone())
     }
 
+    /// 選んでいるのがグループ(自分では何も実行しないもの)なら、その中のジョブ。
+    pub fn group_jobs(&self, name: &str) -> Option<Vec<String>> {
+        if self.infos.iter().any(|i| i.name == name && i.has_run) {
+            return None;
+        }
+        let prefix = format!("{name}.");
+        Some(
+            self.infos
+                .iter()
+                .filter(|i| i.has_run && i.name.starts_with(&prefix))
+                .map(|i| i.name.clone())
+                .collect(),
+        )
+    }
+
     /// 出力を表示するジョブ。
     pub fn log_target(&self) -> Option<String> {
         self.selected.clone()
@@ -2272,6 +2287,16 @@ mod tests {
         assert_eq!(a.update(key(KeyCode::Char('g'))), vec![Effect::OpenGui]);
         a.update(AppEvent::Problem("fm-gui exited: no display".into()));
         assert_eq!(a.notices.len(), 1);
+    }
+
+    #[test]
+    fn a_group_explains_why_it_has_no_output() {
+        let a = app();
+        assert_eq!(
+            a.group_jobs("rtl"),
+            Some(vec!["rtl.a".into(), "rtl.b".into()])
+        );
+        assert_eq!(a.group_jobs("rtl.a"), None);
     }
 
     #[test]

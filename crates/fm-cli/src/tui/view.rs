@@ -787,12 +787,11 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
             let Some(t) = target else {
                 return;
             };
-            if app.selected_target().is_none() {
-                let hint = Line::styled(
-                    "select a job to see its output",
-                    Style::new().fg(Color::DarkGray),
+            if let Some(jobs) = app.group_jobs(&t) {
+                f.render_widget(
+                    Paragraph::new(group_console(&t, &jobs)).wrap(Wrap { trim: false }),
+                    inner,
                 );
-                f.render_widget(Paragraph::new(hint), inner);
                 return;
             }
             let lines = app.log_lines(&t);
@@ -816,6 +815,20 @@ fn draw_right(f: &mut Frame<'_>, app: &App, area: Rect) {
             }
         }
     }
+}
+
+/// グループを選んでいるときの Console: 出力がない理由と、出力を見られるジョブ。
+fn group_console(name: &str, jobs: &[String]) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut out = vec![
+        Line::raw(format!(
+            "{name} is a group of {} job(s), not a job, so it has no output of its own.",
+            jobs.len()
+        )),
+        Line::styled("Each job in it has its own; select one to see it:", dim),
+    ];
+    out.extend(jobs.iter().map(|j| Line::styled(format!("  {j}"), dim)));
+    out
 }
 
 /// vt100 の画面を描く。

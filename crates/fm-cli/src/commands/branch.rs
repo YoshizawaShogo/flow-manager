@@ -39,7 +39,7 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
         println!(
             "{:<w$}  {:<10}  {:<10}  {}",
             b.name,
-            user_name(b.owner_uid),
+            branch::user_name(b.owner_uid),
             ago(b.created_ms, now),
             b.scope.join(" ")
         );
@@ -133,19 +133,4 @@ pub fn switch(
     let err = cmd.exec();
     warning!("cannot enter branch {name}: {err}");
     Ok(ExitCode::FAILURE)
-}
-
-/// uid の名前(/etc/passwd から。分からなければ数字)。
-pub fn user_name(uid: u32) -> String {
-    std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|t| {
-            t.lines().find_map(|l| {
-                let mut f = l.split(':');
-                let name = f.next()?;
-                let id: u32 = f.nth(1)?.parse().ok()?;
-                (id == uid).then(|| name.to_string())
-            })
-        })
-        .unwrap_or_else(|| uid.to_string())
 }

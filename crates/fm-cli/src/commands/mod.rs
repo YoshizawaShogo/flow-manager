@@ -7,7 +7,7 @@ pub mod gui;
 mod lint;
 mod log;
 mod mcp;
-pub mod merge;
+mod merge;
 mod run;
 mod stats;
 mod status;
@@ -91,7 +91,7 @@ fn accept(ctx: &Ctx<'_>, targets: &[String]) -> anyhow::Result<ExitCode> {
 
 /// ブランチの持ち主の名前。
 pub fn branch_owner(uid: u32) -> String {
-    branch::user_name(uid)
+    fm_engine::branch::user_name(uid)
 }
 
 pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {

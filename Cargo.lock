@@ -1143,6 +1143,7 @@ dependencies = [
  "eframe",
  "fm-engine",
  "fm-graph",
+ "tempfile",
 ]
 
 [[package]]

@@ -25,7 +25,7 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&MergeAction>) -> anyhow::Result<ExitCo
         Some(MergeAction::Show { name }) => show(&ws, name),
         Some(MergeAction::Accept { name, overwrite }) => {
             let m = merge::accept(&ws, name, *overwrite)?;
-            info!("{}", summary(name, &m));
+            info!("{}", m.summary(name));
             Ok(build_result(&m))
         }
         Some(MergeAction::From {
@@ -34,7 +34,7 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&MergeAction>) -> anyhow::Result<ExitCo
             dry_run: true,
             ..
         }) => {
-            print_changes(&merge::incoming(&ws, source, only)?, source);
+            print_changes(&merge::incoming(&ws, None, source, only)?, source);
             Ok(ExitCode::SUCCESS)
         }
         Some(MergeAction::From {
@@ -49,8 +49,8 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&MergeAction>) -> anyhow::Result<ExitCo
                 (_, true) => merge::OnConflict::Mine,
                 _ => merge::OnConflict::Refuse,
             };
-            let m = merge::pull(&ws, source, only, on)?;
-            info!("{}", summary(source, &m));
+            let m = merge::pull(&ws, None, source, only, on)?;
+            info!("{}", m.summary(source));
             Ok(build_result(&m))
         }
         Some(MergeAction::Reject { name }) => {
@@ -59,24 +59,6 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&MergeAction>) -> anyhow::Result<ExitCo
             Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-/// 取り込んだ結果の 1 行の説明(TUI でも使う)。
-pub fn summary(from: &str, m: &merge::Merged) -> String {
-    let mut s = format!("merged {} file(s) from {from}", m.files);
-    if !m.kept.is_empty() {
-        s.push_str(&format!(
-            "; {} job(s) keep the results made there",
-            m.kept.len()
-        ));
-    }
-    if !m.mine.is_empty() {
-        s.push_str(&format!("; kept this side's {}", m.mine.join(", ")));
-    }
-    if !m.added_scope.is_empty() {
-        s.push_str(&format!("; {} can now run here", m.added_scope.join(", ")));
-    }
-    s
 }
 
 fn build_result(m: &merge::Merged) -> ExitCode {

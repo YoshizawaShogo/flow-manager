@@ -273,11 +273,7 @@ fn execute_effect(
         Effect::MergeAccept { name, overwrite } => {
             match fm_engine::merge::accept(ws, &name, overwrite) {
                 Ok(m) => {
-                    app.notify(
-                        Level::Info,
-                        None,
-                        crate::commands::merge::summary(&name, &m),
-                    );
+                    app.notify(Level::Info, None, m.summary(&name));
                     execute_effect(Effect::Reload, app, tx, ws, link);
                 }
                 Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
@@ -285,13 +281,10 @@ fn execute_effect(
             app.branches = load_branches(ws);
         }
         Effect::MergeFrom(from) => {
-            match fm_engine::merge::pull(ws, &from, &[], fm_engine::merge::OnConflict::Refuse) {
+            match fm_engine::merge::pull(ws, None, &from, &[], fm_engine::merge::OnConflict::Refuse)
+            {
                 Ok(m) => {
-                    app.notify(
-                        Level::Info,
-                        None,
-                        crate::commands::merge::summary(&from, &m),
-                    );
+                    app.notify(Level::Info, None, m.summary(&from));
                     execute_effect(Effect::Reload, app, tx, ws, link);
                 }
                 Err(e) => {

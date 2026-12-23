@@ -1061,17 +1061,24 @@ fn branches_take_in_main_and_each_other() {
     assert!(run(&sub2, &[]).0);
 
     // 本体から一部だけ取り込む。残りは後でも取り込める。
-    let m = merge::pull(&sub1.ws, "main", &["note.txt".into()], OnConflict::Refuse).unwrap();
+    let m = merge::pull(
+        &sub1.ws,
+        None,
+        "main",
+        &["note.txt".into()],
+        OnConflict::Refuse,
+    )
+    .unwrap();
     assert_eq!(m.files, 1);
     assert_eq!(read(&sub1, "common.txt"), "v1\n");
-    assert!(merge::pull(&sub1.ws, "main", &["nope".into()], OnConflict::Refuse).is_err());
+    assert!(merge::pull(&sub1.ws, None, "main", &["nope".into()], OnConflict::Refuse).is_err());
     // 残り。両方で作り直した out/a は衝突にせず、sub1 のものを残す。
-    let list = merge::incoming(&sub1.ws, "main", &[]).unwrap();
+    let list = merge::incoming(&sub1.ws, None, "main", &[]).unwrap();
     assert!(
         list.iter()
             .any(|c| c.path == "out/a" && c.rebuilt && !c.conflict)
     );
-    let m = merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap();
+    let m = merge::pull(&sub1.ws, None, "main", &[], OnConflict::Refuse).unwrap();
     assert_eq!(m.kept, ["b"], "main's result for b comes along");
     assert_eq!(read(&sub1, "common.txt"), "main v2\n");
     assert_eq!(read(&sub1, "out/a"), "sub1\nv1\n");
@@ -1082,7 +1089,7 @@ fn branches_take_in_main_and_each_other() {
     );
 
     // sub2 を合わせると、b も sub1 で動かせるようになり、sub2 での結果をそのまま使う。
-    let m = merge::pull(&sub1.ws, "sub2", &[], OnConflict::Refuse).unwrap();
+    let m = merge::pull(&sub1.ws, None, "sub2", &[], OnConflict::Refuse).unwrap();
     assert_eq!(
         (m.added_scope, m.kept),
         (vec!["b".into()], vec!["b".into()])
@@ -1101,9 +1108,9 @@ fn branches_take_in_main_and_each_other() {
 
     // 両方で変えたソースは衝突。自分のものを残すと決めれば、本体に戻すときはもう衝突しない。
     write(&main, "a.src", "main edit\n");
-    let err = merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap_err();
+    let err = merge::pull(&sub1.ws, None, "main", &[], OnConflict::Refuse).unwrap_err();
     assert!(err.to_string().contains("a.src"), "{err}");
-    let m = merge::pull(&sub1.ws, "main", &[], OnConflict::Mine).unwrap();
+    let m = merge::pull(&sub1.ws, None, "main", &[], OnConflict::Mine).unwrap();
     assert_eq!(m.mine, ["a.src"]);
     assert_eq!(read(&sub1, "a.src"), "sub1\n");
     assert!(
@@ -1115,9 +1122,9 @@ fn branches_take_in_main_and_each_other() {
     // 使っているジョブが動いている間は、取り込まない。
     write(&main, "common.txt", "main v3\n");
     let lock = fm_engine::lock::JobLock::try_acquire(&sub1.ws, "a", "run X").unwrap();
-    let err = merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap_err();
+    let err = merge::pull(&sub1.ws, None, "main", &[], OnConflict::Refuse).unwrap_err();
     assert!(err.to_string().contains("running in run X"), "{err}");
     drop(lock);
-    merge::pull(&sub1.ws, "main", &[], OnConflict::Refuse).unwrap();
+    merge::pull(&sub1.ws, None, "main", &[], OnConflict::Refuse).unwrap();
     assert_eq!(read(&sub1, "common.txt"), "main v3\n");
 }

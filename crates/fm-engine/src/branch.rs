@@ -98,6 +98,21 @@ pub fn read_meta(root: &Path) -> Option<BranchMeta> {
     serde_json::from_str(&text).ok()
 }
 
+/// uid の名前(/etc/passwd から。分からなければ数字)。
+pub fn user_name(uid: u32) -> String {
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                let mut f = l.split(':');
+                let name = f.next()?;
+                let id: u32 = f.nth(1)?.parse().ok()?;
+                (id == uid).then(|| name.to_string())
+            })
+        })
+        .unwrap_or_else(|| uid.to_string())
+}
+
 /// ブランチの説明を書く(途中で落ちても壊れないように、書き終えてから差し替える)。
 pub fn write_meta(root: &Path, meta: &BranchMeta) -> anyhow::Result<()> {
     let path = meta_path(root);

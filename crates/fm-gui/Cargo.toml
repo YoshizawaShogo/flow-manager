@@ -16,5 +16,8 @@ eframe.workspace = true
 fm-engine.workspace = true
 fm-graph.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
