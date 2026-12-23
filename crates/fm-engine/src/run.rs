@@ -109,12 +109,16 @@ pub fn plan(
         .into_iter()
         .filter(|n| closure.contains(n))
         .collect();
-    let producers = producers(graph);
     let deps = graph.effective_deps();
     let cache = HashCache::new(state.known_sigs(&ws.root));
     let branch = crate::branch::current(ws);
+    let missing = crate::check::missing_inputs(ws, graph).into_iter();
     let mut p = Plan {
         order: order.clone(),
+        missing: missing
+            .flat_map(|m| m.jobs.into_iter().map(move |j| (j, m.path.clone())))
+            .filter(|(j, _)| closure.contains(j))
+            .collect(),
         ..Plan::default()
     };
     // 強制実行に指定された、実行時に作られる子 → それを作る ManagedTarget。
@@ -129,11 +133,6 @@ pub fn plan(
     for name in &order {
         let t = graph.target(name).expect("target in graph");
         let frozen = branch.as_ref().is_some_and(|b| !b.targets.contains(name));
-        for (_, path) in t.inputs.iter().filter(|_| !frozen) {
-            if !producers.contains_key(path.as_str()) && !ws.view(path).exists() {
-                p.missing.push((name.clone(), path.clone()));
-            }
-        }
         let start = deps[name]
             .iter()
             .filter_map(|d| finish.get(d.as_str()))
@@ -183,16 +182,6 @@ pub fn plan(
     let jobs = u64::try_from(opts.jobs.max(1)).unwrap_or(1);
     p.estimate_ms = critical.max(total / jobs);
     Ok(p)
-}
-
-fn producers(graph: &Graph) -> HashMap<&str, &str> {
-    let mut m = HashMap::new();
-    for t in &graph.targets {
-        for (_, o) in &t.outputs {
-            m.insert(o.as_str(), t.name.as_str());
-        }
-    }
-    m
 }
 
 /// ジョブスレッドと制御元から実行ループへのメッセージ。

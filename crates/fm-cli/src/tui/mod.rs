@@ -32,7 +32,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
-use self::app::{App, Confirm, Effect, Level, Open};
+use self::app::{About, App, Confirm, Effect, Level, Open};
 use crate::commands::{Ctx, report_diags};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -412,22 +412,28 @@ fn execute_effect(
             }
             Err(d) => app.message = Some(format!("cannot read the Flowfile: {d}")),
         },
-        Effect::SetParam { param, value } => {
+        Effect::SetParam { param, value, step } => {
             if let Err(e) = fm_lang::params::set(&ws.root, &param, &value) {
                 app.message = Some(e);
                 return false;
             }
+            let label = param.label.clone();
+            if let Ok(ps) = fm_lang::params::collect(&ws.root) {
+                app.param_written(param, ps, step);
+            }
             // 値を変えたら、そのまま中間表現も作り直す(利用者が明示的に変えたので)。
-            if rebuild(app, ws, &format!("setting {}", param.label)) {
-                app.message = Some(format!("{} = {value}; rebuilt", param.label));
+            if rebuild(app, ws, &format!("setting {label}")) {
+                let how = match step {
+                    app::Step::Edit => "rebuilt (Ctrl+Z to undo)",
+                    app::Step::Undo => "undone (Ctrl+Y to redo)",
+                    app::Step::Redo => "redone (Ctrl+Z to undo)",
+                };
+                app.message = Some(format!("{label} = {value}; {how}"));
             }
             let mut more = Vec::new();
             app.check_outdated(&mut more);
             for e in more {
                 execute_effect(e, app, tx, ws, link);
-            }
-            if let Ok(ps) = fm_lang::params::collect(&ws.root) {
-                app.params = ps;
             }
         }
         Effect::LoadChildren { run_id } => {
@@ -757,24 +763,22 @@ fn open_external(
     }
 }
 
-/// `fm build` をやり直し、結果を画面に反映する。
+/// `fm build` をやり直し、結果を画面に反映する。誤りと指摘(`fm lint` と同じ)はお知らせに出す。
+///
+/// 存在しない入力は、このあと必ず行う `check_outdated` で分かる。
 fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
     match fm_engine::compile(ws) {
         Ok(c) => {
             apply_graph(app, &c.graph);
+            let found = c.warnings.iter().chain(&c.lints);
+            let found = found.map(|d| (Level::Warning, None, d.to_string().replace('\n', "; ")));
+            app.set_findings(About::Flowfile, found.collect());
             true
         }
         Err(diags) => {
-            let text = diags
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            app.notify(
-                Level::Error,
-                None,
-                format!("fm build failed after {after}: {text}"),
-            );
+            let text: Vec<String> = diags.iter().map(ToString::to_string).collect();
+            let text = format!("fm build failed after {after}: {}", text.join("; "));
+            app.set_findings(About::Flowfile, vec![(Level::Error, None, text)]);
             app.message = Some("the Flowfile has errors; see notices".into());
             false
         }

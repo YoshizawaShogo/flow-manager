@@ -73,6 +73,18 @@ pub struct NoticeItem {
     pub text: String,
     /// 入力待ちの知らせ(解除されたら消す)。
     pub input_wait: bool,
+    pub about: About,
+}
+
+/// 何についての知らせか。`Event` 以外は、直れば消える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum About {
+    /// 起きたこと。
+    Event,
+    /// 存在しない入力。
+    Paths,
+    /// Flowfile の誤りと指摘。
+    Flowfile,
 }
 
 /// 実行の確認(TUI の中で出す)。
@@ -85,6 +97,22 @@ pub struct Confirm {
     /// 計画で調べたジョブと、そのうち動くものの理由(↻ の表示もこれで新しくする)。
     pub checked: Vec<String>,
     pub changed: BTreeMap<String, String>,
+}
+
+/// 値の変更の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Edit,
+    Undo,
+    Redo,
+}
+
+/// Params タブで行った変更 1 つ。行は動きうるので、場所ではなく名前で覚える。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamEdit {
+    param: fm_lang::params::Param,
+    from: String,
+    to: String,
 }
 
 /// 複数選択の印。
@@ -165,6 +193,7 @@ pub enum Effect {
     SetParam {
         param: fm_lang::params::Param,
         value: String,
+        step: Step,
     },
     /// 画面をいったん外のプログラムに渡してファイルを開く。定義を編集したら作り直す。
     Open(Open),
@@ -208,6 +237,9 @@ pub struct App {
     pub editing: Option<String>,
     /// 選んだものに関係なく、すべての値を見せる。
     pub params_all: bool,
+    /// 元に戻せる変更と、やり直せる変更(どちらも最後のものが次)。
+    undo: Vec<ParamEdit>,
+    redo: Vec<ParamEdit>,
     /// 同時に実行する数(`-j`)。確認の窓で変え、TUI を閉じるまで覚えておく。
     pub run_jobs: usize,
     pub nodes: Vec<TreeNode>,
@@ -259,6 +291,8 @@ pub struct App {
     pub branches: Vec<BranchRow>,
     /// 今実行したら動くジョブと、その理由(入力・コマンドが変わった、上流が動く)。
     /// 実行していない間に確かめ直す。
+    /// 存在せず、どのジョブも作らない入力。
+    pub missing: Vec<fm_engine::check::Missing>,
     pub outdated: BTreeMap<String, String>,
     /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。
     pub last_ran: HashMap<String, (u64, u64)>,
@@ -282,6 +316,8 @@ impl App {
             param_scroll: 0,
             editing: None,
             params_all: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
             run_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
             nodes: Vec::new(),
             status: HashMap::new(),
@@ -320,6 +356,7 @@ impl App {
             moved_while_checking: std::collections::BTreeSet::new(),
             branch: None,
             branches: Vec::new(),
+            missing: Vec::new(),
             outdated: BTreeMap::new(),
             last_ran: HashMap::new(),
             checking: false,
@@ -433,7 +470,56 @@ impl App {
             target,
             text,
             input_wait: false,
+            about: About::Event,
         });
+    }
+
+    /// 編集に対する指摘を、今のものに入れ替える(直ったものは消え、残っているものは動かさない)。
+    /// 新しい指摘があれば true。
+    pub fn set_findings(
+        &mut self,
+        about: About,
+        found: Vec<(Level, Option<String>, String)>,
+    ) -> bool {
+        self.notices.retain(|n| {
+            n.about != about || found.iter().any(|(l, _, t)| *l == n.level && *t == n.text)
+        });
+        let mut new = false;
+        for (level, target, text) in found {
+            if self
+                .notices
+                .iter()
+                .any(|n| n.about == about && n.text == text)
+            {
+                continue;
+            }
+            new = true;
+            self.notices.push(NoticeItem {
+                level,
+                target,
+                text,
+                input_wait: false,
+                about,
+            });
+        }
+        self.notice_selected = self
+            .notice_selected
+            .min(self.notices.len().saturating_sub(1));
+        self.notice_scroll = self.notice_scroll.min(self.notices.len().saturating_sub(1));
+        new
+    }
+
+    /// Params の値のせいで見つからない入力(値がそのパスか、その上のフォルダのとき)。
+    pub fn missing_for(&self, label: &str) -> Option<&str> {
+        let (_, value) = self.vars.iter().find(|(n, _)| n == label)?;
+        if value.is_empty() {
+            return None;
+        }
+        let paths = self.missing.iter().map(|m| m.path.as_str());
+        paths.into_iter().find(|p| {
+            p.strip_prefix(value.trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
     }
 
     pub fn status_of(&self, name: &str) -> JobStatus {
@@ -678,6 +764,15 @@ impl App {
                 if let Ok(c) = result {
                     self.last_ran.extend(c.last_ran);
                     self.outdated = c.outdated;
+                    let found = c.missing.iter().map(|m| {
+                        let job = m.jobs.first().cloned();
+                        (Level::Warning, job, m.to_string())
+                    });
+                    let found = found.collect();
+                    if self.set_findings(About::Paths, found) {
+                        self.message = Some("warning: an input does not exist; see notices".into());
+                    }
+                    self.missing = c.missing;
                     for n in std::mem::take(&mut self.moved_while_checking) {
                         self.outdated.remove(&n);
                     }
@@ -827,6 +922,7 @@ impl App {
                         target: Some(name.clone()),
                         text: format!("{name} is waiting for input ({detail}); Enter here to type"),
                         input_wait: true,
+                        about: About::Event,
                     });
                 } else {
                     self.waiting_input.remove(&name);
@@ -915,6 +1011,8 @@ impl App {
         // 確認の窓。
         if self.confirm.is_some() {
             match k.code {
+                // Ctrl+Y(やり直し)を `y` と取り違えて実行しない。
+                KeyCode::Char(c) if ctrl && c != 'c' => {}
                 // 実行の設定は、窓を開いたまま変える。
                 KeyCode::Char('+' | '=') => self.run_jobs = (self.run_jobs + 1).min(1024),
                 KeyCode::Char('-') => self.run_jobs = self.run_jobs.saturating_sub(1).max(1),
@@ -927,6 +1025,7 @@ impl App {
         if self.menu {
             self.menu = false;
             if let KeyCode::Char(c) = k.code
+                && !ctrl
                 && let Some(b) = self.button_for_key(c)
                 && b != view::Button::More
             {
@@ -937,6 +1036,7 @@ impl App {
         // 右ペインにフォーカスがあるときは、Ctrl-O 以外のキーをすべて渡す。
         if self.focus == Focus::Terminal {
             if ctrl && k.code == KeyCode::Char('o') {
+                self.stop_editing();
                 self.focus = Focus::Tree;
                 return;
             }
@@ -971,6 +1071,11 @@ impl App {
         }
         if ctrl && k.code == KeyCode::Char('c') {
             self.quit_unless_running(fx);
+            return;
+        }
+        if ctrl && let KeyCode::Char(c) = k.code {
+            // Ctrl と一緒の文字は、コマンドのキーとして扱わない。
+            self.undo_key(c, fx);
             return;
         }
         match k.code {
@@ -1357,6 +1462,102 @@ impl App {
             .collect()
     }
 
+    /// Params タブの、画面の `y` の行にある値(`visible_params` の添字)。
+    fn param_row_at(&self, y: u16) -> Option<usize> {
+        // 枠(1 行)と表の見出し(2 行)の下が、見えている先頭の行。枠と全文の行は除く。
+        let r = view::areas(self).right;
+        let row = usize::from(y.checked_sub(r.y + 3)?);
+        let height = usize::from(r.height.saturating_sub(5));
+        let at = row + self.param_scroll;
+        (row < height && at < self.visible_params().len()).then_some(at)
+    }
+
+    /// 値を打つのをやめる。Enter を押していないので保存はせず、打ちかけていたならそう伝える。
+    fn stop_editing(&mut self) {
+        let Some(typed) = self.editing.take() else {
+            return;
+        };
+        let visible = self.visible_params();
+        if let Some(p) = visible.get(self.param_selected).map(|&i| &self.params[i])
+            && p.value != typed
+        {
+            self.message = Some(format!("{} not changed (Enter saves)", p.label));
+        }
+    }
+
+    /// Ctrl+Z で値の変更を元に戻し、Ctrl+Y でやり直す。
+    fn undo_key(&mut self, c: char, fx: &mut Vec<Effect>) {
+        let (step, last) = match c {
+            'z' => (Step::Undo, self.undo.last()),
+            'y' => (Step::Redo, self.redo.last()),
+            _ => return,
+        };
+        let word = if step == Step::Undo { "undo" } else { "redo" };
+        let Some(e) = last.cloned() else {
+            self.message = Some(format!("nothing to {word}"));
+            return;
+        };
+        let (now, next) = match step {
+            Step::Undo => (e.to, e.from),
+            _ => (e.from, e.to),
+        };
+        let same = |p: &&fm_lang::params::Param| {
+            (p.kind, &p.label, &p.file, &p.key)
+                == (e.param.kind, &e.param.label, &e.param.file, &e.param.key)
+        };
+        // エディタなどで別の値になっていたら、その変更を消さないように手を出さない。
+        match self.params.iter().find(same) {
+            Some(p) if p.value == now => fx.push(Effect::SetParam {
+                param: p.clone(),
+                value: next,
+                step,
+            }),
+            _ => {
+                self.message = Some(format!(
+                    "cannot {word}: {} was changed elsewhere",
+                    e.param.label
+                ));
+            }
+        }
+    }
+
+    /// 値を書き換えたあとに呼ぶ。`params` は、読み直した新しい一覧。
+    pub fn param_written(
+        &mut self,
+        old: fm_lang::params::Param,
+        params: Vec<fm_lang::params::Param>,
+        step: Step,
+    ) {
+        self.params = params;
+        match step {
+            Step::Undo => self.redo.extend(self.undo.pop()),
+            Step::Redo => self.undo.extend(self.redo.pop()),
+            Step::Edit => {
+                let new = self.params.iter().find(|p| {
+                    (p.kind, &p.label, &p.file, &p.key)
+                        == (old.kind, &old.label, &old.file, &old.key)
+                });
+                if let Some(to) = new.map(|p| p.value.clone()).filter(|v| *v != old.value) {
+                    self.redo.clear();
+                    self.undo.push(ParamEdit {
+                        from: old.value.clone(),
+                        to,
+                        param: old.clone(),
+                    });
+                }
+            }
+        }
+        // 変わった行が見えていれば、そこへ移る。
+        let at = self
+            .visible_params()
+            .iter()
+            .position(|&i| self.params[i].label == old.label && self.params[i].kind == old.kind);
+        if let Some(at) = at {
+            self.param_selected = at;
+            self.show_param_row();
+        }
+    }
+
     /// Params タブのキー。編集中は文字を受け取り、Enter で確定、Esc で取り消す。
     fn params_key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
         if let Some(buf) = self.editing.as_mut() {
@@ -1370,7 +1571,11 @@ impl App {
                         .and_then(|&i| self.params.get(i))
                         .cloned()
                     {
-                        fx.push(Effect::SetParam { param: p, value });
+                        fx.push(Effect::SetParam {
+                            param: p,
+                            value,
+                            step: Step::Edit,
+                        });
                     }
                 }
                 KeyCode::Esc => self.editing = None,
@@ -1401,8 +1606,20 @@ impl App {
                     buf.pop();
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
+                // 打っている途中なら、打ち始める前の値に戻す。
+                KeyCode::Char('z') => {
+                    let visible = self.visible_params();
+                    let p = visible.get(self.param_selected).map(|&i| &self.params[i]);
+                    self.editing = p.map(|p| p.value.clone());
+                }
                 _ => {}
             }
+            return;
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && let KeyCode::Char(c) = k.code
+        {
+            self.undo_key(c, fx);
             return;
         }
         let visible = self.visible_params();
@@ -1430,6 +1647,11 @@ impl App {
             KeyCode::Esc => self.focus = Focus::Tree,
             _ => {}
         }
+        self.show_param_row();
+    }
+
+    /// 選んでいる値の行が見えるところまでスクロールする。
+    fn show_param_row(&mut self) {
         // 枠・表の見出し 2 行・下の全文 1 行を除いた高さ。
         let height = usize::from(view::areas(self).right.height.saturating_sub(5)).max(1);
         if self.param_selected < self.param_scroll {
@@ -1507,6 +1729,15 @@ impl App {
                     }
                     return;
                 }
+                // 編集中の行以外をクリックしたら、編集をやめる。
+                let on_row = inside(a.right).then(|| self.param_row_at(y)).flatten();
+                if self.editing.is_some() {
+                    if self.right == Right::Params && on_row == Some(self.param_selected) {
+                        self.focus = Focus::Terminal;
+                        return;
+                    }
+                    self.stop_editing();
+                }
                 if x == a.divider && y < a.bar.y {
                     self.dragging = true;
                 } else if inside(a.bar) {
@@ -1572,19 +1803,11 @@ impl App {
                         Right::Shell => self.focus = Focus::Terminal,
                         Right::Params => {
                             self.focus = Focus::Terminal;
-                            // 枠(1 行)と表の見出し(2 行)の下が、見えている先頭の行。
-                            let first = a.right.y + 3;
-                            if y >= first {
-                                let row = usize::from(y - first) + self.param_scroll;
-                                if let Some(p) = self
-                                    .visible_params()
-                                    .get(row)
-                                    .and_then(|&i| self.params.get(i))
-                                {
-                                    // クリックした行を、そのまま編集する。
-                                    self.param_selected = row;
-                                    self.editing = Some(p.value.clone());
-                                }
+                            // クリックした行を、そのまま編集する。空いた所なら、何も編集しない。
+                            if let Some(row) = on_row {
+                                self.param_selected = row;
+                                let i = self.visible_params()[row];
+                                self.editing = Some(self.params[i].value.clone());
                             }
                         }
                         Right::Target | Right::Branches => {
@@ -1903,7 +2126,8 @@ mod tests {
             fx,
             vec![Effect::SetParam {
                 param: p,
-                value: "600".into()
+                value: "600".into(),
+                step: Step::Edit,
             }]
         );
         assert!(a.editing.is_none());
@@ -2170,6 +2394,7 @@ mod tests {
         let map: BTreeMap<String, String> =
             [("cpu.alu".to_string(), "input rtl/a.v changed".to_string())].into();
         a.update(AppEvent::Checked(Ok(Checked {
+            missing: Vec::new(),
             outdated: map,
             last_ran: [("rtl.a".to_string(), (1_000, 2_000))].into(),
         })));
@@ -2468,6 +2693,148 @@ mod tests {
             Some(vec!["rtl.a".into(), "rtl.b".into()])
         );
         assert_eq!(a.group_jobs("rtl.a"), None);
+    }
+
+    #[test]
+    fn clicking_elsewhere_stops_editing_a_value() {
+        let p = |label: &str| fm_lang::params::Param {
+            kind: fm_lang::params::ParamKind::Variable,
+            label: label.into(),
+            file: "Flowfile".into(),
+            line: 1,
+            key: label.into(),
+            value: "1".into(),
+            ty: fm_lang::types::Ty::Str,
+        };
+        let mut a = app();
+        a.update(key(KeyCode::Char('p')));
+        a.params = vec![p("x"), p("y")];
+        a.params_all = true;
+        let click = |a: &mut App, column, row| {
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })))
+        };
+        let areas = view::areas(&a);
+        let (right, tree, notices) = (areas.right, areas.tree, areas.notices);
+        let first = right.y + 3;
+        let start = |a: &mut App| {
+            click(a, right.x + 5, first);
+            a.update(key(KeyCode::Char('2')));
+            assert_eq!(a.editing.as_deref(), Some("12"));
+        };
+        // 編集中の行なら、打った内容はそのまま。
+        start(&mut a);
+        click(&mut a, right.x + 5, first);
+        assert_eq!(a.editing.as_deref(), Some("12"));
+        // 空いた所: 編集はやめるが、Params の行は選んだまま。書き込みもしない。
+        assert!(click(&mut a, right.x + 5, first + 5).is_empty());
+        assert_eq!((a.editing.clone(), a.focus), (None, Focus::Terminal));
+        assert!(a.message.as_ref().unwrap().contains("Enter saves"));
+        // 別の行なら、そちらの編集に移る。
+        start(&mut a);
+        click(&mut a, right.x + 5, first + 1);
+        assert_eq!((a.editing.as_deref(), a.param_selected), (Some("1"), 1));
+        // Params の外と Ctrl-O でも。
+        for (x, y) in [(tree.x + 6, tree.y + 1), (notices.x + 2, notices.y + 1)] {
+            start(&mut a);
+            click(&mut a, x, y);
+            assert_eq!(a.editing, None);
+        }
+        start(&mut a);
+        a.update(AppEvent::Term(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        ))));
+        assert_eq!((a.editing.clone(), a.focus), (None, Focus::Tree));
+    }
+
+    #[test]
+    fn ctrl_z_and_ctrl_y_undo_and_redo_values() {
+        let ctrl = |c| {
+            AppEvent::Term(TermEvent::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        let p = |line, value: &str| fm_lang::params::Param {
+            kind: fm_lang::params::ParamKind::Variable,
+            label: "opt".into(),
+            file: "Flowfile".into(),
+            line,
+            key: "opt".into(),
+            value: value.into(),
+            ty: fm_lang::types::Ty::Str,
+        };
+        let mut a = app();
+        a.params = vec![p(1, "a")];
+        assert!(a.update(ctrl('z')).is_empty());
+        assert_eq!(a.message.as_deref(), Some("nothing to undo"));
+        a.param_written(p(1, "a"), vec![p(1, "b")], Step::Edit);
+        // 上に行が増えて場所が動いても、今の場所に書き戻す。
+        a.params = vec![p(5, "b")];
+        let set = |from: &str, value: &str, step| {
+            vec![Effect::SetParam {
+                param: p(5, from),
+                value: value.into(),
+                step,
+            }]
+        };
+        assert_eq!(a.update(ctrl('z')), set("b", "a", Step::Undo));
+        a.param_written(p(5, "b"), vec![p(5, "a")], Step::Undo);
+        assert!(a.update(ctrl('z')).is_empty());
+        assert_eq!(a.update(ctrl('y')), set("a", "b", Step::Redo));
+        a.param_written(p(5, "a"), vec![p(5, "b")], Step::Redo);
+        // ほかで変えられていたら、手を出さない。
+        a.params = vec![p(5, "someone else's")];
+        assert!(a.update(ctrl('z')).is_empty());
+        assert!(a.message.as_ref().unwrap().contains("changed elsewhere"));
+        // 新しく変えたら、やり直しはなくなる。
+        a.params = vec![p(5, "b")];
+        a.param_written(p(5, "b"), vec![p(5, "a")], Step::Undo);
+        a.param_written(p(5, "a"), vec![p(5, "c")], Step::Edit);
+        assert!(a.update(ctrl('y')).is_empty());
+        // 確認の窓の Ctrl+Y は、実行にしない。Ctrl と一緒の文字はコマンドにもならない。
+        a.confirm = Some(Confirm::default());
+        assert!(a.update(ctrl('y')).is_empty());
+        assert!(a.confirm.is_some());
+        a.confirm = None;
+        assert!(a.update(ctrl('r')).is_empty());
+    }
+
+    #[test]
+    fn warnings_about_an_edit_go_away_when_fixed() {
+        let mut a = app();
+        a.vars = vec![
+            ("lib".into(), "libs/typo.lib".into()),
+            ("dir".into(), "libs".into()),
+            ("mode".into(), "lib".into()),
+        ];
+        let checked = |missing| {
+            AppEvent::Checked(Ok(Checked {
+                missing,
+                ..Checked::default()
+            }))
+        };
+        let missing = vec![fm_engine::check::Missing {
+            path: "libs/typo.lib".into(),
+            jobs: vec!["rtl.a".into()],
+        }];
+        a.update(checked(missing.clone()));
+        assert_eq!(a.notices.len(), 1);
+        assert!(a.message.as_ref().unwrap().starts_with("warning"));
+        assert_eq!(a.missing_for("lib"), Some("libs/typo.lib"));
+        assert_eq!(a.missing_for("dir"), Some("libs/typo.lib"));
+        assert_eq!(a.missing_for("mode"), None);
+        // 確かめ直しても重ならず、下の行の文も出し直さない。
+        a.message = None;
+        a.update(checked(missing));
+        assert_eq!((a.notices.len(), a.message.is_none()), (1, true));
+        a.update(checked(Vec::new()));
+        assert!(a.notices.is_empty() && a.missing_for("lib").is_none());
     }
 
     #[test]

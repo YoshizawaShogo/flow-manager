@@ -13,6 +13,12 @@ pub fn lint(ctx: &Ctx<'_>, strict: bool) -> anyhow::Result<ExitCode> {
         Ok(out) => {
             let mut all = out.warnings;
             all.extend(out.lints);
+            for m in fm_engine::check::missing_inputs(&ws, &out.graph) {
+                let at = out.graph.target(&m.jobs[0]);
+                let at = at.and_then(|t| t.location.as_ref());
+                let loc = at.map(|l| fm_lang::Loc::new(l.file.clone(), l.line));
+                all.push(fm_lang::Diag::warning(loc.as_ref(), m.to_string()));
+            }
             report_diags(&all);
             if all.is_empty() {
                 info!("no problems found ({} target(s))", out.graph.targets.len());

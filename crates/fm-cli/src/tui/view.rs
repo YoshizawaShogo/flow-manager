@@ -439,6 +439,7 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
             "p Params",
             "values the flow uses; Enter to edit, a to show all",
         ),
+        key("Ctrl+Z / Y", "undo / redo a value changed in Params"),
         key("t Shell", "a normal shell (you can run fm commands here)"),
         key("h Help", "this page"),
         Line::raw(""),
@@ -1512,7 +1513,13 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
                 Style::new().fg(Color::Black).bg(Color::White),
             )
         } else {
-            Span::styled(fit_head(&p.value, value_w), row_style)
+            match app.missing_for(&p.label) {
+                Some(_) => Span::styled(
+                    fit_head(&format!("! {}", p.value), value_w),
+                    row_style.fg(Color::Yellow),
+                ),
+                None => Span::styled(fit_head(&p.value, value_w), row_style),
+            }
         };
         lines.push(Line::from(vec![
             Span::styled(
@@ -1560,7 +1567,13 @@ fn draw_params(f: &mut Frame<'_>, app: &App, area: Rect, focused: bool) {
                 ),
                 Span::styled(format!(": {}", p.ty), dim),
                 Span::raw(format!(" = {}", p.value)),
-                Span::styled("   click or Enter to edit", dim),
+                match app.missing_for(&p.label) {
+                    Some(path) => Span::styled(
+                        format!("   ! {path} does not exist, and no job makes it"),
+                        Style::new().fg(Color::Yellow),
+                    ),
+                    None => Span::styled("   click or Enter to edit", dim),
+                },
             ]),
         };
         let r = Rect::new(area.x, area.y + area.height - 1, area.width, 1);

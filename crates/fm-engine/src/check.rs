@@ -3,8 +3,10 @@
 //! 入力ファイルを監視することはしない。TUI か GUI が確かめ直したときに `.fm/checked` を更新し、
 //! 開いているほかの画面(GUI)はそれと fm 自身の記録だけを見て、変わっていれば読み直す。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::SystemTime;
+
+use fm_graph::Graph;
 
 use crate::{RunOptions, StateDb, Workspace};
 
@@ -15,6 +17,62 @@ pub struct Checked {
     pub outdated: BTreeMap<String, String>,
     /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。`.fm/state.jsonl` の記録から。
     pub last_ran: HashMap<String, (u64, u64)>,
+    /// 存在せず、どのジョブも作らない入力。
+    pub missing: Vec<Missing>,
+}
+
+/// 存在せず、どのジョブも作らない入力(パスの書き間違いか、まだ置いていないファイル)。
+///
+/// 今ないだけのもの(どれかのジョブの Output にあるもの)は含めない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missing {
+    pub path: String,
+    /// それを Input に書いているジョブ。
+    pub jobs: Vec<String>,
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no such file: {} (input of {}; no job makes it)",
+            self.path,
+            self.jobs.join(", ")
+        )
+    }
+}
+
+pub fn missing_inputs(ws: &Workspace, graph: &Graph) -> Vec<Missing> {
+    let made: HashSet<&str> = graph
+        .targets
+        .iter()
+        .flat_map(|t| t.outputs.iter().map(|(_, o)| o.as_str()))
+        .collect();
+    let branch = crate::branch::current(ws);
+    let mut out: Vec<Missing> = Vec::new();
+    for t in &graph.targets {
+        // ブランチのスコープの外は動かさないので、問わない。
+        if branch
+            .as_ref()
+            .is_some_and(|b| !b.targets.contains(&t.name))
+        {
+            continue;
+        }
+        for (_, path) in &t.inputs {
+            if made.contains(path.as_str()) || ws.view(path).exists() {
+                continue;
+            }
+            match out.iter_mut().find(|m| &m.path == path) {
+                Some(m) if m.jobs.contains(&t.name) => {}
+                Some(m) => m.jobs.push(t.name.clone()),
+                None => out.push(Missing {
+                    path: path.clone(),
+                    jobs: vec![t.name.clone()],
+                }),
+            }
+        }
+    }
+    out
 }
 
 /// 今の中間表現で確かめる(`fm build` はしない)。
@@ -37,6 +95,7 @@ pub fn check(ws: &Workspace) -> anyhow::Result<Checked> {
     Ok(Checked {
         outdated: p.will_run,
         last_ran,
+        missing: missing_inputs(ws, &graph),
     })
 }
 
@@ -66,6 +125,27 @@ pub fn stamp(ws: &Workspace) -> Vec<Option<SystemTime>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_nobody_makes_are_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let flow = "Target make\n    Input\n        s = here.txt\n    Output\n        o = out/x\n    Run\n        cp ${s} ${o}\n\
+Target a\n    Input\n        i = out/x\n        j = typo.txt\n    Run\n        cat ${i} ${j}\n\
+Target b\n    Input\n        j = typo.txt\n    Run\n        cat ${j}\n";
+        std::fs::write(dir.path().join("Flowfile"), flow).unwrap();
+        std::fs::write(dir.path().join("here.txt"), "").unwrap();
+        let ws = Workspace::find(dir.path(), None).unwrap();
+        crate::compile(&ws).unwrap_or_else(|e| panic!("{e:?}"));
+        // out/x は今なくても make が作るので、問題にしない。
+        let missing = check(&ws).unwrap().missing;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            missing[0].to_string(),
+            "no such file: typo.txt (input of a, b; no job makes it)"
+        );
+        std::fs::write(dir.path().join("typo.txt"), "").unwrap();
+        assert!(check(&ws).unwrap().missing.is_empty());
+    }
 
     #[test]
     fn announcing_moves_the_stamp() {
