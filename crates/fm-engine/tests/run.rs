@@ -1348,3 +1348,56 @@ fn a_run_tells_how_many_jobs_it_may_use_while_it_goes() {
     assert_eq!(busy, [2, 1]);
     assert_eq!(mine(), 0);
 }
+
+#[test]
+fn renaming_a_branch_takes_what_points_to_it_along() {
+    use fm_engine::lock::{JobLock, TryLock};
+    use fm_engine::merge::{self, Status};
+    let main = setup("Target a\n    Input\n        s = a.src\n    Run\n        cat ${s}\n");
+    write(&main, "a.src", "v1\n");
+    assert!(run(&main, &[]).0);
+    let graph = compile(&main.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&main.ws.state_dir()).unwrap();
+    use fm_engine::branch;
+    branch::create(&main.ws, &graph, &state, "one", &["a".into()]).unwrap();
+    drop(state);
+    let at = |n: &str| Workspace {
+        root: branch::branch_dir(&main.ws, n),
+        variant: None,
+    };
+    merge::request(&at("one"), "please").unwrap();
+    merge::reject(&main.ws, "one").unwrap();
+    branch::copy(&main.ws, "one", "copy").unwrap();
+    std::fs::write(at("one").root.join("a.src"), "v2\n").unwrap();
+
+    let rename = |a: &str, b: &str| branch::rename(&main.ws, a, b);
+    for (a, b) in [
+        ("one", "copy"),
+        ("one", "Bad Name"),
+        ("one", "main"),
+        ("main", "x"),
+        ("no", "x"),
+    ] {
+        assert!(rename(a, b).is_err(), "{a} -> {b}");
+    }
+    // 動いている間は変えない。
+    let held = JobLock::try_acquire(&at("one"), "a", "run").unwrap();
+    assert!(
+        rename("one", "two")
+            .unwrap_err()
+            .to_string()
+            .contains("running")
+    );
+    assert!(matches!(held, TryLock::Acquired(_)));
+    drop(held);
+
+    rename("one", "two").unwrap();
+    assert!(!at("one").root.exists());
+    let two = branch::current(&at("two")).unwrap();
+    assert_eq!(two.name, "two");
+    assert_eq!(merge::status(&main.ws, "two"), Status::Rejected);
+    let changed = merge::changes(&main.ws, "two").unwrap();
+    assert_eq!(changed[0].path, "a.src");
+    let copy = branch::current(&at("copy")).unwrap();
+    assert_eq!(copy.copied_from.as_deref(), Some("two"));
+}

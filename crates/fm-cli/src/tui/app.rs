@@ -150,12 +150,20 @@ impl MergeAsk {
     }
 }
 
-/// 新しいブランチの名前を聞く窓。
+/// 何のために名前を聞くか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Naming {
+    Copy,
+    /// 本体から、このジョブやグループを範囲にして作る。
+    Create(Vec<String>),
+    Rename,
+}
+
+/// ブランチの名前を聞く窓。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyAsk {
     pub from: String,
-    /// 範囲を決めて本体から作るなら、そのジョブやグループ。`None` は `from` の複製。
-    pub scope: Option<Vec<String>>,
+    pub what: Naming,
     pub name: String,
 }
 
@@ -284,6 +292,12 @@ pub enum Effect {
     },
     /// 複製の名前を聞く窓を出す。
     AskCopy(String),
+    /// 新しい名前を聞く窓を出す。
+    AskRename(String),
+    RenameBranch {
+        from: String,
+        to: String,
+    },
     CopyBranch {
         from: String,
         name: String,
@@ -1101,16 +1115,21 @@ impl App {
                 ));
                 fx.push(Effect::PreviewMerge { into, from });
             }
-            Link::Copy { from } => {
+            Link::Copy { ref from } | Link::Rename { ref from } => {
+                let from = from.clone();
                 if self.confirm.is_some() || self.merge.is_some() || self.reload.is_some() {
                     self.message
-                        .set("answer this first, then copy again from the GUI".into());
+                        .set("answer this first, then ask again from the GUI".into());
                     return;
                 }
                 self.menu = false;
                 self.show_left(Left::Branches, fx);
                 self.branch_at.clone_from(&from);
-                self.ask_copy(from);
+                if matches!(m, Link::Rename { .. }) {
+                    self.ask_rename(from);
+                } else {
+                    self.ask_copy(from);
+                }
             }
             Link::Merged { .. } | Link::Raise => {}
         }
@@ -2343,9 +2362,32 @@ impl App {
             .unwrap_or_default();
         self.copy = Some(CopyAsk {
             from,
-            scope: None,
+            what: Naming::Copy,
             name,
         });
+    }
+
+    /// 名前を変える窓を出す。今の名前から直せるように、入れておく。
+    pub fn ask_rename(&mut self, from: String) {
+        self.copy = Some(CopyAsk {
+            name: from.clone(),
+            from,
+            what: Naming::Rename,
+        });
+    }
+
+    /// 名前を変え終えた。
+    pub fn renamed(&mut self, from: &str, to: &str) {
+        if let Some(h) = self.health.remove(from) {
+            self.health.insert(to.into(), h);
+        }
+        if self.branch_at == from {
+            self.branch_at = to.into();
+        }
+        if self.branch.as_deref() == Some(from) {
+            self.branch = Some(to.into());
+        }
+        self.message.set(format!("renamed {from} to {to}"));
     }
 
     /// 今選んでいるものからブランチを作るなら、その範囲。作られた子は、それを作る親で表す。
@@ -2391,7 +2433,7 @@ impl App {
             .unwrap_or_default();
         self.copy = Some(CopyAsk {
             from: MAIN.into(),
-            scope: Some(scope),
+            what: Naming::Create(scope),
             name,
         });
     }
@@ -2436,15 +2478,26 @@ impl App {
             self.message.set("cancelled".into());
             return;
         }
-        self.message.set(format!("making branch {}…", c.name));
-        fx.push(match c.scope {
-            Some(scope) => Effect::CreateBranch {
+        if c.what == Naming::Rename && c.name == c.from {
+            self.message.set("the name is the same".into());
+            return;
+        }
+        self.message.set(match c.what {
+            Naming::Rename => format!("renaming {}…", c.from),
+            _ => format!("making branch {}…", c.name),
+        });
+        fx.push(match c.what {
+            Naming::Create(scope) => Effect::CreateBranch {
                 name: c.name,
                 scope,
             },
-            None => Effect::CopyBranch {
+            Naming::Copy => Effect::CopyBranch {
                 from: c.from,
                 name: c.name,
+            },
+            Naming::Rename => Effect::RenameBranch {
+                from: c.from,
+                to: c.name,
             },
         });
     }
@@ -3847,6 +3900,22 @@ mod tests {
         let l = view::merge_layout(&a).unwrap();
         assert!(click(&mut a, l.cancel).is_empty() && a.merge.is_none());
         assert_eq!(answer(), Err("cancelled in the TUI".into()));
+        // 名前の変更も GUI から頼める。今の名前から直せる。
+        a.update(AppEvent::Gui(Link::Rename { from: "y".into() }));
+        assert_eq!(a.copy.as_ref().unwrap().name, "y");
+        assert!(a.update(key(KeyCode::Enter)).is_empty(), "same name");
+        a.ask_rename("y".into());
+        a.update(key(KeyCode::Char('2')));
+        assert_eq!(
+            a.update(key(KeyCode::Enter)),
+            [Effect::RenameBranch {
+                from: "y".into(),
+                to: "y2".into()
+            }]
+        );
+        a.branch_at = "y".into();
+        a.renamed("y", "y2");
+        assert_eq!(a.branch_at, "y2");
         // 複製も GUI から頼める。名前はここで聞く。
         a.update(AppEvent::Gui(Link::Copy {
             from: "main".into(),
@@ -4166,7 +4235,7 @@ mod tests {
         let help = view::menu_help(&a, view::Button::MakeBranch);
         assert_eq!(help, "it will work on what is selected now: rtl, cpu.alu");
         // グループにまとめ、作られた子は親で表す。
-        assert_eq!(c.scope.unwrap(), ["rtl", "cpu.alu"]);
+        assert_eq!(c.what, Naming::Create(vec!["rtl".into(), "cpu.alu".into()]));
         assert_eq!(c.name, "rtl");
         assert_eq!(
             a.update(key(KeyCode::Enter)),

@@ -30,6 +30,8 @@ pub enum Message {
     Merge { into: String, from: String },
     /// GUI から: このブランチ(か `main`)を複製したい。名前は TUI が聞く。
     Copy { from: String },
+    /// GUI から: このブランチの名前を変えたい。新しい名前は TUI が聞く。
+    Rename { from: String },
     /// TUI から: `Merge` の結果。やめたときは `Err`。
     Merged {
         into: String,

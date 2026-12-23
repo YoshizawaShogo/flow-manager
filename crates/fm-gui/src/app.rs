@@ -550,6 +550,7 @@ impl GuiApp {
                     link.send(match a {
                         Ask::Merge { into, from } => Message::Merge { into, from },
                         Ask::Copy { from } => Message::Copy { from },
+                        Ask::Rename { from } => Message::Rename { from },
                     });
                 }
             }
@@ -590,7 +591,7 @@ impl GuiApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Message::Merge { .. } | Message::Copy { .. } => {}
+                Message::Merge { .. } | Message::Copy { .. } | Message::Rename { .. } => {}
             }
         }
         if !open {

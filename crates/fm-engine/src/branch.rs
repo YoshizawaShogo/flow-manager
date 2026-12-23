@@ -291,6 +291,53 @@ fn make_dir(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("cannot create {}", dir.display()))
 }
 
+/// ブランチの名前を変える。`ws` は本体。中のジョブが動いている間は断る。
+///
+/// 本体の側のマージの判断と、ほかのブランチの「どれの複製か」も、新しい名前にする。
+pub fn rename(ws: &Workspace, from: &str, to: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        from != crate::merge::MAIN,
+        "main is the main work directory; it has no other name"
+    );
+    let src = branch_dir(ws, from);
+    let Some(mut meta) = read_meta(&src) else {
+        anyhow::bail!("no branch named {from}; see `fm branch`");
+    };
+    check_name(ws, to)?;
+    let at = Workspace {
+        root: src.clone(),
+        variant: None,
+    };
+    // 終わるまで持っておき、途中で動き始めないようにする。
+    let mut locks = Vec::new();
+    for t in &meta.targets {
+        match crate::lock::JobLock::try_acquire(&at, t, "fm branch rename")? {
+            crate::lock::TryLock::Acquired(l) => locks.push(l),
+            crate::lock::TryLock::Held(_) => {
+                anyhow::bail!("{t} is running in {from}; rename it when the run is done")
+            }
+        }
+    }
+    let dst = branch_dir(ws, to);
+    fs::rename(&src, &dst).with_context(|| format!("cannot rename branch {from}"))?;
+    meta.name = to.to_string();
+    if let Err(e) = write_meta(&dst, &meta) {
+        // 名前の食い違ったものを残さない。
+        let _ = fs::rename(&dst, &src);
+        return Err(e.context(format!("cannot rename branch {from}")));
+    }
+    drop(locks);
+    // ここからは表示のためのもので、できなくても名前の変更は済んでいる。
+    crate::merge::rename_decision(ws, from, to);
+    for mut b in list(ws) {
+        if b.copied_from.as_deref() == Some(from) {
+            b.copied_from = Some(to.to_string());
+            let _ = write_meta(&branch_dir(ws, &b.name), &b);
+        }
+    }
+    Ok(())
+}
+
 /// ブランチを複製する(試しに取り込んで動かしてみるときなど)。`ws` は本体。
 ///
 /// 中身・ジョブの記録・履歴を引き継ぎ、自分のものになる。比べる元(`base`)も元のブランチと同じなので、

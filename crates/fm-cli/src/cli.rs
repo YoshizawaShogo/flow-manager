@@ -183,6 +183,13 @@ pub enum BranchAction {
         /// Name of the copy
         name: String,
     },
+    /// Give a branch another name
+    Rename {
+        /// Its name now
+        from: String,
+        /// Its new name
+        to: String,
+    },
     /// Delete a branch
     Delete { name: String },
 }

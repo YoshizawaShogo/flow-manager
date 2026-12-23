@@ -23,7 +23,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use fm_engine::managed::Undecided;
 use fm_engine::tree::TreeNode;
 
-use super::app::{App, Focus, Left, Level, Open, Pick, Right, Shown};
+use super::app::{App, Focus, Left, Level, Naming, Open, Pick, Right, Shown};
 
 pub const MIN_LEFT: u16 = 24;
 pub const MIN_RIGHT: u16 = 20;
@@ -1666,6 +1666,11 @@ fn branch_lines(app: &App) -> Vec<Row> {
             },
         )
     };
+    let rename = button(
+        "Rename it…".into(),
+        Color::Cyan,
+        Effect::AskRename(name.clone()),
+    );
     let differs = !b.changes.is_empty();
     if name == here {
         out.push(run);
@@ -1680,6 +1685,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
             ));
         }
         out.push(copy);
+        out.push(rename);
         return out;
     }
     out.push(button(
@@ -1689,6 +1695,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
     ));
     out.push(run);
     out.push(copy);
+    out.push(rename);
     if here != MAIN {
         out.push(take(&name));
         return out;
@@ -2433,18 +2440,25 @@ pub struct CopyLayout {
     pub cancel: Rect,
 }
 
-const COPY_YES: &str = "[Make (Enter)]";
 const COPY_CANCEL: &str = "[Cancel (Esc)]";
+
+fn copy_yes(what: &Naming) -> &'static str {
+    match what {
+        Naming::Rename => "[Rename (Enter)]",
+        _ => "[Make (Enter)]",
+    }
+}
 
 pub fn copy_layout(app: &App) -> Option<CopyLayout> {
     let c = app.copy.as_ref()?;
     // 範囲を決めて作るときは、選び直し方の 1 行が増える。
-    let lines = if c.scope.is_some() { 8 } else { 7 };
+    let create = matches!(c.what, Naming::Create(_));
+    let lines = if create { 8 } else { 7 };
     let (w, h) = (60.min(app.size.0), lines.min(app.size.1));
     let area = Rect::new((app.size.0 - w) / 2, (app.size.1 - h) / 2, w, h);
     let len = |s: &str| u16::try_from(s.len()).unwrap_or(0);
     let y = area.y + h.saturating_sub(2);
-    let yes = Rect::new(area.x + 2, y, len(COPY_YES), 1);
+    let yes = Rect::new(area.x + 2, y, len(copy_yes(&c.what)), 1);
     let cancel = Rect::new(yes.x + yes.width + 2, y, len(COPY_CANCEL), 1);
     Some(CopyLayout { area, yes, cancel })
 }
@@ -2454,12 +2468,16 @@ fn draw_copy(f: &mut Frame<'_>, app: &App) {
         return;
     };
     let dim = Style::new().fg(Color::Gray);
-    let (title, about) = match &c.scope {
-        Some(s) => (
+    let (title, about) = match &c.what {
+        Naming::Create(s) => (
             " Make a branch ".to_string(),
             format!("Works on: {}", s.join(", ")),
         ),
-        None => (
+        Naming::Rename => (
+            format!(" Rename {} ", c.from),
+            "Its files, results and merge request stay as they are.".into(),
+        ),
+        Naming::Copy => (
             format!(" Copy {} ", c.from),
             format!("{} stays as it is.", c.from),
         ),
@@ -2473,14 +2491,14 @@ fn draw_copy(f: &mut Frame<'_>, app: &App) {
         Line::styled("      a-z, 0-9, _ and - only", dim),
         Line::styled(fit_head(&about, width).trim_end().to_string(), dim),
     ];
-    if c.scope.is_some() {
+    if matches!(c.what, Naming::Create(_)) {
         let how = "To change that: Esc, select other jobs, then B again";
         lines.push(Line::styled(how, dim));
     }
     lines.extend([
         Line::raw(""),
         Line::from(vec![
-            Span::styled(COPY_YES, press(Color::Green)),
+            Span::styled(copy_yes(&c.what), press(Color::Green)),
             Span::raw("  "),
             Span::styled(COPY_CANCEL, press(Color::White)),
         ]),

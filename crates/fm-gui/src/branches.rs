@@ -43,7 +43,7 @@ enum Step {
     Check(String, String),
     /// TUI に渡し、答えを待っている。
     Asked(String, String),
-    /// 複製を TUI に頼んだ: (元, そのときにあったブランチ)。
+    /// 複製か名前の変更を TUI に頼んだ: (元, そのときにあったブランチ)。
     Copying(String, Vec<String>),
     Done {
         into: String,
@@ -62,6 +62,7 @@ type Reply = (String, String, Preview);
 pub enum Ask {
     Merge { into: String, from: String },
     Copy { from: String },
+    Rename { from: String },
 }
 
 pub struct Branches {
@@ -227,7 +228,9 @@ impl Branches {
             Some(Ask::Merge { into, from }) => {
                 self.step = Step::Asked(into.clone(), from.clone());
             }
-            Some(Ask::Copy { from }) => self.step = Step::Copying(from.clone(), self.names()),
+            Some(Ask::Copy { from } | Ask::Rename { from }) => {
+                self.step = Step::Copying(from.clone(), self.names())
+            }
             None => {}
         }
         ask
@@ -449,8 +452,7 @@ impl Branches {
             Step::Copying(a, _) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    let text =
-                        format!("Now answer in the TUI: it asks for the name of the copy of {a}.");
+                    let text = format!("Now answer in the TUI: it asks for the new name ({a}).");
                     ui.label(RichText::new(text).size(15.0));
                     if ui.button("Back").clicked() {
                         self.step = Step::Into(a.clone());
@@ -464,6 +466,9 @@ impl Branches {
                     ui.add_enabled_ui(linked, |ui| {
                         if big_button(ui, &format!("Send to the TUI: copy {a}"), FROM).clicked() {
                             copy = Some(Ask::Copy { from: a.clone() });
+                        }
+                        if a != MAIN && ui.button("Send to the TUI: rename it").clicked() {
+                            copy = Some(Ask::Rename { from: a.clone() });
                         }
                     });
                     ui.label(if linked {

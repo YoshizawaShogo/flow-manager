@@ -134,6 +134,11 @@ enum Ended {
     Back(Option<usize>),
 }
 
+/// コマンドで名前を変えたときも、覚えている画面を合わせる。
+pub fn renamed(ws: &Workspace, from: &str, to: &str) {
+    saved::rename(ws, from, to);
+}
+
 /// 本体が読めないとき: 読めるブランチを開く(前に見ていたものを先に)。なければ、理由を出して終わる。
 fn open_another(
     ctx: &Ctx<'_>,
@@ -310,6 +315,7 @@ fn event_loop(
             run_everything(app, tx, ws, &mut link, jobs);
         }
     }
+    let opened_as = app.branch.clone();
     let mut looked = Instant::now();
     if let Some(name) = &reopen {
         let _ = tx.send(AppEvent::Restore(name.clone()));
@@ -401,6 +407,13 @@ fn event_loop(
             // 次に始めるブランチは、最初に起動したものだけが覚える。
             let last = closed_in.as_deref().unwrap_or(app.here());
             saved::save(app, ws, how.next.is_none().then_some(last));
+            // 開いた側は前の名前しか知らないので、変わっていれば伝わるように書き残す。
+            if let (Some(file), Some(was)) = (how.next, &opened_as)
+                && was != app.here()
+                && std::fs::metadata(file).is_ok_and(|m| m.len() == 0)
+            {
+                let _ = std::fs::write(file, format!("\n{}", app.here()));
+            }
             if let Some(path) = &dump {
                 let _ = std::fs::write(path, &last_screen);
             }
@@ -443,6 +456,20 @@ fn execute_effect(
             });
         }
         Effect::AskCopy(from) => app.ask_copy(from),
+        Effect::AskRename(from) => app.ask_rename(from),
+        Effect::RenameBranch { from, to } => {
+            match fm_engine::branch::rename(&main_of(ws), &from, &to) {
+                Ok(()) => {
+                    saved::rename(ws, &from, &to);
+                    app.renamed(&from, &to);
+                }
+                Err(e) => {
+                    app.message.set("not renamed; see notices".into());
+                    app.notify(Level::Error, None, format!("{e:#}"));
+                }
+            }
+            refresh_branches(app, ws, tx);
+        }
         Effect::CopyBranch { from, name } => {
             let (main, tx) = (main_of(ws), tx.clone());
             std::thread::spawn(move || {
@@ -981,7 +1008,7 @@ fn switch_branch(
     // 幅などは、保存したものを通して移った先に引き継ぐ。
     saved::save(app, ws, None);
     loop {
-        match open_branch(terminal, paused, ws, &goto, list) {
+        match open_branch(terminal, paused, ws, &mut goto, list) {
             Ok(None) => return Ended::Quit(goto.name),
             Ok(Some(next)) if next.name == app.here() => {
                 app.message.set(format!("back in {}", next.name));
@@ -1029,7 +1056,7 @@ fn open_branch(
     terminal: &mut ratatui::DefaultTerminal,
     paused: &AtomicBool,
     ws: &Workspace,
-    goto: &Goto,
+    goto: &mut Goto,
     list: bool,
 ) -> anyhow::Result<Option<Goto>> {
     let exe = fm_sandbox::current_exe()?;
@@ -1061,6 +1088,10 @@ fn open_branch(
         return Ok(Some(next));
     }
     anyhow::ensure!(status.success(), "it ended with {status}");
+    // 空の 1 行目に続くのは、そこで終了したことと、変わったあとの名前。
+    if let Some(name) = next.strip_prefix('\n') {
+        goto.name = name.to_string();
+    }
     Ok(None)
 }
 

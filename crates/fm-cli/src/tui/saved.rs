@@ -85,11 +85,37 @@ fn save_to(dir: &Path, app: &App, ws: &Workspace, last: Option<&str>) -> std::io
     if let Some(l) = last {
         s.branch = l.to_string();
     }
+    write(dir, ws, &s)
+}
+
+fn write(dir: &Path, ws: &Workspace, s: &Saved) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = file(dir, ws);
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&s)?)?;
+    std::fs::write(&tmp, serde_json::to_string_pretty(s)?)?;
     std::fs::rename(tmp, path)
+}
+
+/// ブランチの名前が変わったので、覚えている画面も新しい名前にする。
+pub fn rename(ws: &Workspace, from: &str, to: &str) {
+    if let Some(d) = dir() {
+        let _ = rename_in(&d, ws, from, to);
+    }
+}
+
+fn rename_in(dir: &Path, ws: &Workspace, from: &str, to: &str) -> std::io::Result<()> {
+    let mut s = load_from(dir, ws);
+    let before = s.clone();
+    if let Some(v) = s.views.remove(from) {
+        s.views.insert(to.to_string(), v);
+    }
+    if s.branch == from {
+        s.branch = to.to_string();
+    }
+    if s == before {
+        return Ok(());
+    }
+    write(dir, ws, &s)
 }
 
 impl View {
@@ -194,6 +220,10 @@ mod tests {
         a.show_left(Left::Branches, &mut Vec::new());
         save_to(dir.path(), &a, &ws, Some("dev")).unwrap();
 
+        // 名前が変わったら、覚えているものも付いていく。
+        rename_in(dir.path(), &ws, "dev", "dev2").unwrap();
+        assert_eq!(load_from(dir.path(), &ws).last(), Some("dev2"));
+        rename_in(dir.path(), &ws, "dev2", "dev").unwrap();
         // なくなったブランチの分は、次に閉じたときに捨てる。
         a.branch = Some("old".into());
         save_to(dir.path(), &a, &ws, None).unwrap();

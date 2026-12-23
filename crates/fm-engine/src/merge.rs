@@ -93,6 +93,14 @@ fn decision_path(ws: &Workspace, name: &str) -> PathBuf {
     ws.fm_dir().join("merges").join(format!("{name}.json"))
 }
 
+/// ブランチの名前が変わったので、本体の判断の記録も合わせる。
+pub(crate) fn rename_decision(ws: &Workspace, from: &str, to: &str) {
+    let (old, new) = (decision_path(ws, from), decision_path(ws, to));
+    // 前に同じ名前だった、別のブランチの判断を引き継がない。
+    let _ = fs::remove_file(&new);
+    let _ = fs::rename(old, new);
+}
+
 /// ブランチの中から、マージを依頼する。
 pub fn request(ws: &Workspace, message: &str) -> anyhow::Result<BranchMeta> {
     let Some(meta) = branch::current(ws) else {

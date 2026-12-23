@@ -24,6 +24,16 @@ pub fn run(ctx: &Ctx<'_>, action: Option<&BranchAction>) -> anyhow::Result<ExitC
             info!("copied {from} to branch {name}; enter it with `fm switch {name}`");
             Ok(ExitCode::SUCCESS)
         }
+        Some(BranchAction::Rename { from, to }) => {
+            let main = fm_engine::Workspace {
+                root: branch::main_root(&ws),
+                variant: None,
+            };
+            branch::rename(&main, from, to)?;
+            crate::tui::renamed(&ws, from, to);
+            info!("renamed branch {from} to {to}");
+            Ok(ExitCode::SUCCESS)
+        }
         Some(BranchAction::Delete { name }) => delete(&ws, name),
     }
 }
