@@ -20,6 +20,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
+use fm_engine::tree::TreeNode;
+
 use super::app::{App, Focus, Level, Open, Pick, Right, Shown};
 
 pub const MIN_LEFT: u16 = 24;
@@ -660,9 +662,21 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
     let now = fm_engine::hash::now_ms();
     let rows = app.rows();
     let height = usize::from(inner.height.saturating_sub(TREE_HEADER));
+    // 最後の列は、グループの `group (12/12)` が入る幅にする。
+    let count = |n: &TreeNode| {
+        let (done, total, _) = app.summary(n);
+        if n.is_target {
+            // 自分も動き、子も持つジョブ(ManagedTarget)。
+            format!("{done}/{total}")
+        } else {
+            format!("group ({done}/{total})")
+        }
+    };
+    let groups = rows.iter().filter(|(_, n)| !n.children.is_empty());
+    let took_w = groups.map(|(_, n)| count(n).len()).fold(TOOK_W, usize::max);
     // 名前・開始時刻・所要時間の 3 列を " │ " で区切る。
     let name_w = usize::from(inner.width)
-        .saturating_sub(STARTED_W + TOOK_W + 6)
+        .saturating_sub(STARTED_W + took_w + 6)
         .max(8);
     let rule = Style::new().fg(Color::DarkGray);
     let sep = Span::styled(" │ ", rule);
@@ -673,14 +687,14 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
             sep.clone(),
             Span::styled(format!("{:>STARTED_W$}", "started"), head_style),
             sep.clone(),
-            Span::styled(format!("{:>TOOK_W$}", "took"), head_style),
+            Span::styled(format!("{:>took_w$}", "took"), head_style),
         ]),
         Line::styled(
             format!(
                 "{}┼{}┼{}",
                 "─".repeat(name_w + 1),
                 "─".repeat(STARTED_W + 2),
-                "─".repeat(TOOK_W + 1)
+                "─".repeat(took_w + 1)
             ),
             rule,
         ),
@@ -713,8 +727,16 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                     };
                     (shown, started.unwrap_or_default(), took.unwrap_or_default())
                 } else {
-                    let (done, total, rep) = app.summary(node);
-                    (rep, String::new(), format!("{done}/{total}"))
+                    let (_, _, rep) = app.summary(node);
+                    // グループの開始時刻は、中でいちばん新しいもの(最後にいつ動いたか)。
+                    let last = node
+                        .targets()
+                        .iter()
+                        .filter_map(|t| app.ran(t))
+                        .map(|(t, _)| t)
+                        .max();
+                    let started = last.map(|t| when(t, now, app.tz_offset));
+                    (rep, started.unwrap_or_default(), count(node))
                 };
                 let (m, mstyle) = mark(app, shown);
                 let indent = "  ".repeat(*depth);
@@ -753,7 +775,7 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                     sep.clone(),
                     Span::styled(format!("{started:>STARTED_W$}"), dim),
                     sep.clone(),
-                    Span::styled(format!("{took:>TOOK_W$}"), dim),
+                    Span::styled(format!("{took:>took_w$}"), dim),
                 ])
             }),
     );
@@ -2110,6 +2132,38 @@ mod tests {
         assert_eq!(fit_tail("tools.synth.effort", 10), "…th.effort");
         assert_eq!(fit_tail("abc", 5), "abc  ");
         assert_eq!(fit_head("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn a_group_says_so_and_shows_its_latest_start() {
+        let info = |name: &str, order| TargetInfo {
+            name: name.into(),
+            parent: None,
+            deps: Vec::new(),
+            order,
+            managed: false,
+            has_run: true,
+        };
+        let mut app = App::new(vec![info("g.a", 0), info("g.b", 1), info("alone", 2)], 0);
+        app.size = (100, 20);
+        // 2 か月前と、3 年ほど前。
+        let now = fm_engine::hash::now_ms();
+        let day = 86_400_000;
+        app.start_ms.insert("g.a".into(), now - 60 * day);
+        app.start_ms.insert("g.b".into(), now - 1000 * day);
+        app.status.insert("g.a".into(), JobStatus::Ok);
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &app)).unwrap();
+        let row = |k: u16| -> String {
+            let y = areas(&app).tree.y + 1 + TREE_HEADER + k;
+            let w = areas(&app).tree.width;
+            (0..w)
+                .map(|x| t.backend().buffer()[(x, y)].symbol())
+                .collect()
+        };
+        assert!(row(0).contains("group (1/2)"), "{}", row(0));
+        assert!(row(0).contains(&when(now - 60 * day, now, 0)), "{}", row(0));
+        assert!(!row(3).contains("group"), "{}", row(3));
     }
 
     #[test]
