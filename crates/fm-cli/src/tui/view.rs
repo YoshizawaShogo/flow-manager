@@ -1149,16 +1149,21 @@ fn last_run_line(app: &App, name: &str) -> Line<'static> {
     Line::styled(text, Style::new().fg(Color::Gray))
 }
 
+/// 押せるものの見た目: `[ ]` で囲み、文字の色で示す(背景を塗ると文字が読みにくいため)。
+fn press(color: Color) -> Style {
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
 /// Branches タブの行。ボタンの行は、クリックするとその操作をする。
 fn branch_lines(app: &App) -> Vec<Row> {
     use super::app::Effect;
     use fm_engine::merge::{ChangeKind, Status};
     let head = |s: String| Line::styled(s, Style::new().add_modifier(Modifier::BOLD));
-    let dim = |s: String| Line::styled(s, Style::new().fg(Color::DarkGray));
+    let dim = |s: String| Line::styled(s, Style::new().fg(Color::Gray));
     let button = |s: &str, color: Color| {
         Line::from(vec![
             Span::raw("  "),
-            Span::styled(format!(" {s} "), Style::new().bg(color).fg(Color::Black)),
+            Span::styled(format!("[{s}]"), press(color)),
         ])
     };
     let now = fm_engine::hash::now_ms();
@@ -1239,7 +1244,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
                 Span::styled(b.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
                 Span::styled(
                     format!("   {} · scope: {}", b.owner, b.scope),
-                    Style::new().fg(Color::DarkGray),
+                    Style::new().fg(Color::Gray),
                 ),
             ]),
             None,
@@ -1324,7 +1329,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
                 ));
             }
             out.push((
-                button("Reject", Color::Gray),
+                button("Reject", Color::Red),
                 Some(Effect::MergeReject(b.name.clone())),
             ));
         }
@@ -1854,25 +1859,25 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
     lines.push(Line::raw(""));
     lines.push(head("Setting".into()));
     let label = "  Jobs at a time  ";
-    let button = Style::new().bg(Color::DarkGray).fg(Color::White);
+    let button = press(Color::White);
     let value = format!(" {:>3} ", app.run_jobs);
     let setting_row = lines.len();
     lines.push(Line::from(vec![
         Span::raw(label),
-        Span::styled(" - ", button),
+        Span::styled("[-]", button),
         Span::styled(value.clone(), Style::new().add_modifier(Modifier::BOLD)),
-        Span::styled(" + ", button),
+        Span::styled("[+]", button),
         Span::styled("   -j; kept until you close the TUI", dim),
     ]));
 
     // 3. 押すところ
     lines.push(Line::raw(""));
     let run_label = if c.request.force {
-        " Force rerun (y) "
+        "[Force rerun (y)]"
     } else {
-        " Run (y) "
+        "[Run (y)]"
     };
-    let cancel_label = " Cancel (Esc) ";
+    let cancel_label = "[Cancel (Esc)]";
     let buttons_row = lines.len();
     let run_w = run_label.chars().count();
     let cancel_w = cancel_label.chars().count();
@@ -1880,13 +1885,7 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
     let pad = inner_w.saturating_sub(run_w + gap + cancel_w) / 2;
     lines.push(Line::from(vec![
         Span::raw(" ".repeat(pad)),
-        Span::styled(
-            run_label,
-            Style::new()
-                .bg(Color::Green)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(run_label, press(Color::Green)),
         Span::raw(" ".repeat(gap)),
         Span::styled(cancel_label, button),
     ]));
@@ -2016,27 +2015,21 @@ pub fn merge_layout(app: &App) -> Option<MergeLayout> {
         .min(screen.height);
     let area = Rect::new((screen.width - w) / 2, (screen.height - h) / 2, w, h);
     let y = area.y + u16::try_from(lines.len()).unwrap_or(0) + 1;
-    let cancel = " Cancel (Esc) ";
+    let cancel = "[Cancel (Esc)]";
     let len = |s: &str| u16::try_from(s.chars().count()).unwrap_or(0);
     let gap = 2;
     let all: u16 = m.choices().iter().map(|c| len(c.0) + gap).sum::<u16>() + len(cancel);
     let mut x = area.x + 2 + w.saturating_sub(4).saturating_sub(all) / 2;
     let mut spans = vec![Span::raw(" ".repeat(usize::from(x - area.x - 2)))];
     let mut choices = Vec::new();
-    let go = Style::new()
-        .bg(Color::Green)
-        .fg(Color::Black)
-        .add_modifier(Modifier::BOLD);
+    let go = press(Color::Green);
     for (label, _, on) in m.choices() {
         choices.push((Rect::new(x, y, len(label), 1), on));
         spans.push(Span::styled(label, go));
         spans.push(Span::raw(" ".repeat(usize::from(gap))));
         x += len(label) + gap;
     }
-    spans.push(Span::styled(
-        cancel,
-        Style::new().bg(Color::DarkGray).fg(Color::White),
-    ));
+    spans.push(Span::styled(cancel, press(Color::White)));
     lines.push(Line::from(spans));
     Some(MergeLayout {
         area,
@@ -2237,7 +2230,7 @@ mod tests {
         }
         assert!(
             rows.iter()
-                .any(|r| r.contains(" - ") && r.contains("   6 ")),
+                .any(|r| r.contains("[-]") && r.contains("   6 ")),
             "{text}"
         );
         // ボタンの当たり判定は、描画した文字の位置と一致する。
@@ -2247,10 +2240,10 @@ mod tests {
                 .map(|x| buf[(x, r.y)].symbol())
                 .collect()
         };
-        assert_eq!(at(l.minus), " - ");
-        assert_eq!(at(l.plus), " + ");
-        assert_eq!(at(l.run), " Run (y) ");
-        assert_eq!(at(l.cancel), " Cancel (Esc) ");
+        assert_eq!(at(l.minus), "[-]");
+        assert_eq!(at(l.plus), "[+]");
+        assert_eq!(at(l.run), "[Run (y)]");
+        assert_eq!(at(l.cancel), "[Cancel (Esc)]");
     }
 
     #[test]

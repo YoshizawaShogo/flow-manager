@@ -118,12 +118,12 @@ impl MergeAsk {
     /// 選べる答え: (押すところの文, キー, 両方で変わったファイルの扱い)。
     pub fn choices(&self) -> Vec<(&'static str, char, OnConflict)> {
         if self.conflicts() == 0 {
-            return vec![(" Merge (y) ", 'y', OnConflict::Refuse)];
+            return vec![("[Merge (y)]", 'y', OnConflict::Refuse)];
         }
-        let mut v = vec![(" Take theirs (t) ", 't', OnConflict::Theirs)];
+        let mut v = vec![("[Take theirs (t)]", 't', OnConflict::Theirs)];
         // 本体へは、取り込む側のものを残して続ける形はない(断るか、直してから頼む)。
         if self.into != MAIN {
-            v.push((" Keep its own (k) ", 'k', OnConflict::Mine));
+            v.push(("[Keep its own (k)]", 'k', OnConflict::Mine));
         }
         v
     }
