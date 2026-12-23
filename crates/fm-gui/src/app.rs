@@ -53,10 +53,15 @@ impl GuiApp {
     }
 }
 
+/// 窓を最大化する。最大化していれば元に戻す。
+fn toggle_maximized(ctx: &egui::Context) {
+    let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+}
+
 fn color(s: JobStatus) -> Color32 {
     match s {
-        JobStatus::Ok => Color32::from_rgb(76, 175, 80),
-        JobStatus::UpToDate => Color32::from_rgb(120, 144, 156),
+        JobStatus::Ok | JobStatus::UpToDate => Color32::from_rgb(76, 175, 80),
         JobStatus::Failed => Color32::from_rgb(229, 57, 53),
         JobStatus::Cancelled => Color32::from_rgb(183, 28, 28),
         JobStatus::Skipped => Color32::from_rgb(255, 179, 0),
@@ -75,8 +80,7 @@ fn fill(s: JobStatus) -> Color32 {
 
 fn mark(s: JobStatus) -> &'static str {
     match s {
-        JobStatus::Ok => "✔",
-        JobStatus::UpToDate => "·",
+        JobStatus::Ok | JobStatus::UpToDate => "✔",
         JobStatus::Failed => "✘",
         JobStatus::Cancelled => "■",
         JobStatus::Skipped => "⊘",
@@ -101,7 +105,11 @@ impl eframe::App for GuiApp {
         self.model.poll();
         if let Some(path) = self.screenshot.clone() {
             self.frames += 1;
-            if self.frames == 10 {
+            // 動作確認用: 最大化してから撮る。
+            if self.frames == 5 && std::env::var_os("FM_GUI_MAXIMIZE").is_some() {
+                toggle_maximized(ui.ctx());
+            }
+            if self.frames == 40 {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Screenshot(
                         egui::ScreenshotCallback::new(move |img| {
@@ -120,6 +128,11 @@ impl eframe::App for GuiApp {
         if self.model.live {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        // 窓の枠からの最大化は、環境によって効かないことがあるので、自前でも用意する。
+        if ui.input(|i| i.key_pressed(egui::Key::F11)) {
+            toggle_maximized(ui.ctx());
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -149,6 +162,13 @@ impl eframe::App for GuiApp {
                     ui.label(format!("run {id}"));
                 }
                 ui.label(state);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let label = if max { "Restore" } else { "Maximize" };
+                    if ui.button(label).on_hover_text("F11").clicked() {
+                        toggle_maximized(ui.ctx());
+                    }
+                });
             });
             ui.horizontal(|ui| {
                 ui.label(
