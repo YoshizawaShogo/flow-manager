@@ -2348,14 +2348,8 @@ impl App {
         });
     }
 
-    /// 選んでいるジョブやグループを範囲にして、ブランチを作る窓を出す。
-    fn ask_create(&mut self) {
-        if self.branch.is_some() {
-            self.message
-                .set("branches of a part are made in main; go there first (b)".into());
-            return;
-        }
-        // 作られた子は、それを作る親で表す。
+    /// 今選んでいるものからブランチを作るなら、その範囲。作られた子は、それを作る親で表す。
+    pub fn branch_scope(&self) -> Vec<String> {
         let mut scope: Vec<String> = Vec::new();
         for mut n in self.acting_on() {
             let up = |n: &str| self.infos.iter().find(|i| i.name == n)?.parent.clone();
@@ -2366,6 +2360,17 @@ impl App {
                 scope.push(n);
             }
         }
+        scope
+    }
+
+    /// 選んでいるジョブやグループを範囲にして、ブランチを作る窓を出す。
+    fn ask_create(&mut self) {
+        if self.branch.is_some() {
+            self.message
+                .set("branches of a part are made in main; go there first (b)".into());
+            return;
+        }
+        let scope = self.branch_scope();
         let Some(first) = scope.first() else {
             self.message
                 .set("select the jobs or groups it works on first".into());
@@ -4157,6 +4162,9 @@ mod tests {
         a.picked = ["rtl.a".to_string(), "rtl.b".into(), "cpu.alu.x".into()].into();
         a.update(key(KeyCode::Char('B')));
         let c = a.copy.clone().unwrap();
+        // メニューにも、先に選ぶことと、今の範囲が出る。
+        let help = view::menu_help(&a, view::Button::MakeBranch);
+        assert_eq!(help, "it will work on what is selected now: rtl, cpu.alu");
         // グループにまとめ、作られた子は親で表す。
         assert_eq!(c.scope.unwrap(), ["rtl", "cpu.alu"]);
         assert_eq!(c.name, "rtl");

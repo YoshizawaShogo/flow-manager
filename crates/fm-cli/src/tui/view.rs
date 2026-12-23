@@ -92,7 +92,10 @@ impl Button {
             "decide what the next run does (nothing runs now)",
             &[Button::Reload, Button::MarkChanged, Button::Accept],
         ),
-        ("branch", &[Button::MakeBranch]),
+        (
+            "branch (first select the jobs or groups it works on)",
+            &[Button::MakeBranch],
+        ),
         ("screen", &[Button::Gui, Button::Quit]),
     ];
 
@@ -631,9 +634,28 @@ pub fn menu_rows() -> Vec<Result<Button, &'static str>> {
         .collect()
 }
 
+/// メニューに出す説明。ブランチを作るものだけは、今の選択でどうなるかを書く。
+pub fn menu_help(app: &App, b: Button) -> String {
+    if b != Button::MakeBranch {
+        return b.help().to_string();
+    }
+    if app.branch.is_some() {
+        return "only in main: go there first (b)".into();
+    }
+    let scope = app.branch_scope();
+    let what = match &scope[..] {
+        [] => return "nothing is selected yet: □ or Ctrl+click picks several".into(),
+        [a, b, c, rest @ ..] if !rest.is_empty() => {
+            format!("{a}, {b}, {c} and {} more", rest.len())
+        }
+        s => s.join(", "),
+    };
+    format!("it will work on what is selected now: {what}")
+}
+
 pub fn menu_area(app: &App) -> Rect {
     let a = areas(app);
-    let widest = |f: fn(Button) -> &'static str| {
+    let widest = |f: &dyn Fn(Button) -> String| {
         menu_rows()
             .into_iter()
             .flatten()
@@ -642,7 +664,7 @@ pub fn menu_area(app: &App) -> Rect {
             .unwrap_or(0)
     };
     // 枠 2・キーの欄 5・名前の後ろの空白 2。
-    let w = widest(Button::label) + widest(Button::help) + 9;
+    let w = widest(&|b| b.label().into()) + widest(&|b| menu_help(app, b)) + 9;
     let w = u16::try_from(w).unwrap_or(u16::MAX).min(a.bar.width);
     let h = u16::try_from(menu_rows().len() + 2)
         .unwrap_or(u16::MAX)
@@ -695,7 +717,7 @@ fn draw_menu(f: &mut Frame<'_>, app: &App) {
                     Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(" {:<label_w$}  ", b.label())),
-                Span::styled(b.help(), dim),
+                Span::styled(menu_help(app, b), Style::new().fg(Color::Gray)),
             ]),
         })
         .collect();
@@ -2415,8 +2437,10 @@ const COPY_YES: &str = "[Make (Enter)]";
 const COPY_CANCEL: &str = "[Cancel (Esc)]";
 
 pub fn copy_layout(app: &App) -> Option<CopyLayout> {
-    app.copy.as_ref()?;
-    let (w, h) = (60.min(app.size.0), 7.min(app.size.1));
+    let c = app.copy.as_ref()?;
+    // 範囲を決めて作るときは、選び直し方の 1 行が増える。
+    let lines = if c.scope.is_some() { 8 } else { 7 };
+    let (w, h) = (60.min(app.size.0), lines.min(app.size.1));
     let area = Rect::new((app.size.0 - w) / 2, (app.size.1 - h) / 2, w, h);
     let len = |s: &str| u16::try_from(s.len()).unwrap_or(0);
     let y = area.y + h.saturating_sub(2);
@@ -2441,20 +2465,26 @@ fn draw_copy(f: &mut Frame<'_>, app: &App) {
         ),
     };
     let width = usize::from(l.area.width.saturating_sub(4));
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::raw("Name  "),
             Span::styled(format!("{}▏", c.name), press(Color::Yellow)),
         ]),
         Line::styled("      a-z, 0-9, _ and - only", dim),
         Line::styled(fit_head(&about, width).trim_end().to_string(), dim),
+    ];
+    if c.scope.is_some() {
+        let how = "To change that: Esc, select other jobs, then B again";
+        lines.push(Line::styled(how, dim));
+    }
+    lines.extend([
         Line::raw(""),
         Line::from(vec![
             Span::styled(COPY_YES, press(Color::Green)),
             Span::raw("  "),
             Span::styled(COPY_CANCEL, press(Color::White)),
         ]),
-    ];
+    ]);
     f.render_widget(Clear, l.area);
     let blk = block(title, true).padding(ratatui::widgets::Padding::horizontal(1));
     f.render_widget(Paragraph::new(lines).block(blk), l.area);
