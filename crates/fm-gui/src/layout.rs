@@ -75,38 +75,25 @@ struct Ctx<'a> {
     preds: HashMap<&'a str, Vec<&'a str>>,
 }
 
-pub fn layout(infos: &[TargetInfo]) -> Layout {
-    let order: HashMap<String, usize> = fm_engine::tree::display_order(infos).into_iter().collect();
-    let mut by_order: Vec<&TargetInfo> = infos.iter().collect();
-    by_order.sort_by_key(|i| order.get(&i.name).copied().unwrap_or(usize::MAX));
-    let edges = edges(infos);
+/// `names`(表示順)を配置する。`focus` があれば、その中の名前空間だけを枠にする。
+pub fn layout(names: &[&str], edges: &[(String, String)], focus: Option<&str>) -> Layout {
     let mut preds: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (a, b) in &edges {
+    for (a, b) in edges {
         preds.entry(b.as_str()).or_default().push(a.as_str());
     }
-    let mut layer: HashMap<&str, usize> = HashMap::new();
-    for i in &by_order {
-        let l = preds
-            .get(i.name.as_str())
-            .into_iter()
-            .flatten()
-            .filter_map(|p| layer.get(p))
-            .map(|l| l + 1)
-            .max()
-            .unwrap_or(0);
-        layer.insert(&i.name, l);
-    }
+    let layer = layers(names, edges, &preds);
     let mut root = Space::default();
-    for (k, i) in by_order.iter().enumerate() {
+    let skip = focus.map_or(0, |f| f.len() + 1);
+    for (k, name) in names.iter().enumerate() {
         let mut at = &mut root;
-        for (dot, _) in i.name.match_indices('.') {
+        for (dot, _) in name.match_indices('.').filter(|(dot, _)| *dot >= skip) {
             at = &mut at
                 .subs
-                .entry(&i.name[..dot])
+                .entry(&name[..dot])
                 .or_insert_with(|| (k, Space::default()))
                 .1;
         }
-        at.jobs.push(&i.name);
+        at.jobs.push(name);
     }
     let block = place(&root, &Ctx { layer, preds });
     let mut groups = block.groups;
@@ -126,6 +113,45 @@ pub fn layout(infos: &[TargetInfo]) -> Layout {
             })
             .collect(),
         groups,
+    }
+}
+
+/// 層 = 依存元からの最長距離。グループを畳むと輪ができることがあるので、そのときは表示順で早い箱を
+/// 先に置き、輪を閉じる線は無視する。
+fn layers<'a>(
+    names: &[&'a str],
+    edges: &'a [(String, String)],
+    preds: &HashMap<&'a str, Vec<&'a str>>,
+) -> HashMap<&'a str, usize> {
+    let mut left: HashMap<&str, usize> = names
+        .iter()
+        .map(|n| (*n, preds.get(n).map_or(0, Vec::len)))
+        .collect();
+    let mut succs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (a, b) in edges {
+        succs.entry(a.as_str()).or_default().push(b.as_str());
+    }
+    let mut out: HashMap<&'a str, usize> = HashMap::new();
+    let mut ready: Vec<&'a str> = names.iter().copied().filter(|n| left[n] == 0).collect();
+    let mut rest = names.iter().copied();
+    loop {
+        let Some(n) = ready.pop().or_else(|| rest.find(|n| !out.contains_key(n))) else {
+            return out;
+        };
+        if out.contains_key(n) {
+            continue;
+        }
+        let from = preds.get(n).into_iter().flatten();
+        let l = from.filter_map(|p| out.get(p)).map(|l| l + 1).max();
+        out.insert(n, l.unwrap_or(0));
+        for s in succs.get(n).into_iter().flatten() {
+            if let Some(k) = left.get_mut(s) {
+                *k = k.saturating_sub(1);
+                if *k == 0 {
+                    ready.push(s);
+                }
+            }
+        }
     }
 }
 
@@ -205,16 +231,11 @@ fn place(space: &Space<'_>, ctx: &Ctx<'_>) -> Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::tests::info;
 
-    fn info(name: &str, order: usize, deps: &[&str]) -> TargetInfo {
-        TargetInfo {
-            name: name.into(),
-            parent: None,
-            deps: deps.iter().map(|s| s.to_string()).collect(),
-            order,
-            managed: false,
-            has_run: true,
-        }
+    fn lay(infos: &[TargetInfo]) -> Layout {
+        let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+        layout(&names, &edges(infos), None)
     }
 
     #[test]
@@ -226,7 +247,7 @@ mod tests {
             info("sta", 3, &["alu"]),
             info("top", 4, &["sta", "fpu"]),
         ];
-        let p = layout(&infos).nodes;
+        let p = lay(&infos).nodes;
         assert_eq!(p["rtl"].layer, 0);
         assert_eq!(p["alu"].layer, 1);
         assert_eq!(p["fpu"].layer, 1);
@@ -254,7 +275,7 @@ mod tests {
             info("report", 8, &["stats.bin", "words.bin"]),
             info("lint", 9, &[]),
         ];
-        let l = layout(&infos);
+        let l = lay(&infos);
         assert_eq!(l.nodes.len(), infos.len());
         assert_eq!(l.groups.len(), 4);
         for g in &l.groups {

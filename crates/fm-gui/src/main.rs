@@ -8,6 +8,7 @@ mod app;
 mod branches;
 mod layout;
 mod model;
+mod view;
 
 use std::process::ExitCode;
 
@@ -58,7 +59,7 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "fm",
         options,
-        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(cc, ws)))),
+        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(&cc.egui_ctx, ws)))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -9,8 +9,6 @@ use fm_engine::events::{Event, JobStatus, TargetInfo};
 use fm_engine::hash::now_ms;
 use fm_engine::{Workspace, history, session};
 
-use crate::layout::{self, Layout};
-
 const KEEP_LINES: usize = 2000;
 
 /// 接続係スレッドからの知らせ。
@@ -53,7 +51,8 @@ impl Shown {
 pub struct Model {
     pub ws: Workspace,
     pub infos: Vec<TargetInfo>,
-    pub layout: Layout,
+    /// ジョブの一覧が変わるたびに増える(図を作り直す目印)。
+    pub generation: u64,
     /// 今実行したら動くジョブと理由。
     pub changed: BTreeMap<String, String>,
     pub tree: Vec<fm_engine::tree::TreeNode>,
@@ -107,7 +106,7 @@ impl Model {
         let mut m = Self {
             ws,
             infos: Vec::new(),
-            layout: Layout::default(),
+            generation: 0,
             changed: BTreeMap::new(),
             tree: Vec::new(),
             status: HashMap::new(),
@@ -204,7 +203,7 @@ impl Model {
     }
 
     fn set_infos(&mut self, infos: Vec<TargetInfo>) {
-        self.layout = layout::layout(&infos);
+        self.generation += 1;
         self.tree = fm_engine::tree::build(&fm_engine::tree::display_order(&infos));
         self.infos = infos;
     }
