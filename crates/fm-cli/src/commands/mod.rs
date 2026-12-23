@@ -137,12 +137,14 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             next,
             left,
             stay,
+            list,
         } => crate::tui::run(
             &ctx,
             &crate::tui::Start {
                 next: next.as_deref(),
                 left: *left,
                 stay: *stay,
+                list: *list,
             },
         ),
         Command::Tui {
@@ -150,6 +152,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             next,
             left,
             stay: _,
+            list,
         } => {
             let mut args = vec!["tui".to_string(), "--stay".into()];
             if let Some(n) = next {
@@ -157,6 +160,9 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             }
             if let Some(w) = left {
                 args.extend(["--left".into(), w.to_string()]);
+            }
+            if *list {
+                args.push("--list".into());
             }
             branch::switch(&ctx, b, &args, true)
         }

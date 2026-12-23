@@ -1152,7 +1152,7 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled(here, Style::new().fg(Color::Green)),
             Span::styled(fit_head(name, name_w - 2), style),
             sep.clone(),
-            Span::raw(fit_head(b.map_or("", |b| &b.owner), OWNER_W)),
+            Span::raw(fit_head(b.map_or(&app.main_owner, |b| &b.owner), OWNER_W)),
             sep.clone(),
             Span::styled(merge, Style::new().fg(color)),
         ]));
@@ -1342,6 +1342,11 @@ fn branch_lines(app: &App) -> Vec<Row> {
         out.push(field(
             "",
             "the main work directory; branches are copies of it".into(),
+            Color::Reset,
+        ));
+        out.push(field(
+            "Owner",
+            format!("{}   (accepts the merges)", app.main_owner),
             Color::Reset,
         ));
         out.push(blank());

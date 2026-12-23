@@ -333,6 +333,8 @@ pub struct App {
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
+    /// 本体の持ち主(フォルダの持ち主。マージを受けられる人)。
+    pub main_owner: String,
     pub left: Left,
     /// 左が Jobs だったときの右ペイン(戻ったら、またそれを出す)。
     jobs_right: Right,
@@ -394,6 +396,7 @@ impl App {
             notice_scroll: 0,
             focus: Focus::Tree,
             right: Right::Console,
+            main_owner: String::new(),
             left: Left::Jobs,
             jobs_right: Right::Console,
             branch_at: MAIN.into(),

@@ -85,6 +85,8 @@ pub struct Start<'a> {
     pub left: Option<u16>,
     /// 前に閉じたときのブランチには移らない(開くものを指定されたとき)。
     pub stay: bool,
+    /// ブランチの一覧を出して始める(一覧から移ってきたとき)。
+    pub list: bool,
 }
 
 /// 最後に閉じたときに開いていたブランチの置き場所(本体を何人かで使うので、人ごとに分ける)。
@@ -119,7 +121,16 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     load_history(&ws, &mut app);
     app.branch = fm_engine::branch::current(&ws).map(|b| b.name);
     app.branches = load_branches(&ws);
+    app.main_owner = {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::fs::metadata(&main_of(&ws).root);
+        dir.map_or(String::new(), |m| crate::commands::branch_owner(m.uid()))
+    };
     app.branch_at = app.here().to_string();
+    if start.list {
+        // 一覧は、このすぐ上で読んである。
+        app.show_left(app::Left::Branches, &mut Vec::new());
+    }
     if let Some(w) = start.left {
         app.left_width = w;
     }
@@ -759,15 +770,21 @@ fn switch_branch(
     name: &str,
 ) -> Option<String> {
     let mut name = name.to_string();
+    // 一覧から選んで移ったなら、移った先でも一覧のままにする(起動時に前のブランチを開くときは Jobs)。
+    let mut list = app.left == app::Left::Branches;
     loop {
-        match open_branch(terminal, paused, app, ws, &name) {
+        match open_branch(terminal, paused, app, ws, &name, list) {
             Ok(None) => return Some(name),
             Ok(Some(next)) if next == app.here() => {
                 app.message.set(format!("back in {next}"));
                 app.branch_at = next;
+                app.show_left(app::Left::Branches, &mut Vec::new());
                 return None;
             }
-            Ok(Some(next)) => name = next,
+            Ok(Some(next)) => {
+                name = next;
+                list = true;
+            }
             Err(e) => {
                 app.notify(Level::Error, None, format!("cannot open {name}: {e:#}"));
                 return None;
@@ -783,6 +800,7 @@ fn open_branch(
     app: &App,
     ws: &Workspace,
     name: &str,
+    list: bool,
 ) -> anyhow::Result<Option<String>> {
     let exe = fm_sandbox::current_exe()?;
     let id = format!(
@@ -796,6 +814,9 @@ fn open_branch(
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["tui", "--branch", name, "--next"]).arg(&file);
     cmd.args(["--left", &app.left_width.to_string()]);
+    if list {
+        cmd.arg("--list");
+    }
     // `-C` で外から開いたときも、同じワークディレクトリを見つけられるように。
     if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {
         cmd.current_dir(&ws.root);

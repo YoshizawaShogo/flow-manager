@@ -117,6 +117,9 @@ pub enum Command {
         /// Do not go back to the branch that was open last (set by `--branch main`)
         #[arg(long, hide = true)]
         stay: bool,
+        /// Start with the list of branches (used by the TUI that opened this one)
+        #[arg(long, hide = true)]
+        list: bool,
     },
     /// List, create or delete branches (parts of the flow developed separately)
     Branch {
