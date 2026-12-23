@@ -442,6 +442,15 @@ impl App {
         self.say_picked();
     }
 
+    /// ほかのジョブを選び直したら、複数選択はやめる(見ているものと、操作の対象が食い違わないように)。
+    /// キーでの移動では外さない(移動しながら Space で足すため)。
+    fn unpick(&mut self) {
+        if !self.picked.is_empty() {
+            self.picked.clear();
+            self.message = Some("picks cleared (Ctrl+click or □ adds one)".into());
+        }
+    }
+
     fn say_picked(&mut self) {
         self.message = Some(match self.picked.len() {
             0 => "nothing picked: commands work on the current row".into(),
@@ -1317,6 +1326,7 @@ impl App {
             return;
         };
         if let Some(t) = &n.target {
+            self.unpick();
             self.jump_to(t);
             if n.input_wait {
                 self.right = Right::Console;
@@ -1941,6 +1951,7 @@ impl App {
                             self.toggle_pick(&path);
                             return;
                         }
+                        self.unpick();
                         let same = self.selected.as_deref() == Some(path.as_str());
                         self.selected = Some(path);
                         self.log_scroll = 0;
@@ -2906,6 +2917,34 @@ mod tests {
         );
         a.update(AppEvent::GuiClosed);
         assert!(a.gui.is_none());
+    }
+
+    #[test]
+    fn clicking_a_job_drops_the_picks_but_moving_by_key_does_not() {
+        let mut a = app();
+        let tree = view::areas(&a).tree;
+        let first = tree.y + 1 + view::TREE_HEADER;
+        let row = |a: &App, name: &str| {
+            let at = a.rows().iter().position(|(_, n)| n.path == name).unwrap();
+            first + u16::try_from(at).unwrap()
+        };
+        let click = |a: &mut App, column, row| {
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })));
+        };
+        let (a1, b1) = (row(&a, "rtl.a"), row(&a, "rtl.b"));
+        click(&mut a, tree.x + 1, a1);
+        a.update(key(KeyCode::Down));
+        // タブを変えても、選んだものは残る。
+        a.update(key(KeyCode::Char('d')));
+        assert_eq!(a.acting_on(), ["rtl.a"]);
+        click(&mut a, tree.x + 10, b1);
+        assert!(a.picked.is_empty());
+        assert_eq!(a.acting_on(), ["rtl.b"]);
     }
 
     #[test]

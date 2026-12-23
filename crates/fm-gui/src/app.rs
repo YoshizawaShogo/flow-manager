@@ -678,6 +678,7 @@ impl GuiApp {
 
     /// 一覧から選ぶ。見る範囲の外のものなら、範囲を絞るのをやめて、図でも見えるようにする。
     fn select(&mut self, name: &str) {
+        self.picked.clear();
         self.selected = Some(name.to_string());
         self.reveal = true;
         if !self.folds.shows(name) {
@@ -991,6 +992,7 @@ impl GuiApp {
         }
         // もう一度クリックしたら、選ぶのをやめる。
         if clicked.is_some() {
+            self.picked.clear();
             self.selected = clicked.filter(|c| selected.as_ref() != Some(c));
         }
     }
@@ -1163,6 +1165,7 @@ impl GuiApp {
                     if adding(ui) {
                         self.toggle_pick(name);
                     } else {
+                        self.picked.clear();
                         self.selected = Some(name.clone());
                     }
                 }
@@ -1237,8 +1240,7 @@ impl GuiApp {
                 let s = self.model.shown(j);
                 let text = RichText::new(format!("{} {j}  ({})", mark(s), word(s)));
                 if ui.selectable_label(false, text.color(color(s))).clicked() {
-                    self.selected = Some(j.clone());
-                    self.reveal = true;
+                    self.select(j);
                 }
             }
         });
@@ -1424,6 +1426,10 @@ mod tests {
             [select(Some("common"), &["common.lib", "common.text"])]
         );
         assert_eq!(app.pick_of("common"), Pick::All);
+        // ただのクリックは、それだけを選び直す。
+        let at = head(&ctx, "stats");
+        drive(&ctx, &mut app, &click(at));
+        assert_eq!(sent(), [select(Some("stats"), &[])]);
         // TUI で選ばれたものを映し、送り返さない。
         tui.send(select(Some("report"), &["stats.main"])).unwrap();
         drive(&ctx, &mut app, &[vec![], vec![]]);
