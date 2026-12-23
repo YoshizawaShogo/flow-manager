@@ -66,9 +66,12 @@ impl BranchMeta {
 /// ブランチの中では、スコープとその上流(スコープが入力に使うものを作るターゲット)だけを見せる。
 /// 下流や関係のないターゲットは隠す(意図せず実行しないように)。上流は動かさず、今の結果を使う。
 pub fn restrict(ws: &Workspace, graph: &mut Graph) {
-    let Some(b) = current(ws) else {
-        return;
-    };
+    if let Some(b) = current(ws) {
+        restrict_to(&b, graph);
+    }
+}
+
+fn restrict_to(b: &BranchMeta, graph: &mut Graph) {
     let names: Vec<String> = b
         .targets
         .iter()
@@ -85,19 +88,31 @@ pub fn restrict(ws: &Workspace, graph: &mut Graph) {
 
 /// ブランチの中で足したジョブも、作るときに指定したスコープ(`stats` など)に入るなら動かせるようにする。
 pub fn widen(ws: &Workspace, graph: &Graph) -> anyhow::Result<()> {
-    let Some(mut b) = current(ws) else {
+    let Some(b) = current(ws) else {
         return Ok(());
     };
-    let before = b.targets.len();
+    let wide = widened(&b, graph);
+    if wide != b {
+        write_meta(&ws.root, &wide)?;
+    }
+    Ok(())
+}
+
+fn widened(b: &BranchMeta, graph: &Graph) -> BranchMeta {
+    let mut b = b.clone();
     for p in &b.scope {
         // 名前を変えたり消したりして、もう何も当たらないものは飛ばす。
         b.targets
             .extend(scope_targets(graph, std::slice::from_ref(p)).unwrap_or_default());
     }
-    if b.targets.len() != before {
-        write_meta(&ws.root, &b)?;
+    b
+}
+
+/// 今 `fm build` をしたら見えるジョブだけにする(何も書かない)。
+pub fn preview(ws: &Workspace, graph: &mut Graph) {
+    if let Some(b) = current(ws) {
+        restrict_to(&widened(&b, graph), graph);
     }
-    Ok(())
 }
 
 pub fn branches_dir(ws: &Workspace) -> PathBuf {

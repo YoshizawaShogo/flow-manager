@@ -142,7 +142,6 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Tui {
             branch: None,
             next,
-            left,
             stay,
             list,
             note,
@@ -150,7 +149,6 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             &ctx,
             &crate::tui::Start {
                 next: next.as_deref(),
-                left: *left,
                 stay: *stay,
                 list: *list,
                 note: note.as_deref(),
@@ -159,7 +157,6 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Tui {
             branch: Some(b),
             next,
-            left,
             stay: _,
             list,
             note,
@@ -167,9 +164,6 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             let mut args = vec!["tui".to_string(), "--stay".into()];
             if let Some(n) = next {
                 args.extend(["--next".into(), n.to_string_lossy().into_owned()]);
-            }
-            if let Some(w) = left {
-                args.extend(["--left".into(), w.to_string()]);
             }
             if let Some(n) = note {
                 args.extend(["--note".into(), n.clone()]);

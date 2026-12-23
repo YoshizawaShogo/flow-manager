@@ -17,6 +17,9 @@ use super::app::{App, Left, Right};
 pub struct Saved {
     /// 最後に閉じたときに開いていたブランチ(本体なら `main`)。
     pub branch: String,
+    /// 左側の幅(ジョブの一覧と、ブランチの一覧)。どのブランチでも同じにする。
+    jobs_width: u16,
+    branches_width: u16,
     views: BTreeMap<String, View>,
 }
 
@@ -30,7 +33,6 @@ struct View {
     job: Option<String>,
     folds: BTreeMap<String, bool>,
     params_all: bool,
-    left_width: u16,
 }
 
 /// Shell は開き直しても続きにならないので、覚えない。
@@ -73,6 +75,8 @@ pub fn save(app: &App, ws: &Workspace, last: Option<&str>) {
 
 fn save_to(dir: &Path, app: &App, ws: &Workspace, last: Option<&str>) -> std::io::Result<()> {
     let mut s = load_from(dir, ws);
+    s.jobs_width = app.jobs_width;
+    s.branches_width = app.branches_width;
     s.views.insert(app.here().to_string(), View::of(app));
     // もうないブランチの分は捨てる(増え続けないように)。読めないだけのものは、また読めるかもしれないので残す。
     let main = branch::main_root(ws).join(".fm").join("branches");
@@ -102,14 +106,23 @@ impl View {
                 .map(|(n, o)| (n.clone(), *o))
                 .collect(),
             params_all: app.params_all,
-            left_width: app.left_width,
         }
     }
 }
 
 impl Saved {
+    pub fn restore_widths(&self, app: &mut App) {
+        if self.jobs_width > 0 {
+            app.jobs_width = self.jobs_width;
+        }
+        if self.branches_width > 0 {
+            app.branches_width = self.branches_width;
+        }
+    }
+
     /// 今いるブランチで見ていた画面に戻す。なくなったジョブなどは飛ばす。
     pub fn restore(&self, app: &mut App) {
+        self.restore_widths(app);
         let here = app.here().to_string();
         let Some(v) = self.views.get(&here) else {
             return;
@@ -120,9 +133,6 @@ impl Saved {
         app.folds
             .extend(v.folds.iter().map(|(n, o)| (n.clone(), *o)));
         app.params_all = v.params_all;
-        if v.left_width > 0 {
-            app.left_width = v.left_width;
-        }
         if let Some(j) = &v.job
             && tree::find(&app.nodes, j).is_some()
         {
@@ -179,7 +189,8 @@ mod tests {
         a.right = Right::Params;
         a.folds.insert("h".into(), false);
         a.folds.insert("gone".into(), false);
-        a.left_width = 60;
+        a.jobs_width = 60;
+        a.branches_width = 80;
         a.show_left(Left::Branches, &mut Vec::new());
         save_to(dir.path(), &a, &ws, Some("dev")).unwrap();
 
@@ -196,7 +207,7 @@ mod tests {
         let mut b = app();
         s.restore(&mut b);
         assert_eq!(b.selected.as_deref(), Some("g.b"));
-        assert_eq!((b.left, b.left_width), (Left::Branches, 60));
+        assert_eq!((b.left, b.left_width()), (Left::Branches, 80));
         assert_eq!(b.folds.get("h"), Some(&false));
         assert!(!b.folds.contains_key("gone"));
         b.show_left(Left::Jobs, &mut Vec::new());
@@ -207,7 +218,7 @@ mod tests {
         c.size = (120, 30);
         let first = c.selected.clone();
         s.restore(&mut c);
-        assert_eq!((c.selected, c.left_width), (first, 60));
+        assert_eq!((c.selected, c.jobs_width), (first, 60));
 
         // 別のワークディレクトリや、壊れたファイルは、まっさらから。
         let other = Workspace {

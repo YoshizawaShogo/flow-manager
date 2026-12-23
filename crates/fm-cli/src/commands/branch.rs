@@ -36,7 +36,7 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
             b.scope_text()
         );
     }
-    let all = branch::list(ws);
+    let mut all = branch::list(ws);
     if all.is_empty() {
         info!("no branches; make one with `fm branch create NAME SCOPE...`");
         return Ok(ExitCode::SUCCESS);
@@ -48,10 +48,19 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
         root: branch::main_root(ws),
         variant: None,
     };
-    let state = |n: &str| {
-        let h = fm_engine::health::health(&fm_engine::merge::place(&main, n));
-        h.map_or_else(|_| "?".to_string(), |h| h.word())
+    let health: std::collections::HashMap<String, _> = all
+        .iter()
+        .filter_map(|b| {
+            let h = fm_engine::health::health(&fm_engine::merge::place(&main, &b.name));
+            Some((b.name.clone(), h.ok()?))
+        })
+        .collect();
+    let updated = |b: &branch::BranchMeta| {
+        let h = health.get(&b.name);
+        h.map_or(b.created_ms, |h| h.updated_ms(b.created_ms))
     };
+    // 更新の新しい順。
+    all.sort_by_key(|b| std::cmp::Reverse(updated(b)));
     let can = |n: &str| who.get(n).map(|w| w.short()).unwrap_or_default();
     let o = all
         .iter()
@@ -61,15 +70,15 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
         .max(9);
     println!(
         "{:<w$}  {:<o$}  {:<10}  {:<10}  scope",
-        "name", "can write", "created", "state"
+        "name", "can write", "updated", "state"
     );
     for b in all {
         println!(
             "{:<w$}  {:<o$}  {:<10}  {:<10}  {}",
             b.name,
             can(&b.name),
-            ago(b.created_ms, now),
-            state(&b.name),
+            ago(updated(&b), now),
+            health.get(&b.name).map_or("?".into(), |h| h.word()),
             b.scope_text()
         );
     }

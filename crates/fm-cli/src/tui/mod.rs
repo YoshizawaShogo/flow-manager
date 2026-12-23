@@ -91,8 +91,6 @@ pub enum AppEvent {
 pub struct Start<'a> {
     /// ほかの TUI から開かれたとき: 別のブランチに移るなら、ここに名前を書いて終わる。
     pub next: Option<&'a Path>,
-    /// 左側の幅。
-    pub left: Option<u16>,
     /// 前に閉じたときのブランチには移らない(開くものを指定されたとき)。
     pub stay: bool,
     /// ブランチの一覧を出して始める(一覧から移ってきたとき)。
@@ -207,9 +205,6 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
     saved.restore(&mut app);
     if start.list {
         app.show_left(app::Left::Branches, &mut Vec::new());
-    }
-    if let Some(w) = start.left {
-        app.left_width = w;
     }
     let result = event_loop(
         &mut terminal,
@@ -491,6 +486,18 @@ fn execute_effect(
             }
             refresh_branches(app, ws, tx);
         }
+        Effect::AskReload => {
+            // 誤りがあるなら、読み直しがそれを知らせる(そのときは何も消えない)。
+            let gone = fm_lang::build(&ws.root, ws.variant.as_deref()).map(|mut out| {
+                fm_engine::branch::preview(ws, &mut out.graph);
+                let names = out.graph.targets.iter().map(|t| t.name.as_str());
+                app.gone_with(&names.collect())
+            });
+            match gone {
+                Ok(gone) if !gone.is_empty() => app.reload = Some(app::ReloadAsk { gone }),
+                _ => return execute_effect(Effect::Reload, app, tx, ws, link),
+            }
+        }
         Effect::Reload => {
             // Flowfile が変わっているかもしれないので、`fm build` からやり直す。
             if !rebuild(app, ws, "reload") {
@@ -651,7 +658,10 @@ fn apply_graph(app: &mut App, graph: &fm_graph::Graph) {
     let mut infos: Vec<TargetInfo> = graph.targets.iter().map(TargetInfo::from_target).collect();
     // 実行時に生成された子は中間表現にないので、残しておく。
     for i in &app.infos {
-        if !infos.iter().any(|x| x.name == i.name) && i.parent.is_some() {
+        // 親もなくなったものは、一緒に消す。
+        let parent = i.parent.as_ref();
+        let parent = parent.is_some_and(|p| infos.iter().any(|x| &x.name == p));
+        if parent && !infos.iter().any(|x| x.name == i.name) {
             infos.push(i.clone());
         }
     }
@@ -866,12 +876,15 @@ fn switch_branch(
     name: &str,
     mut list: bool,
 ) -> Option<String> {
+    // 幅などは、保存したものを通して移った先に引き継ぐ。
+    saved::save(app, ws, None);
     let mut name = name.to_string();
     loop {
-        match open_branch(terminal, paused, app, ws, &name, list) {
+        match open_branch(terminal, paused, ws, &name, list) {
             Ok(None) => return Some(name),
             Ok(Some(next)) if next == app.here() => {
                 app.message.set(format!("back in {next}"));
+                saved::load(ws).restore_widths(app);
                 app.branch_at = next;
                 app.show_left(app::Left::Branches, &mut Vec::new());
                 return None;
@@ -892,7 +905,6 @@ fn switch_branch(
 fn open_branch(
     terminal: &mut ratatui::DefaultTerminal,
     paused: &AtomicBool,
-    app: &App,
     ws: &Workspace,
     name: &str,
     list: bool,
@@ -909,7 +921,7 @@ fn open_branch(
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["tui", "--branch", name, "--next"]).arg(&file);
     if list {
-        cmd.args(["--list", "--left", &app.left_width.to_string()]);
+        cmd.arg("--list");
     }
     // `-C` で外から開いたときも、同じワークディレクトリを見つけられるように。
     if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {
@@ -1014,7 +1026,16 @@ fn rebuild(app: &mut App, ws: &Workspace, after: &str) -> bool {
     app.notice_merge(app.seen_merge.clone());
     match fm_engine::compile(ws) {
         Ok(c) => {
+            let names = c.graph.targets.iter().map(|t| t.name.as_str());
+            let gone = app.gone_with(&names.collect());
             apply_graph(app, &c.graph);
+            if let Some(first) = gone.first() {
+                let text = format!(
+                    "no longer in the flow: {}; the logs are kept (fm log {first})",
+                    gone.join(", ")
+                );
+                app.notify(Level::Info, None, text);
+            }
             let found = c.warnings.iter().chain(&c.lints);
             let found = found.map(|d| (Level::Warning, None, d.to_string().replace('\n', "; ")));
             app.set_findings(About::Flowfile, found.collect());

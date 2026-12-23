@@ -166,7 +166,7 @@ fn left_tabs(app: &App) -> [(String, Left); 2] {
     let key = |l| if app.left == l { "" } else { " (b)" };
     let jobs = format!(" Jobs{} ", key(Left::Jobs));
     let rest = format!(" Branch: {} ", key(Left::Branches));
-    let room = usize::from(app.left_width)
+    let room = usize::from(app.left_width())
         .saturating_sub(jobs.chars().count() + rest.chars().count() + 2)
         .max(4);
     let mut here = app.here().to_string();
@@ -248,7 +248,7 @@ pub struct Areas {
 pub fn areas(app: &App) -> Areas {
     let area = Rect::new(0, 0, app.size.0, app.size.1);
     let [main, bar] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
-    let left_w = app.left_width.clamp(
+    let left_w = app.left_width().clamp(
         MIN_LEFT.min(main.width),
         main.width
             .saturating_sub(MIN_RIGHT)
@@ -590,6 +590,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
     draw_confirm(f, app);
     draw_merge(f, app);
     draw_copy(f, app);
+    draw_reload(f, app);
 }
 
 /// More のメニューの位置(下の列の More ボタンの上)。描画とクリックの判定で共有する。
@@ -1108,15 +1109,35 @@ fn draw_tabs(f: &mut Frame<'_>, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// 左の Branches の、見えている先頭の行。
-pub fn branch_top(app: &App) -> usize {
-    let height = areas(app).tree.height.saturating_sub(2 + TREE_HEADER);
-    (app.branch_row() + 1).saturating_sub(usize::from(height).max(1))
+/// 左の Branches で、本体とその下の線を除いて、ブランチに使える行数。
+fn branch_height(app: &App) -> usize {
+    let h = areas(app).tree.height.saturating_sub(2 + TREE_HEADER + 2);
+    usize::from(h).max(1)
 }
 
-/// 左の Branches: 名前・書き込める人・本体へのマージの状態。
+/// 見えている先頭のブランチ(本体を除いた番号)。
+fn branch_top(app: &App) -> usize {
+    app.branch_row().saturating_sub(branch_height(app))
+}
+
+/// 左の Branches の、見出しの下の `line` 行目にあるもの(`branch_names` の番号)。
+pub fn branch_at_line(app: &App, line: usize) -> Option<usize> {
+    match line {
+        0 => Some(0),
+        // 本体と、並べ替えるブランチとを分ける線。
+        1 => None,
+        n if n - 2 < branch_height(app) => {
+            let row = n - 2 + branch_top(app) + 1;
+            (row < app.branch_names().len()).then_some(row)
+        }
+        _ => None,
+    }
+}
+
+/// 左の Branches: 名前・更新したとき・書き込める人・本体へのマージの状態。
 fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
     const MERGE_W: usize = 9;
+    const TIME_W: usize = 9;
     let blk = block(" branches ".into(), app.focus == Focus::Tree);
     let inner = blk.inner(area);
     f.render_widget(blk, area);
@@ -1128,32 +1149,45 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
     let widest = names.iter().map(|n| who(n).chars().count()).max();
     let who_w = widest.unwrap_or(0).clamp(9, 20);
     let name_w = usize::from(inner.width)
-        .saturating_sub(who_w + MERGE_W + 6)
+        .saturating_sub(TIME_W + who_w + MERGE_W + 9)
         .max(8);
     let rule = Style::new().fg(Color::DarkGray);
     let sep = Span::styled(" │ ", rule);
     let head = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let line = Line::styled(
+        format!(
+            "{}┼{}┼{}┼{}",
+            "─".repeat(name_w + 1),
+            "─".repeat(TIME_W + 2),
+            "─".repeat(who_w + 2),
+            "─".repeat(MERGE_W + 1)
+        ),
+        rule,
+    );
     let mut lines = vec![
         Line::from(vec![
             Span::styled(format!("{:<name_w$}", "    branch"), head),
+            sep.clone(),
+            // ▼ は、これの新しい順に並べていること。
+            Span::styled(format!("{:<TIME_W$}", "updated ▼"), head),
             sep.clone(),
             Span::styled(format!("{:<who_w$}", "can write"), head),
             sep.clone(),
             Span::styled("merge", head),
         ]),
-        Line::styled(
-            format!(
-                "{}┼{}┼{}",
-                "─".repeat(name_w + 1),
-                "─".repeat(who_w + 2),
-                "─".repeat(MERGE_W + 1)
-            ),
-            rule,
-        ),
+        line.clone(),
     ];
-    let height = usize::from(inner.height.saturating_sub(TREE_HEADER));
     let on = app.branch_row();
-    for (i, name) in names.iter().enumerate().skip(branch_top(app)).take(height) {
+    let now = fm_engine::hash::now_ms();
+    for k in 0..usize::from(inner.height.saturating_sub(TREE_HEADER)) {
+        // 本体は並べ替えないので、線で分けて、いつも一番上に置く。
+        if k == 1 && names.len() > 1 {
+            lines.push(line.clone());
+        }
+        let Some(i) = branch_at_line(app, k) else {
+            continue;
+        };
+        let name = &names[i];
         let b = app.branches.iter().find(|b| b.name == *name);
         let (merge, color) = match b {
             Some(b) => merge_word(b.status),
@@ -1169,10 +1203,19 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
             Some(h) => health_mark(h),
             None => (" ", Style::new()),
         };
+        let updated = match b {
+            Some(b) => Some(app.updated_ms(b)),
+            None => app.health.get(*name).map(|h| h.updated_ms(0)),
+        };
+        let updated = updated
+            .filter(|t| *t > 0)
+            .map_or(String::new(), |t| crate::commands::util::ago(t, now));
         lines.push(Line::from(vec![
             Span::styled(here, Style::new().fg(Color::Green)),
             Span::styled(format!("{mark} "), mark_style),
             Span::styled(fit_head(name, name_w - 4), style),
+            sep.clone(),
+            Span::raw(format!("{updated:<TIME_W$}")),
             sep.clone(),
             Span::raw(fit_head(&who(name), who_w)),
             sep.clone(),
@@ -2173,6 +2216,85 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
         cancel: at(buttons_row, pad + run_w + gap, cancel_w),
         lines,
     })
+}
+
+/// 読み直すとジョブが一覧から消えるときの、確認の窓。描画とクリックの判定で同じものを使う。
+pub struct ReloadLayout {
+    pub area: Rect,
+    pub lines: Vec<Line<'static>>,
+    pub yes: Rect,
+    pub cancel: Rect,
+}
+
+const RELOAD_YES: &str = "[Reload (y)]";
+
+pub fn reload_layout(app: &App) -> Option<ReloadLayout> {
+    const LIST: usize = 8;
+    let r = app.reload.as_ref()?;
+    let w = 74.min(app.size.0);
+    let inner = usize::from(w.saturating_sub(4)).max(1);
+    let gray = Style::new().fg(Color::Gray);
+    let mut lines = vec![
+        Line::styled(
+            format!(
+                "{} job(s) will leave the list, with their history:",
+                r.gone.len()
+            ),
+            press(Color::Yellow),
+        ),
+        Line::raw(""),
+    ];
+    for g in r.gone.iter().take(LIST) {
+        let when = app.ran(g).map_or(String::new(), |(t, _)| {
+            let now = fm_engine::hash::now_ms();
+            format!("   last ran {}", crate::commands::util::ago(t, now))
+        });
+        lines.push(Line::raw(
+            fit_head(&format!("  {g}{when}"), inner)
+                .trim_end()
+                .to_string(),
+        ));
+    }
+    if r.gone.len() > LIST {
+        lines.push(Line::raw(format!("  … and {} more", r.gone.len() - LIST)));
+    }
+    lines.push(Line::raw(""));
+    let first = r.gone.first().map_or("JOB", String::as_str);
+    let why = format!(
+        "The Flowfile no longer has them. Nothing is deleted: `fm log {first}` still shows the log."
+    );
+    for t in wrap_words(&why, inner) {
+        lines.push(Line::styled(t, gray));
+    }
+    lines.push(Line::raw(""));
+    let h = u16::try_from(lines.len() + 3)
+        .unwrap_or(u16::MAX)
+        .min(app.size.1);
+    let area = Rect::new((app.size.0 - w) / 2, (app.size.1 - h) / 2, w, h);
+    let len = |s: &str| u16::try_from(s.len()).unwrap_or(0);
+    let y = area.y + h.saturating_sub(2);
+    let yes = Rect::new(area.x + 2, y, len(RELOAD_YES), 1);
+    let cancel = Rect::new(yes.x + yes.width + 2, y, len(COPY_CANCEL), 1);
+    lines.push(Line::from(vec![
+        Span::styled(RELOAD_YES, press(Color::Green)),
+        Span::raw("  "),
+        Span::styled(COPY_CANCEL, press(Color::White)),
+    ]));
+    Some(ReloadLayout {
+        area,
+        lines,
+        yes,
+        cancel,
+    })
+}
+
+fn draw_reload(f: &mut Frame<'_>, app: &App) {
+    let Some(l) = reload_layout(app) else {
+        return;
+    };
+    f.render_widget(Clear, l.area);
+    let blk = block(" Reload? ".into(), true).padding(ratatui::widgets::Padding::horizontal(1));
+    f.render_widget(Paragraph::new(l.lines).block(blk), l.area);
 }
 
 /// 複製の名前を聞く窓。描画とクリックの判定で同じものを使う。

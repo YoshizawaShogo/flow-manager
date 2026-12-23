@@ -151,6 +151,12 @@ pub struct CopyAsk {
     pub name: String,
 }
 
+/// 読み直すと一覧から消えるジョブがあるときの、確認の窓。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadAsk {
+    pub gone: Vec<String>,
+}
+
 /// 値の変更の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -282,6 +288,8 @@ pub enum Effect {
     MergeReject(String),
     /// 読み直す: Flowfile が変わっていれば `fm build` し、値の一覧と ↻ も新しくする。
     Reload,
+    /// 読み直してよいか調べる: 一覧から消えるジョブがあれば窓を出し、なければそのまま読み直す。
+    AskReload,
     Quit,
 }
 
@@ -308,6 +316,7 @@ pub struct App {
     from_gui: Option<Selection>,
     pub merge: Option<MergeAsk>,
     pub copy: Option<CopyAsk>,
+    pub reload: Option<ReloadAsk>,
     /// 元に戻せる変更と、やり直せる変更(どちらも最後のものが次)。
     undo: Vec<ParamEdit>,
     redo: Vec<ParamEdit>,
@@ -341,7 +350,9 @@ pub struct App {
     /// Job detail と Help の、先頭から飛ばす行数(上から読む文章なので、ログとは向きが逆)。
     pub page_scroll: usize,
     pub shell: Option<Shell>,
-    pub left_width: u16,
+    pub jobs_width: u16,
+    /// 左がブランチの一覧のときの幅(列が多いので、別に覚える)。
+    pub branches_width: u16,
     pub dragging: bool,
     pub size: (u16, u16),
     pub tick: u64,
@@ -408,6 +419,7 @@ impl App {
             from_gui: None,
             merge: None,
             copy: None,
+            reload: None,
             undo: Vec::new(),
             redo: Vec::new(),
             run_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -442,7 +454,8 @@ impl App {
             log_scroll: 0,
             page_scroll: 0,
             shell: None,
-            left_width: 48,
+            jobs_width: 48,
+            branches_width: 66,
             dragging: false,
             size: (120, 40),
             tick: 0,
@@ -1030,7 +1043,8 @@ impl App {
             || self.menu
             || self.confirm.is_some()
             || self.merge.is_some()
-            || self.copy.is_some();
+            || self.copy.is_some()
+            || self.reload.is_some();
         if busy {
             return;
         }
@@ -1339,6 +1353,14 @@ impl App {
 
     fn key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.reload.is_some() {
+            match k.code {
+                KeyCode::Char('y') if !ctrl => self.answer_reload(true, fx),
+                KeyCode::Esc => self.answer_reload(false, fx),
+                _ => {}
+            }
+            return;
+        }
         // 複製の名前を聞く窓。
         if let Some(c) = &mut self.copy {
             match k.code {
@@ -1818,7 +1840,7 @@ impl App {
             },
             Button::Reload => {
                 self.message.set("reloading…".into());
-                fx.push(Effect::Reload);
+                fx.push(Effect::AskReload);
             }
             Button::Quit => self.quit_unless_running(fx),
         }
@@ -2086,6 +2108,14 @@ impl App {
         }
     }
 
+    /// 今の左側の幅。
+    pub fn left_width(&self) -> u16 {
+        match self.left {
+            Left::Jobs => self.jobs_width,
+            Left::Branches => self.branches_width,
+        }
+    }
+
     /// ジョブを見るときの右ペインのタブ(左がブランチの一覧なら、戻ったときのもの)。
     pub fn jobs_tab(&self) -> Right {
         match self.left {
@@ -2118,6 +2148,14 @@ impl App {
                 fx.push(Effect::LoadBranches);
             }
         }
+        // 左の幅が変わると、右の Shell の大きさも変わる。
+        if self.shell.is_some() {
+            let r = view::areas(self).right;
+            fx.push(Effect::ShellResize {
+                rows: r.height.saturating_sub(2),
+                cols: r.width.saturating_sub(2),
+            });
+        }
     }
 
     /// 今開いているのはどれか(本体は `main`)。
@@ -2125,9 +2163,17 @@ impl App {
         self.branch.as_deref().unwrap_or(MAIN)
     }
 
-    /// 左の Branches に並べるもの: 本体と、全部のブランチ。
+    /// 最後に更新したとき(編集したか、まだなら作ったとき)。
+    pub fn updated_ms(&self, b: &BranchRow) -> u64 {
+        let h = self.health.get(&b.name);
+        h.map_or(b.created_ms, |h| h.updated_ms(b.created_ms))
+    }
+
+    /// 左の Branches に並べるもの: 本体(いつも先頭)と、全部のブランチ(更新の新しい順)。
     pub fn branch_names(&self) -> Vec<&str> {
-        let names = self.branches.iter().map(|b| b.name.as_str());
+        let mut rows: Vec<&BranchRow> = self.branches.iter().collect();
+        rows.sort_by_key(|b| std::cmp::Reverse(self.updated_ms(b)));
+        let names = rows.into_iter().map(|b| b.name.as_str());
         std::iter::once(MAIN).chain(names).collect()
     }
 
@@ -2161,6 +2207,40 @@ impl App {
             .find(|n| !taken.contains(&n.as_str()))
             .unwrap_or_default();
         self.copy = Some(CopyAsk { from, name });
+    }
+
+    /// `names`(新しい Flowfile のジョブ)で作り直すと一覧から消える、動いたことのあるジョブ。
+    /// 作られた子は、親が残るなら残す。
+    pub fn gone_with(&self, names: &HashSet<&str>) -> Vec<String> {
+        let stays = |i: &TargetInfo| {
+            let mut n = i;
+            loop {
+                if names.contains(n.name.as_str()) {
+                    return true;
+                }
+                let up = n.parent.as_ref();
+                match up.and_then(|p| self.infos.iter().find(|x| &x.name == p)) {
+                    Some(p) => n = p,
+                    None => return false,
+                }
+            }
+        };
+        let gone = self.infos.iter().filter(|i| i.has_run && !stays(i));
+        gone.filter(|i| self.ran(&i.name).is_some())
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    /// 読み直しの確認の窓への答え。
+    fn answer_reload(&mut self, yes: bool, fx: &mut Vec<Effect>) {
+        self.reload = None;
+        if yes {
+            self.message.set("reloading…".into());
+            fx.push(Effect::Reload);
+        } else {
+            self.message
+                .set("not reloaded: this is the flow as of the last build".into());
+        }
     }
 
     fn answer_copy(&mut self, yes: bool, fx: &mut Vec<Effect>) {
@@ -2233,6 +2313,14 @@ impl App {
         };
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(l) = view::reload_layout(self) {
+                    if inside(l.yes) {
+                        self.answer_reload(true, fx);
+                    } else if inside(l.cancel) {
+                        self.answer_reload(false, fx);
+                    }
+                    return;
+                }
                 if let Some(l) = view::copy_layout(self) {
                     if inside(l.yes) {
                         self.answer_copy(true, fx);
@@ -2303,8 +2391,7 @@ impl App {
                         return;
                     }
                     if self.left == Left::Branches {
-                        let row = usize::from(y - first) + view::branch_top(self);
-                        if y + 1 < a.tree.y + a.tree.height && row < self.branch_names().len() {
+                        if let Some(row) = view::branch_at_line(self, usize::from(y - first)) {
                             self.look_at_branch(row);
                         }
                         return;
@@ -2387,8 +2474,11 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                self.left_width =
-                    x.clamp(view::MIN_LEFT, self.size.0.saturating_sub(view::MIN_RIGHT));
+                let w = x.clamp(view::MIN_LEFT, self.size.0.saturating_sub(view::MIN_RIGHT));
+                match self.left {
+                    Left::Jobs => self.jobs_width = w,
+                    Left::Branches => self.branches_width = w,
+                }
                 let r = view::areas(self).right;
                 fx.push(Effect::ShellResize {
                     rows: r.height.saturating_sub(2),
@@ -2985,7 +3075,7 @@ mod tests {
         for _ in 0..100 {
             assert!(a.update(AppEvent::Tick).is_empty());
         }
-        assert_eq!(a.update(key(KeyCode::Char('R'))), vec![Effect::Reload]);
+        assert_eq!(a.update(key(KeyCode::Char('R'))), vec![Effect::AskReload]);
         // 実行前の計画でも、調べたジョブの ↻ を新しくする。
         a.outdated.insert("rtl.a".into(), "old".into());
         a.update(AppEvent::Planned(Ok(Confirm {
@@ -3109,7 +3199,18 @@ mod tests {
             }],
         };
         let mut a = app();
+        a.size = (170, 40);
         a.branches = vec![row("dev", Status::Pending), row("dev2", Status::None)];
+        // 更新の新しい順に並び、本体はいつも先頭。
+        let edited = |t| fm_engine::health::Health {
+            edited: Some((t, "f".into())),
+            ..Default::default()
+        };
+        a.health.insert("dev2".into(), edited(5));
+        a.health.insert("main".into(), edited(1));
+        assert_eq!(a.branch_names(), ["main", "dev2", "dev"]);
+        a.health.insert("dev".into(), edited(9));
+        assert_eq!(a.branch_names(), ["main", "dev", "dev2"]);
         a.right = Right::Target;
         let page = |a: &App| -> Vec<String> {
             let rows = view::page_rows(a);
@@ -3133,9 +3234,12 @@ mod tests {
         assert_eq!(a.update(key(KeyCode::Char('b'))), [Effect::LoadBranches]);
         assert_eq!((a.left, a.right), (Left::Branches, Right::Branch));
         assert!(has(&a, "You are here"));
-        // 一覧の 2 行目をクリックすると、右にその詳細が出る。
+        // 一覧のブランチをクリックすると、右にその詳細が出る(本体の下の線は、押しても何も起きない)。
         let tree = view::areas(&a).tree;
+        assert!(a.branches_width > a.jobs_width && tree.width == a.branches_width);
         click(&mut a, tree.x + 4, tree.y + 1 + view::TREE_HEADER + 1);
+        assert_eq!(a.branch_at, "main");
+        click(&mut a, tree.x + 4, tree.y + 1 + view::TREE_HEADER + 2);
         assert_eq!(a.branch_at, "dev");
         for want in [
             "Made by",
@@ -3169,7 +3273,7 @@ mod tests {
                 jobs: 3,
                 failed: vec!["stats.bin".into()],
                 to_run: vec!["stats.main".into()],
-                edited: Some((0, "stats/main.c".into())),
+                edited: Some((9, "stats/main.c".into())),
             },
         );
         assert!(has(&a, "failed: stats.bin; 1 more to run"));
@@ -3669,6 +3773,38 @@ mod tests {
         assert_eq!(a.undecided("m.b"), Some(Undecided::NotMade("m")));
         // 前の時刻は残る。
         assert_eq!(a.ran("m.b").unwrap().0, 5);
+    }
+
+    #[test]
+    fn a_reload_that_drops_jobs_asks_first() {
+        let mut m = info("m", 0, &[]);
+        m.managed = true;
+        let child = TargetInfo {
+            parent: Some("m".into()),
+            ..info("m.x", 1, &[])
+        };
+        let mut a = App::new(vec![m, child, info("old", 2, &[]), info("new", 3, &[])], 0);
+        a.right = Right::Target;
+        for n in ["m", "m.x", "old"] {
+            a.start_ms.insert(n.into(), 1);
+        }
+        let gone = |a: &App, names: &[&str]| a.gone_with(&names.iter().copied().collect());
+        // 作られた子は、親が残れば消えない。動いたことのないジョブは、消えても失うものがない。
+        assert!(gone(&a, &["m", "old"]).is_empty());
+        assert_eq!(gone(&a, &["m", "new"]), ["old"]);
+        assert_eq!(gone(&a, &["old"]), ["m", "m.x"]);
+        a.reload = Some(ReloadAsk {
+            gone: vec!["old".into()],
+        });
+        for k in [KeyCode::Enter, KeyCode::Char('R')] {
+            assert!(a.update(key(k)).is_empty() && a.reload.is_some());
+        }
+        let l = view::reload_layout(&a).unwrap();
+        let text: Vec<String> = l.lines.iter().map(ToString::to_string).collect();
+        assert!(text.concat().contains("fm log old"), "{text:?}");
+        assert_eq!(a.update(key(KeyCode::Char('y'))), [Effect::Reload]);
+        a.reload = Some(ReloadAsk { gone: Vec::new() });
+        assert!(a.update(key(KeyCode::Esc)).is_empty() && a.reload.is_none());
     }
 
     #[test]

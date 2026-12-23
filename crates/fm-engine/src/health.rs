@@ -29,6 +29,12 @@ impl Health {
         self.failed.is_empty() && self.to_run.is_empty()
     }
 
+    /// 一覧に出す更新時刻: 最後に編集したときか、まだなら作ったとき。取り込んだファイルの更新時刻は
+    /// 元のままなので、作ったときより前にはしない。
+    pub fn updated_ms(&self, created_ms: u64) -> u64 {
+        self.edited.as_ref().map_or(0, |(t, _)| *t).max(created_ms)
+    }
+
     /// 一言で。
     pub fn word(&self) -> String {
         match (self.failed.len(), self.to_run.len()) {
