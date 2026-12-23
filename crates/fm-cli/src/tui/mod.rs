@@ -326,7 +326,10 @@ fn execute_effect(
         Effect::CheckOutdated => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(AppEvent::Checked(check(&ws)));
+                let result = fm_engine::check::check(&ws).map_err(|e| format!("{e:#}"));
+                // 開いている GUI にも映す。
+                fm_engine::check::announce(&ws);
+                let _ = tx.send(AppEvent::Checked(result));
             });
         }
         Effect::Plan(req) => {
@@ -416,32 +419,6 @@ fn execute_effect(
         }
     }
     false
-}
-
-/// 今の中間表現で、実行したら動くジョブと理由(`fm build` はしない)。
-/// 今の中間表現で、実行したら動くジョブと理由、各ジョブが最後に実際に動いたとき
-/// (`fm build` はしない)。
-fn check(ws: &Workspace) -> Result<app::Checked, String> {
-    let state = StateDb::open(&ws.state_dir()).map_err(|e| format!("{e:#}"))?;
-    let last_ran = state
-        .records()
-        .map(|(n, r)| {
-            let start = r.finished_ms.saturating_sub(r.duration_ms);
-            (n.to_string(), (start, r.duration_ms))
-        })
-        .collect();
-    let Some(graph) = fm_engine::load_graph(ws).map_err(|e| format!("{e:#}"))? else {
-        return Ok(app::Checked {
-            last_ran,
-            ..app::Checked::default()
-        });
-    };
-    let p = fm_engine::plan(ws, &graph, &state, &[], &RunOptions::default())
-        .map_err(|e| format!("{e:#}"))?;
-    Ok(app::Checked {
-        outdated: p.will_run,
-        last_ran,
-    })
 }
 
 fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, String> {

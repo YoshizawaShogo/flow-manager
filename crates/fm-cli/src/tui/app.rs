@@ -118,14 +118,7 @@ impl Shown {
     }
 }
 
-/// 状態を確かめた結果。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Checked {
-    /// 今実行したら動くジョブと理由。
-    pub outdated: BTreeMap<String, String>,
-    /// 各ジョブが最後に実際に実行して成功したとき: (開始時刻, 所要時間)。`.fm/state.jsonl` の記録から。
-    pub last_ran: HashMap<String, (u64, u64)>,
-}
+pub use fm_engine::check::Checked;
 
 /// 外のプログラムで開くファイル。Input と定義は `$VISUAL` / `$EDITOR`、Output は `$PAGER`。
 #[derive(Debug, Clone, PartialEq, Eq)]

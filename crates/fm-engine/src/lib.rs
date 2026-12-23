@@ -7,6 +7,7 @@
 //! - `events`: 実行中の通知(TUI・GUI・ソケットが購読する)
 
 pub mod branch;
+pub mod check;
 pub mod events;
 pub mod exec;
 pub mod filelist;

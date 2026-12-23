@@ -1,15 +1,15 @@
 //! GUI が表示するデータ。実行中なら `.fm/run.sock` からのイベント、そうでなければ
 //! 中間表現と最新の実行履歴から作る。
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Receiver};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use fm_engine::events::{Event, JobStatus, TargetInfo};
 use fm_engine::hash::now_ms;
 use fm_engine::{Workspace, history, session};
 
-use crate::layout::{self, Pos};
+use crate::layout::{self, Layout};
 
 const KEEP_LINES: usize = 2000;
 
@@ -18,12 +18,44 @@ pub enum Feed {
     Connected,
     Event(Box<Event>),
     Disconnected,
+    /// fm の記録が動いた(ほかの画面が確かめ直した場合を含む)。今実行したら動くジョブと理由つき。
+    Moved(BTreeMap<String, String>),
+    /// 頼まれた `fm build` の失敗。
+    Problem(String),
+}
+
+/// 履歴をさかのぼる実行の数(TUI と同じ)。
+const HISTORY_DEPTH: usize = 30;
+
+/// ジョブやグループの、画面に出す状態(考え方は TUI と同じ)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Status(JobStatus),
+    /// 前回は成功したが、そのあとで入力などが変わった。次の実行で動く。
+    Changed,
+}
+
+impl Shown {
+    /// グループのまとめで、どれを代表にするか(大きいほど目立たせる)。
+    fn rank(self) -> u8 {
+        match self {
+            Shown::Status(JobStatus::Failed | JobStatus::Cancelled) => 7,
+            Shown::Status(JobStatus::Running) => 6,
+            Shown::Status(JobStatus::Queued) => 5,
+            Shown::Status(JobStatus::Skipped) => 4,
+            Shown::Changed => 3,
+            Shown::Status(JobStatus::Waiting) => 2,
+            Shown::Status(JobStatus::Ok | JobStatus::UpToDate) => 1,
+        }
+    }
 }
 
 pub struct Model {
     pub ws: Workspace,
     pub infos: Vec<TargetInfo>,
-    pub positions: HashMap<String, Pos>,
+    pub layout: Layout,
+    /// 今実行したら動くジョブと理由。
+    pub changed: BTreeMap<String, String>,
     pub tree: Vec<fm_engine::tree::TreeNode>,
     pub status: HashMap<String, JobStatus>,
     pub start_ms: HashMap<String, u64>,
@@ -35,11 +67,14 @@ pub struct Model {
     pub finished: Option<bool>,
     pub messages: Vec<(String, String)>,
     feed: Receiver<Feed>,
+    tx: Sender<Feed>,
 }
 
 impl Model {
     pub fn new(ws: Workspace, ctx: &eframe::egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
+        let own_tx = tx.clone();
+        watch(ws.clone(), tx.clone(), ctx.clone());
         let ctx = ctx.clone();
         let ws2 = ws.clone();
         // 接続係: 動いているセッションがあればつなぎ、イベントを流す。終わったら待ち直す。
@@ -72,7 +107,8 @@ impl Model {
         let mut m = Self {
             ws,
             infos: Vec::new(),
-            positions: HashMap::new(),
+            layout: Layout::default(),
+            changed: BTreeMap::new(),
             tree: Vec::new(),
             status: HashMap::new(),
             start_ms: HashMap::new(),
@@ -84,12 +120,29 @@ impl Model {
             finished: None,
             messages: Vec::new(),
             feed: rx,
+            tx: own_tx,
         };
         m.reload();
         m
     }
 
-    /// 中間表現と最新の実行履歴から読み直す。
+    /// 利用者が頼んだ読み直し: Flowfile から作り直して、確かめ直す(TUI の Reload と同じ)。
+    /// 済んだことは `announce` で伝わり、ほかで確かめ直したときと同じ道筋で画面に入る。
+    pub fn rebuild(&mut self) {
+        let (ws, tx) = (self.ws.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            if let Err(diags) = fm_engine::compile(&ws) {
+                let text: Vec<String> = diags.iter().map(ToString::to_string).collect();
+                let _ = tx.send(Feed::Problem(format!(
+                    "fm build failed: {}",
+                    text.join("; ")
+                )));
+            }
+            fm_engine::check::announce(&ws);
+        });
+    }
+
+    /// 中間表現と実行履歴から読み直す。
     pub fn reload(&mut self) {
         if let Ok(Some(g)) = fm_engine::load_graph(&self.ws) {
             self.set_infos(g.targets.iter().map(TargetInfo::from_target).collect());
@@ -98,40 +151,43 @@ impl Model {
         self.start_ms.clear();
         self.end_ms.clear();
         self.reasons.clear();
-        if let Some((id, path)) = history::runs(&self.ws).into_iter().next() {
-            let jobs = history::read_jobs(&path);
-            // ManagedTarget が実行時に生成した子は中間表現にないので、履歴から親の下に足す。
-            let mut infos = self.infos.clone();
-            for j in &jobs {
-                if infos.iter().any(|i| i.name == j.name) {
+        let runs: Vec<_> = history::runs(&self.ws)
+            .into_iter()
+            .take(HISTORY_DEPTH)
+            .collect();
+        let Some((id, latest)) = runs.first() else {
+            return;
+        };
+        // ジョブごとに、いちばん新しい実行での結果を使う。時刻は最新の実行のものだけ(Timeline 用)。
+        let mut infos = self.infos.clone();
+        for (k, (_, path)) in runs.iter().enumerate() {
+            for j in history::read_jobs(path) {
+                if self.status.contains_key(&j.name) {
                     continue;
                 }
-                let parent = j
-                    .name
-                    .rsplit_once('.')
-                    .map(|(p, _)| p.to_string())
-                    .filter(|p| infos.iter().any(|i| &i.name == p));
-                if parent.is_some() {
+                // ManagedTarget が実行時に生成した子は中間表現にないので、履歴から親の下に足す。
+                if !infos.iter().any(|i| i.name == j.name) {
+                    let parent = j.name.rsplit_once('.').map(|(p, _)| p.to_string());
+                    let Some(parent) = parent.filter(|p| infos.iter().any(|i| &i.name == p)) else {
+                        continue;
+                    };
                     let order = infos.iter().map(|i| i.order).max().unwrap_or(0) + 1;
                     infos.push(TargetInfo {
                         name: j.name.clone(),
-                        parent,
+                        parent: Some(parent),
                         deps: Vec::new(),
                         order,
                         managed: false,
                         has_run: true,
                     });
                 }
-            }
-            if infos.len() != self.infos.len() {
-                self.set_infos(infos);
-            }
-            for j in jobs {
                 self.status.insert(j.name.clone(), j.status);
-                if matches!(
-                    j.status,
-                    JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled
-                ) {
+                if k == 0
+                    && matches!(
+                        j.status,
+                        JobStatus::Ok | JobStatus::Failed | JobStatus::Cancelled
+                    )
+                {
                     self.start_ms.insert(j.name.clone(), j.start_ms);
                     self.end_ms.insert(j.name.clone(), j.end_ms);
                 }
@@ -139,19 +195,23 @@ impl Model {
                     self.reasons.insert(j.name, r);
                 }
             }
-            self.finished = history::read_summary(&path).map(|s| s.ok);
-            self.run_id = Some(id);
+        }
+        self.finished = history::read_summary(latest).map(|s| s.ok);
+        self.run_id = Some(id.clone());
+        if infos.len() != self.infos.len() {
+            self.set_infos(infos);
         }
     }
 
     fn set_infos(&mut self, infos: Vec<TargetInfo>) {
-        self.positions = layout::layout(&infos);
+        self.layout = layout::layout(&infos);
         self.tree = fm_engine::tree::build(&fm_engine::tree::display_order(&infos));
         self.infos = infos;
     }
 
-    /// 届いたイベントを反映する。
-    pub fn poll(&mut self) {
+    /// 届いたイベントを反映する。fm の記録が動いていたら true。
+    pub fn poll(&mut self) -> bool {
+        let mut moved = false;
         while let Ok(f) = self.feed.try_recv() {
             match f {
                 Feed::Connected => self.live = true,
@@ -160,8 +220,18 @@ impl Model {
                     self.reload();
                 }
                 Feed::Event(e) => self.apply(*e),
+                Feed::Moved(changed) => {
+                    moved = true;
+                    self.changed = changed;
+                    // 実行中の状態はイベントの方が新しいので、履歴では上書きしない。
+                    if !(self.live && self.finished.is_none()) {
+                        self.reload();
+                    }
+                }
+                Feed::Problem(text) => self.messages.push(("error".into(), text)),
             }
         }
+        moved
     }
 
     fn apply(&mut self, e: Event) {
@@ -171,7 +241,10 @@ impl Model {
             } => {
                 self.run_id = Some(run_id);
                 self.finished = None;
-                self.status.clear();
+                // この実行に含まれないジョブは、前の結果のまま。
+                for t in &targets {
+                    self.status.remove(&t.name);
+                }
                 self.start_ms.clear();
                 self.end_ms.clear();
                 self.reasons.clear();
@@ -195,6 +268,7 @@ impl Model {
                 self.status.insert(name, JobStatus::Queued);
             }
             Event::JobStarted { name, at_ms } => {
+                self.changed.remove(&name);
                 self.status.insert(name.clone(), JobStatus::Running);
                 self.start_ms.insert(name, at_ms);
             }
@@ -212,6 +286,9 @@ impl Model {
                 reason,
                 ..
             } => {
+                if status.is_success() {
+                    self.changed.remove(&name);
+                }
                 self.status.insert(name.clone(), status);
                 if self.start_ms.contains_key(&name) {
                     self.end_ms.insert(name.clone(), at_ms);
@@ -238,6 +315,35 @@ impl Model {
             Event::RunFinished { ok, .. } => self.finished = Some(ok),
             _ => {}
         }
+    }
+
+    /// 画面に出す状態。「変わった」は、前回成功したものにだけ出す。
+    pub fn shown(&self, name: &str) -> Shown {
+        let s = self.status_of(name);
+        if s.is_success() && self.changed.contains_key(name) {
+            Shown::Changed
+        } else {
+            Shown::Status(s)
+        }
+    }
+
+    /// まとめて見たときの状態。
+    pub fn shown_all<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Shown {
+        names
+            .into_iter()
+            .map(|n| self.shown(n))
+            .max_by_key(|s| s.rank())
+            .unwrap_or(Shown::Status(JobStatus::Waiting))
+    }
+
+    /// `name` がグループ(同じ名前のジョブがない namespace)なら、その中のジョブ。
+    pub fn group_jobs(&self, name: &str) -> Option<Vec<String>> {
+        if self.infos.iter().any(|i| i.name == name) {
+            return None;
+        }
+        let prefix = format!("{name}.");
+        let jobs = self.infos.iter().filter(|i| i.name.starts_with(&prefix));
+        Some(jobs.map(|i| i.name.clone()).collect())
     }
 
     pub fn status_of(&self, name: &str) -> JobStatus {
@@ -269,4 +375,28 @@ impl Model {
         v.sort_by_key(|(n, s, _)| (*s, n.clone()));
         v
     }
+}
+
+/// fm の記録が動いたら、確かめ直して知らせる。
+///
+/// 見るのは fm 自身の数個のファイルの時刻だけで、入力ファイルは監視しない。続けて動いている間は待ち、
+/// 1 回分落ち着いてから確かめる。
+fn watch(ws: Workspace, tx: Sender<Feed>, ctx: eframe::egui::Context) {
+    std::thread::spawn(move || {
+        let mut handled = None;
+        let mut last = fm_engine::check::stamp(&ws);
+        loop {
+            let now = fm_engine::check::stamp(&ws);
+            if now == last && handled.as_ref() != Some(&now) {
+                let outdated = fm_engine::check::check(&ws).map(|c| c.outdated);
+                handled = Some(now.clone());
+                if tx.send(Feed::Moved(outdated.unwrap_or_default())).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            last = now;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
 }

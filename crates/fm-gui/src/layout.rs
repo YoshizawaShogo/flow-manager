@@ -1,9 +1,10 @@
 //! 依存グラフの配置(左から右への層状配置)。
 //!
-//! 層 = 依存元からの最長距離。層の中の並びは、表示順(トポロジカル順・記述順)を初期値に、
-//! 依存元の位置の平均(重心法)で並べ替えて、辺の交差を減らす。
+//! 横の位置(層)は、依存元からの最長距離。縦は、namespace ごとにほかと重ならない場所を取り、
+//! その中にジョブを積む。こうすると、枠どうし・枠と無関係なジョブが重ならない。
+//! namespace に属さないジョブは、依存元の高さの平均に近い、空いている所に置く。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fm_engine::TargetInfo;
 
@@ -13,9 +14,27 @@ pub struct Pos {
     pub row: f32,
 }
 
+/// namespace の枠。行はジョブと同じ単位で、`top` から `bottom` までを専有する。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub layers: (usize, usize),
+    pub top: f32,
+    pub bottom: f32,
+    /// 中に入っている枠の深さ(外側の枠ほど少し大きく描く)。
+    pub height: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Layout {
+    pub nodes: HashMap<String, Pos>,
+    /// 外側のものから順。
+    pub groups: Vec<Group>,
+}
+
 /// 依存(親子関係を含む)。親は子の後に置く。
 pub fn edges(infos: &[TargetInfo]) -> Vec<(String, String)> {
-    let names: std::collections::HashSet<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+    let names: HashSet<&str> = infos.iter().map(|i| i.name.as_str()).collect();
     let mut out = Vec::new();
     for i in infos {
         for d in &i.deps {
@@ -32,7 +51,31 @@ pub fn edges(infos: &[TargetInfo]) -> Vec<(String, String)> {
     out
 }
 
-pub fn layout(infos: &[TargetInfo]) -> HashMap<String, Pos> {
+/// 縦の位置は半行を 1 とする整数で数える(ジョブは 2、枠の見出しは 1)。
+const JOB: usize = 2;
+
+/// namespace 1 つ分。
+#[derive(Default)]
+struct Space<'a> {
+    jobs: Vec<&'a str>,
+    /// (表示順を保つための番号, 中身)。
+    subs: BTreeMap<&'a str, (usize, Space<'a>)>,
+}
+
+/// 配置の済んだひとかたまり。縦の位置は、かたまりの上端から。
+#[derive(Default)]
+struct Block {
+    nodes: Vec<(String, usize, usize)>,
+    groups: Vec<Group>,
+    end: usize,
+}
+
+struct Ctx<'a> {
+    layer: HashMap<&'a str, usize>,
+    preds: HashMap<&'a str, Vec<&'a str>>,
+}
+
+pub fn layout(infos: &[TargetInfo]) -> Layout {
     let order: HashMap<String, usize> = fm_engine::tree::display_order(infos).into_iter().collect();
     let mut by_order: Vec<&TargetInfo> = infos.iter().collect();
     by_order.sort_by_key(|i| order.get(&i.name).copied().unwrap_or(usize::MAX));
@@ -53,54 +96,110 @@ pub fn layout(infos: &[TargetInfo]) -> HashMap<String, Pos> {
             .unwrap_or(0);
         layer.insert(&i.name, l);
     }
-    let max_layer = layer.values().copied().max().unwrap_or(0);
-    let mut layers: Vec<Vec<&str>> = vec![Vec::new(); max_layer + 1];
-    for i in &by_order {
-        layers[layer[i.name.as_str()]].push(&i.name);
-    }
-    let mut row: HashMap<&str, f32> = HashMap::new();
-    for l in &layers {
-        for (k, n) in l.iter().enumerate() {
-            row.insert(n, k as f32);
+    let mut root = Space::default();
+    for (k, i) in by_order.iter().enumerate() {
+        let mut at = &mut root;
+        for (dot, _) in i.name.match_indices('.') {
+            at = &mut at
+                .subs
+                .entry(&i.name[..dot])
+                .or_insert_with(|| (k, Space::default()))
+                .1;
         }
+        at.jobs.push(&i.name);
     }
-    // 重心法を 2 回。
-    for _ in 0..2 {
-        for l in layers.iter_mut().skip(1) {
-            let key = |n: &&str| -> f32 {
-                let ps: Vec<f32> = preds
-                    .get(n)
+    let block = place(&root, &Ctx { layer, preds });
+    let mut groups = block.groups;
+    for g in &mut groups {
+        // 半行単位から行へ。
+        g.top /= 2.0;
+        g.bottom /= 2.0;
+    }
+    groups.sort_by(|a, b| b.height.cmp(&a.height).then(a.name.cmp(&b.name)));
+    Layout {
+        nodes: block
+            .nodes
+            .into_iter()
+            .map(|(n, layer, y)| {
+                let row = y as f32 / 2.0;
+                (n, Pos { layer, row })
+            })
+            .collect(),
+        groups,
+    }
+}
+
+fn place(space: &Space<'_>, ctx: &Ctx<'_>) -> Block {
+    let mut out = Block::default();
+    let mut used: HashSet<(usize, usize)> = HashSet::new();
+    let mut subs: Vec<_> = space.subs.iter().collect();
+    subs.sort_by_key(|(_, (k, _))| *k);
+    for (name, (_, sub)) in subs {
+        let b = place(sub, ctx);
+        let first = b.nodes.iter().map(|n| n.1).min().unwrap_or(0);
+        let last = b.nodes.iter().map(|n| n.1).max().unwrap_or(0);
+        let height = b.groups.iter().map(|g| g.height + 1).max().unwrap_or(0);
+        // 見出しの分と、中に枠があれば下の余白。
+        let size = 1 + b.end + usize::from(height > 0);
+        let free =
+            |y: usize| (y..y + size).all(|y| (first..=last).all(|l| !used.contains(&(l, y))));
+        let y = (0..).find(|y| free(*y)).unwrap_or(out.end);
+        used.extend((y..y + size).flat_map(|y| (first..=last).map(move |l| (l, y))));
+        let shift = y + 1;
+        out.nodes
+            .extend(b.nodes.into_iter().map(|(n, l, y)| (n, l, y + shift)));
+        out.groups.extend(b.groups.into_iter().map(|g| Group {
+            top: g.top + shift as f32,
+            bottom: g.bottom + shift as f32,
+            ..g
+        }));
+        out.groups.push(Group {
+            name: (*name).to_string(),
+            layers: (first, last),
+            top: y as f32,
+            bottom: (y + size) as f32,
+            height,
+        });
+        out.end = out.end.max(y + size);
+    }
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    let placed: Vec<(String, usize)> = out.nodes.iter().map(|n| (n.0.clone(), n.2)).collect();
+    at.extend(placed.iter().map(|(n, y)| (n.as_str(), *y)));
+    let layer_of = |n: &str| ctx.layer.get(n).copied().unwrap_or(0);
+    let mut layers: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for j in &space.jobs {
+        layers.entry(layer_of(j)).or_default().push(j);
+    }
+    for (l, jobs) in layers {
+        // 依存元の高さの平均に近い所へ。依存元がこの中になければ上から。
+        let mut wanted: Vec<(usize, &str)> = jobs
+            .into_iter()
+            .map(|j| {
+                let ys: Vec<usize> = ctx
+                    .preds
+                    .get(j)
                     .into_iter()
                     .flatten()
-                    .filter_map(|p| row.get(p).copied())
+                    .filter_map(|p| at.get(p).copied())
                     .collect();
-                if ps.is_empty() {
-                    row[n]
-                } else {
-                    ps.iter().sum::<f32>() / ps.len() as f32
-                }
-            };
-            let mut keyed: Vec<(f32, usize, &str)> =
-                l.iter().enumerate().map(|(k, n)| (key(n), k, *n)).collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            *l = keyed.into_iter().map(|(_, _, n)| n).collect();
-            for (k, n) in l.iter().enumerate() {
-                row.insert(n, k as f32);
-            }
+                (ys.iter().sum::<usize>() / ys.len().max(1), j)
+            })
+            .collect();
+        wanted.sort_by_key(|(y, _)| *y);
+        for (want, j) in wanted {
+            let free = |y: usize| (y..y + JOB).all(|y| !used.contains(&(l, y)));
+            let y = (0..)
+                .flat_map(|d| [Some(want + d), want.checked_sub(d)])
+                .flatten()
+                .find(|y| free(*y))
+                .unwrap_or(want);
+            used.extend((y..y + JOB).map(|y| (l, y)));
+            at.insert(j, y);
+            out.nodes.push((j.to_string(), l, y));
+            out.end = out.end.max(y + JOB);
         }
     }
-    layer
-        .into_iter()
-        .map(|(n, l)| {
-            (
-                n.to_string(),
-                Pos {
-                    layer: l,
-                    row: row[n],
-                },
-            )
-        })
-        .collect()
+    out
 }
 
 #[cfg(test)]
@@ -127,12 +226,56 @@ mod tests {
             info("sta", 3, &["alu"]),
             info("top", 4, &["sta", "fpu"]),
         ];
-        let p = layout(&infos);
+        let p = layout(&infos).nodes;
         assert_eq!(p["rtl"].layer, 0);
         assert_eq!(p["alu"].layer, 1);
         assert_eq!(p["fpu"].layer, 1);
         assert_eq!(p["sta"].layer, 2);
         assert_eq!(p["top"].layer, 3);
         assert_ne!(p["alu"].row, p["fpu"].row);
+    }
+
+    #[test]
+    fn groups_share_no_space_with_anything_outside_them() {
+        // 枠が重なっていた形: 3 つの namespace が同じ層を使い、互いに依存する。
+        let infos = vec![
+            info("common.text", 0, &[]),
+            info("common.numbers", 1, &[]),
+            info("common.lib", 2, &["common.text", "common.numbers"]),
+            info("stats.main", 3, &[]),
+            info("stats.deep.x", 4, &[]),
+            info(
+                "stats.bin",
+                5,
+                &["stats.main", "stats.deep.x", "common.lib"],
+            ),
+            info("words.main", 6, &[]),
+            info("words.bin", 7, &["words.main", "common.lib"]),
+            info("report", 8, &["stats.bin", "words.bin"]),
+            info("lint", 9, &[]),
+        ];
+        let l = layout(&infos);
+        assert_eq!(l.nodes.len(), infos.len());
+        assert_eq!(l.groups.len(), 4);
+        for g in &l.groups {
+            for (n, p) in &l.nodes {
+                let inside = p.layer >= g.layers.0
+                    && p.layer <= g.layers.1
+                    && p.row + 1.0 > g.top
+                    && p.row < g.bottom;
+                assert_eq!(
+                    inside,
+                    n.starts_with(&format!("{}.", g.name)),
+                    "{n} in {}",
+                    g.name
+                );
+            }
+        }
+        // ジョブどうしも重ならない。
+        for (a, p) in &l.nodes {
+            for (b, q) in &l.nodes {
+                assert!(a == b || p.layer != q.layer || (p.row - q.row).abs() >= 1.0);
+            }
+        }
     }
 }
