@@ -204,6 +204,8 @@ pub enum Open {
     Edit { file: String, line: Option<usize> },
     /// 読むだけ。
     View { file: String },
+    /// 本体と `branch` の、`file` の差分を読む。
+    Diff { branch: String, file: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +353,8 @@ pub struct App {
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
+    /// 本体と各ブランチの今の状態(裏で調べるので、少し遅れて入る)。
+    pub health: BTreeMap<String, fm_engine::health::Health>,
     /// 自分が本体に書けるか。
     pub main_writable: bool,
     /// 本体に書き込める人(マージを受けられる人)。
@@ -419,6 +423,7 @@ impl App {
             right: Right::Console,
             main_writable: true,
             main_writers: fm_engine::who::Writers::default(),
+            health: BTreeMap::new(),
             left: Left::Jobs,
             jobs_right: Right::Console,
             branch_at: MAIN.into(),
@@ -909,6 +914,7 @@ impl App {
                     self.notify(Level::Error, None, e);
                 }
             },
+            E::Health(h) => self.health = h,
             E::Restore(name) => fx.push(Effect::SwitchBranch(name)),
             E::Tick => self.tick += 1,
             E::Checked(result) => {
@@ -1228,6 +1234,9 @@ impl App {
                 let run = self.event_run;
                 self.running_by.retain(|_, r| *r != run);
                 self.check_outdated(fx);
+                if self.left == Left::Branches {
+                    fx.push(Effect::LoadBranches);
+                }
                 self.message.set(if ok {
                     "run finished".into()
                 } else {
@@ -3088,6 +3097,25 @@ mod tests {
             }]
         };
         assert_eq!(press(&mut a, "[Open this branch"), switch("dev"));
+        // 状態と、最後に編集したとき。ファイルは差分を開く。
+        a.health.insert(
+            "dev".into(),
+            fm_engine::health::Health {
+                jobs: 3,
+                failed: vec!["stats.bin".into()],
+                to_run: vec!["stats.main".into()],
+                edited: Some((0, "stats/main.c".into())),
+            },
+        );
+        assert!(has(&a, "failed: stats.bin; 1 more to run"));
+        assert!(has(&a, "(stats/main.c)"));
+        assert_eq!(
+            press(&mut a, "changed  stats/main.c"),
+            [Effect::Open(Open::Diff {
+                branch: "dev".into(),
+                file: "stats/main.c".into()
+            })]
+        );
         assert_eq!(a.update(key(KeyCode::Enter)), switch("dev"));
         // 取り込みは、いつも確認の窓を通す。
         assert_eq!(press(&mut a, "[Accept"), preview("main", "dev"));

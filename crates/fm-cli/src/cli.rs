@@ -91,6 +91,12 @@ pub enum Command {
         #[arg(required = true)]
         targets: Vec<String>,
     },
+    /// Print a .gitignore that leaves out what the jobs make and keeps the real inputs
+    Gitignore {
+        /// Write it to .gitignore instead (only the part between fm's own markers changes)
+        #[arg(short, long)]
+        write: bool,
+    },
     /// Check the Flowfile for problems
     Lint {
         /// Fail on warnings too

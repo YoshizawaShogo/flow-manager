@@ -3,6 +3,7 @@
 mod branch;
 mod build;
 mod complete;
+mod gitignore;
 pub mod gui;
 mod lint;
 mod log;
@@ -177,6 +178,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             fm_engine::session::serve(&ws, &session_options)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Gitignore { write } => gitignore::run(&ctx, *write),
         Command::Lint { strict } => lint::lint(&ctx, *strict),
         Command::Fmt { check } => lint::fmt(&ctx, *check),
     }

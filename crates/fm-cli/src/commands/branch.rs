@@ -44,6 +44,14 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
     let now = fm_engine::hash::now_ms();
     let w = all.iter().map(|b| b.name.len()).max().unwrap_or(4).max(4);
     let who = fm_engine::who::all(ws);
+    let main = fm_engine::Workspace {
+        root: branch::main_root(ws),
+        variant: None,
+    };
+    let state = |n: &str| {
+        let h = fm_engine::health::health(&fm_engine::merge::place(&main, n));
+        h.map_or_else(|_| "?".to_string(), |h| h.word())
+    };
     let can = |n: &str| who.get(n).map(|w| w.short()).unwrap_or_default();
     let o = all
         .iter()
@@ -52,15 +60,16 @@ fn list(ws: &fm_engine::Workspace) -> anyhow::Result<ExitCode> {
         .unwrap_or(0)
         .max(9);
     println!(
-        "{:<w$}  {:<o$}  {:<10}  scope",
-        "name", "can write", "created"
+        "{:<w$}  {:<o$}  {:<10}  {:<10}  scope",
+        "name", "can write", "created", "state"
     );
     for b in all {
         println!(
-            "{:<w$}  {:<o$}  {:<10}  {}",
+            "{:<w$}  {:<o$}  {:<10}  {:<10}  {}",
             b.name,
             can(&b.name),
             ago(b.created_ms, now),
+            state(&b.name),
             b.scope.join(" ")
         );
     }

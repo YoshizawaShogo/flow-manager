@@ -77,6 +77,8 @@ pub enum AppEvent {
         name: String,
         result: Result<(), String>,
     },
+    /// 本体と各ブランチの今の状態。
+    Health(std::collections::BTreeMap<String, fm_engine::health::Health>),
     /// 前に閉じたときのブランチを開く。
     Restore(String),
     Tick,
@@ -158,6 +160,7 @@ pub fn run(ctx: &Ctx<'_>, start: &Start<'_>) -> anyhow::Result<ExitCode> {
         });
     }
 
+    refresh_branches(&mut app, &ws, &tx);
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let size = terminal.size()?;
@@ -309,7 +312,7 @@ fn execute_effect(
         Effect::Quit => return true,
         // 端末を渡す必要があるので、event_loop で扱う。
         Effect::Open(_) | Effect::SwitchBranch(_) => {}
-        Effect::LoadBranches => app.branches = load_branches(ws),
+        Effect::LoadBranches => refresh_branches(app, ws, tx),
         Effect::OpenGui => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
@@ -353,7 +356,7 @@ fn execute_effect(
             if result.is_ok() && here == into {
                 execute_effect(Effect::Reload, app, tx, ws, link);
             }
-            app.branches = load_branches(ws);
+            refresh_branches(app, ws, tx);
             let result = result.map_err(|e| format!("{e:#}")).map(|m| {
                 let mut s = m.summary(&from);
                 if let Some(e) = &m.build_error {
@@ -416,7 +419,7 @@ fn execute_effect(
                 }
                 Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
             }
-            app.branches = load_branches(ws);
+            refresh_branches(app, ws, tx);
         }
         Effect::MergeReject(name) => {
             match fm_engine::merge::reject(ws, &name) {
@@ -425,7 +428,7 @@ fn execute_effect(
                     .set(format!("declined the merge request of {name}")),
                 Err(e) => app.notify(Level::Error, None, format!("{e:#}")),
             }
-            app.branches = load_branches(ws);
+            refresh_branches(app, ws, tx);
         }
         Effect::Reload => {
             // Flowfile が変わっているかもしれないので、`fm build` からやり直す。
@@ -433,6 +436,7 @@ fn execute_effect(
                 return false;
             }
             app.message.set("reloaded".into());
+            refresh_branches(app, ws, tx);
             if let Ok(ps) = fm_lang::params::collect(&ws.root) {
                 app.params = ps;
             }
@@ -727,6 +731,20 @@ fn main_of(ws: &Workspace) -> Workspace {
     }
 }
 
+/// ブランチの一覧を読み直し、それぞれの今の状態を裏で調べる(入力の中身を見るので、時間がかかりうる)。
+fn refresh_branches(app: &mut App, ws: &Workspace, tx: &Sender<AppEvent>) {
+    app.branches = load_branches(ws);
+    let names: Vec<String> = app.branch_names().iter().map(ToString::to_string).collect();
+    let (main, tx) = (main_of(ws), tx.clone());
+    std::thread::spawn(move || {
+        let all = names.into_iter().filter_map(|n| {
+            let h = fm_engine::health::health(&fm_engine::merge::place(&main, &n));
+            h.ok().map(|h| (n, h))
+        });
+        let _ = tx.send(AppEvent::Health(all.collect()));
+    });
+}
+
 /// Branches の一覧に出すブランチ。どこで開いていても、本体から見たものを出す。
 fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
     use fm_engine::{branch, merge};
@@ -855,6 +873,9 @@ fn open_external(
     ws: &Workspace,
     open: &Open,
 ) {
+    if let Open::Diff { branch, file } = open {
+        return open_diff(terminal, paused, app, ws, branch, file);
+    }
     let env = |names: &[&str], fallback: &str| {
         names
             .iter()
@@ -865,7 +886,7 @@ fn open_external(
     };
     let (program, file, line) = match open {
         Open::Edit { file, line } => (env(&["VISUAL", "EDITOR"], "vi"), file, *line),
-        Open::View { file } => (env(&["PAGER"], "less"), file, None),
+        Open::View { file } | Open::Diff { file, .. } => (env(&["PAGER"], "less"), file, None),
     };
     if matches!(open, Open::View { .. }) && !ws.root.join(file).exists() {
         app.message.set(format!("{file} has not been made yet"));
@@ -891,6 +912,37 @@ fn open_external(
     }
     if line.is_some() {
         rebuild(app, ws, "editing the definition");
+    }
+}
+
+/// 本体とブランチの差分を、ページャで見せる(`-` が本体、`+` がブランチ)。
+fn open_diff(
+    terminal: &mut ratatui::DefaultTerminal,
+    paused: &AtomicBool,
+    app: &mut App,
+    ws: &Workspace,
+    branch: &str,
+    file: &str,
+) {
+    use fm_engine::merge::{MAIN, place};
+    let main = main_of(ws);
+    // 古い diff は色を付けられないので、試してから使う。`-N` で、片方にないファイルは空とみなす。
+    let script = r#"
+c=; diff --color=always /dev/null /dev/null 2>/dev/null && c=--color=always
+{ diff $c -uN --label "main: $3" --label "$4: $3" "$1" "$2"; } 2>&1 | ${PAGER:-less}
+"#;
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", script, "fm"])
+        .arg(main.root.join(file))
+        .arg(place(&main, branch).root.join(file))
+        .args([file, branch])
+        .current_dir(&ws.root);
+    if std::env::var_os("LESS").is_none() {
+        cmd.env("LESS", "-R");
+    }
+    debug_assert_ne!(branch, MAIN);
+    if let Err(e) = hand_over(terminal, paused, &mut cmd) {
+        app.message.set(format!("cannot show the difference: {e}"));
     }
 }
 

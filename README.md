@@ -61,6 +61,7 @@ fm tui
 | `fm variants` | 条件の一覧と最新の結果 |
 | `fm gui` | 依存グラフ・タイムライン・ブランチの図を見て選ぶ(見るだけの画面。TUI の `g` で開くと、選んだものが TUI と連動する) |
 | `fm mcp` | AI クライアント向けの MCP サーバー |
+| `fm gitignore` | ジョブが作るものを Git で無視する設定を出す(`-w` で `.gitignore` に書く) |
 | `fm branch` / `fm switch` / `fm merge` | ブランチ(詳しくは [DESIGN.md](DESIGN.md) の「ブランチ」) |
 
 `fm run` のおもなオプション: `-j N`(同時実行数、既定は CPU 数)、

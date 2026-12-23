@@ -88,7 +88,8 @@ pub struct StateDb {
     records: HashMap<String, Record>,
     log: Option<File>,
     /// 使っている間の共有ロック(書き直しは、ほかに誰も使っていないときだけ)。
-    _lock: crate::lock::StateLock,
+    /// 読むだけで開いたときは、ない。
+    _lock: Option<crate::lock::StateLock>,
 }
 
 /// 読むだけで記録を全部取り出す(ロックも作らないので、書き込めない場所のものも読める)。
@@ -147,16 +148,28 @@ impl StateDb {
             path,
             records,
             log: None,
-            _lock: lock,
+            _lock: Some(lock),
         };
         if lines > 200 && lines > db.records.len() * 3 {
             // ほかの実行が追記している最中に書き直すと、その追記が消えるので、ひとりのときだけ。
             let records = db.records.clone();
             let path = db.path.clone();
-            db._lock.if_alone(|| compact(&path, &records))?;
+            if let Some(l) = &db._lock {
+                l.if_alone(|| compact(&path, &records))?;
+            }
             db.log = None;
         }
         Ok(db)
+    }
+
+    /// 読むだけ(ロックもファイルも作らない。書けない場所のものも見られる)。書こうとすると失敗する。
+    pub fn read_only(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("state.jsonl"),
+            records: read_records(state_dir),
+            log: None,
+            _lock: None,
+        }
     }
 
     pub fn get(&self, target: &str) -> Option<&Record> {
@@ -200,6 +213,7 @@ impl StateDb {
     }
 
     fn append(&mut self, e: &Entry) -> anyhow::Result<()> {
+        anyhow::ensure!(self._lock.is_some(), "the state was opened only to read");
         if self.log.is_none() {
             self.log = Some(
                 OpenOptions::new()

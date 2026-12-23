@@ -1201,3 +1201,56 @@ fn a_copied_branch_is_tried_and_merged_without_asking() {
     assert!(!dir("try").join(".fm/request.json").exists());
     assert!(!history::runs(&main.ws).is_empty());
 }
+
+#[test]
+fn a_branch_tells_if_it_is_clean_and_runs_jobs_added_in_it() {
+    use fm_engine::{branch, health::health};
+    let main = setup(
+        "Namespace g:\n    Target a\n        Input\n            s = a.src\n        Output\n            o = out/a\n        Run\n            grep -q good ${s}\n            cp ${s} ${o}\nTarget other\n    Run\n        true\n",
+    );
+    write(&main, "a.src", "good\n");
+    assert!(run(&main, &[]).0);
+    assert!(health(&main.ws).unwrap().is_clean());
+    let graph = compile(&main.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    let state = StateDb::open(&main.ws.state_dir()).unwrap();
+    branch::create(&main.ws, &graph, &state, "dev", &["g".into()]).unwrap();
+    drop(state);
+    let dir = branch::branch_dir(&main.ws, "dev");
+    let dev = Env {
+        _dir: tempfile::tempdir().unwrap(),
+        ws: Workspace::find(&dir, None).unwrap(),
+    };
+    let look = || health(&dev.ws).unwrap();
+    // 作った直後は、範囲のジョブだけを見て、クリーン。編集もまだ。
+    let h = look();
+    assert_eq!((h.jobs, h.is_clean(), h.edited), (1, true, None));
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    pause();
+    write(&dev, "a.src", "bad\n");
+    let h = look();
+    assert_eq!(h.to_run, ["g.a"]);
+    assert_eq!(h.edited.unwrap().1, "a.src");
+    pause();
+    assert!(!run(&dev, &[]).0);
+    let h = look();
+    assert_eq!((h.failed, h.to_run), (vec!["g.a".to_string()], vec![]));
+    // 失敗のあとで直したら、結果はまだ分からない。
+    pause();
+    write(&dev, "a.src", "good again\n");
+    let h = look();
+    assert_eq!((h.failed, h.to_run), (vec![], vec!["g.a".to_string()]));
+    assert!(run(&dev, &[]).0);
+    assert!(look().is_clean());
+
+    // ブランチで足したジョブは、範囲に入っていれば動く。外のものは隠れたまま。
+    let flow = std::fs::read_to_string(dir.join("Flowfile")).unwrap();
+    let added = "Target extra\n    Run\n        true\nNamespace g:\n    Target b\n        Output\n            o = out/b\n        Run\n            echo b > ${o}\n";
+    std::fs::write(dir.join("Flowfile"), format!("{flow}{added}")).unwrap();
+    let graph = compile(&dev.ws).unwrap_or_else(|e| panic!("{e:?}")).graph;
+    assert!(graph.target("g.b").is_some());
+    assert!(graph.target("extra").is_none());
+    assert_eq!(look().to_run, ["g.b"]);
+    assert!(run(&dev, &[]).0);
+    assert!(dir.join("out/b").exists());
+    assert!(look().is_clean());
+}

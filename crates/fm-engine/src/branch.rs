@@ -69,6 +69,23 @@ pub fn restrict(ws: &Workspace, graph: &mut Graph) {
     graph.targets.retain(|t| keep.contains(&t.name));
 }
 
+/// ブランチの中で足したジョブも、作るときに指定したスコープ(`stats` など)に入るなら動かせるようにする。
+pub fn widen(ws: &Workspace, graph: &Graph) -> anyhow::Result<()> {
+    let Some(mut b) = current(ws) else {
+        return Ok(());
+    };
+    let before = b.targets.len();
+    for p in &b.scope {
+        // 名前を変えたり消したりして、もう何も当たらないものは飛ばす。
+        b.targets
+            .extend(scope_targets(graph, std::slice::from_ref(p)).unwrap_or_default());
+    }
+    if b.targets.len() != before {
+        write_meta(&ws.root, &b)?;
+    }
+    Ok(())
+}
+
 pub fn branches_dir(ws: &Workspace) -> PathBuf {
     main_root(ws).join(".fm").join("branches")
 }

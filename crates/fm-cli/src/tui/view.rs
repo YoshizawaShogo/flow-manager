@@ -1124,7 +1124,7 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
     let head = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(format!("{:<name_w$}", "  branch"), head),
+            Span::styled(format!("{:<name_w$}", "    branch"), head),
             sep.clone(),
             Span::styled(format!("{:<who_w$}", "can write"), head),
             sep.clone(),
@@ -1152,11 +1152,16 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
         if i == on {
             style = style.add_modifier(Modifier::REVERSED);
         }
-        // ● は、今開いているもの。
+        // ● は、今開いているもの。次の記号は今の状態(ジョブと同じ記号)。
         let here = if *name == app.here() { "● " } else { "  " };
+        let (mark, mark_style) = match app.health.get(*name) {
+            Some(h) => health_mark(h),
+            None => (" ", Style::new()),
+        };
         lines.push(Line::from(vec![
             Span::styled(here, Style::new().fg(Color::Green)),
-            Span::styled(fit_head(name, name_w - 2), style),
+            Span::styled(format!("{mark} "), mark_style),
+            Span::styled(fit_head(name, name_w - 4), style),
             sep.clone(),
             Span::raw(fit_head(&who(name), who_w)),
             sep.clone(),
@@ -1164,6 +1169,17 @@ fn draw_branches(f: &mut Frame<'_>, app: &App, area: Rect) {
         ]));
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 本体やブランチの状態の記号(ジョブの記号と同じ意味)。
+fn health_mark(h: &fm_engine::health::Health) -> (&'static str, Style) {
+    if !h.failed.is_empty() {
+        ("✘", status_style(JobStatus::Failed))
+    } else if !h.to_run.is_empty() {
+        ("↻", Style::new().fg(Color::Magenta))
+    } else {
+        ("✔", status_style(JobStatus::Ok))
+    }
 }
 
 /// 本体へのマージの状態を、一言で。
@@ -1344,6 +1360,43 @@ fn branch_lines(app: &App) -> Vec<Row> {
             },
         )
     };
+    // 今の状態と、最後に編集したとき。
+    let health: Vec<Row> = match app.health.get(&name) {
+        None => vec![field("State", "looking…".into(), Color::Gray)],
+        Some(h) => {
+            let some = |v: &[String]| match v {
+                [a, b, c, rest @ ..] if !rest.is_empty() => {
+                    format!("{a}, {b}, {c} and {} more", rest.len())
+                }
+                v => v.join(", "),
+            };
+            let (mark, style) = health_mark(h);
+            let text = if h.jobs == 0 {
+                "no jobs".to_string()
+            } else if h.is_clean() {
+                format!("clean: all {} job(s) passed, no change since", h.jobs)
+            } else if h.failed.is_empty() {
+                format!("{} job(s) to run: {}", h.to_run.len(), some(&h.to_run))
+            } else if h.to_run.is_empty() {
+                format!("failed: {}", some(&h.failed))
+            } else {
+                let (bad, n) = (some(&h.failed), h.to_run.len());
+                format!("failed: {bad}; {n} more to run")
+            };
+            let edited = match &h.edited {
+                Some((t, f)) => format!("{} ({f})", ago(*t)),
+                None => "not since it was made".into(),
+            };
+            vec![
+                field(
+                    "State",
+                    format!("{mark} {text}"),
+                    style.fg.unwrap_or(Color::Reset),
+                ),
+                field("Edited", edited, Color::Reset),
+            ]
+        }
+    };
     let Some(b) = app.branches.iter().find(|b| b.name == name) else {
         out.push(field(
             "",
@@ -1357,6 +1410,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
                 .into(),
             Color::Gray,
         ));
+        out.extend(health);
         out.push(blank());
         if here != MAIN {
             out.push(button(
@@ -1391,6 +1445,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
     let copied = copied.map_or(String::new(), |f| format!(", as a copy of {f}"));
     let created = format!("{}{copied}", ago(b.created_ms));
     out.push(field("Created", created, Color::Reset));
+    out.extend(health);
     out.push(blank());
     let (word, color) = merge_word(b.status);
     let merge = match (b.status, b.asked_ms) {
@@ -1407,7 +1462,12 @@ fn branch_lines(app: &App) -> Vec<Row> {
         out.push((Line::raw("Nothing in it differs from main."), None));
     } else {
         let title = format!("Changed files ({})", b.changes.len());
-        out.push((Line::styled(title, head), None));
+        let how = "  click one to see the difference from main";
+        let line = Line::from(vec![
+            Span::styled(title, head),
+            Span::styled(how, Style::new().fg(Color::Gray)),
+        ]);
+        out.push((line, None));
     }
     for c in &b.changes {
         let kind = match c.kind {
@@ -1415,7 +1475,13 @@ fn branch_lines(app: &App) -> Vec<Row> {
             ChangeKind::Modified => "changed",
             ChangeKind::Deleted => "deleted",
         };
-        let mut spans = vec![Span::raw(format!("  {kind}  {}", c.path))];
+        let mut spans = vec![
+            Span::raw(format!("  {kind}  ")),
+            Span::styled(
+                c.path.clone(),
+                Style::new().add_modifier(Modifier::UNDERLINED),
+            ),
+        ];
         if c.conflict {
             let note = "  (main changed it too)";
             spans.push(Span::styled(note, Style::new().fg(Color::Red)));
@@ -1424,7 +1490,11 @@ fn branch_lines(app: &App) -> Vec<Row> {
             let note = "  (outside the scope)";
             spans.push(Span::styled(note, Style::new().fg(Color::Yellow)));
         }
-        out.push((Line::from(spans), None));
+        let diff = Open::Diff {
+            branch: name.clone(),
+            file: c.path.clone(),
+        };
+        out.push((Line::from(spans), Some(Effect::Open(diff))));
     }
     out.push(blank());
     let merge_into_main = |text: &str| {

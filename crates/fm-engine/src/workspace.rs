@@ -163,6 +163,9 @@ pub fn compile(ws: &Workspace) -> Result<Compiled, Vec<fm_lang::Diag>> {
     if let Err(e) = write_graph(ws, &graph) {
         return Err(vec![fm_lang::Diag::error(None, format!("{e:#}"))]);
     }
+    if let Err(e) = crate::branch::widen(ws, &graph) {
+        return Err(vec![fm_lang::Diag::error(None, format!("{e:#}"))]);
+    }
     crate::branch::restrict(ws, &mut graph);
     Ok(Compiled {
         graph,
