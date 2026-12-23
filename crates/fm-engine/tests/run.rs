@@ -1001,3 +1001,22 @@ Target sim
     assert_eq!(status_of(&r, "sim"), JobStatus::Ok);
     assert_eq!(read(&env, "sims.log"), "sim\nsim\nsim\nsim\n");
 }
+
+#[test]
+fn a_pool_is_shared_by_runs_at_the_same_time() {
+    let job = |n: &str| {
+        format!(
+            "Target {n}\n    Pool lic\n    Run\n        if [ -e busy ]; then echo overlap >> bad.log; fi\n        touch busy\n        sleep 0.4\n        rm busy\n"
+        )
+    };
+    let env = setup(&format!("Pool lic = 1\n{}{}", job("a"), job("b")));
+    compile(&env.ws).unwrap_or_else(|e| panic!("{e:?}"));
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| run(&env, &["a"]));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let b = s.spawn(|| run(&env, &["b"]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(a.0 && b.0, "{a:?} {b:?}");
+    assert_eq!(read(&env, "bad.log"), "", "both held the only slot");
+}

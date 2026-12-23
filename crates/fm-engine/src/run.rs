@@ -272,6 +272,8 @@ struct Running {
     waiting_input: bool,
     /// このジョブのロック(終わって記録を書くまで持つ)。
     _lock: Option<crate::lock::JobLock>,
+    /// プールの枠(同時に動いているほかの実行とも分け合う)。
+    _slot: Option<crate::lock::JobLock>,
     /// 始める直前の、宣言した出力の (mtime, サイズ)。ジョブが書き換えたかをこれと比べる
     /// (時計のずれがあっても判定できるように、時刻ではなく変化を見る)。
     outputs_before: Vec<(String, Option<(i64, u64)>)>,
@@ -623,11 +625,32 @@ impl Runner<'_> {
             self.complete(name, JobStatus::UpToDate, 0, None, None, None);
             return true;
         };
-        self.launch(&t, reason, lock);
+        // プールの枠は、同時に動いているほかの実行とも分け合う(ライセンス数などを超えないように)。
+        let slot = match &t.pool {
+            Some(p) => {
+                let size = self.graph.pools.get(p).copied().unwrap_or(usize::MAX);
+                match crate::lock::pool_slot(self.ws, p, size, &holder) {
+                    Ok(Some(s)) => Some(s),
+                    Ok(None) => return false,
+                    Err(e) => {
+                        self.message("warning", &format!("cannot lock pool {p}: {e:#}"));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        self.launch(&t, reason, lock, slot);
         true
     }
 
-    fn launch(&mut self, t: &Target, reason: String, lock: Option<crate::lock::JobLock>) {
+    fn launch(
+        &mut self,
+        t: &Target,
+        reason: String,
+        lock: Option<crate::lock::JobLock>,
+        slot: Option<crate::lock::JobLock>,
+    ) {
         let name = t.name.clone();
         let mut env = t.env.clone();
         env.push(("FM_TARGET".into(), name.clone()));
@@ -703,6 +726,7 @@ impl Runner<'_> {
                         warned_silence: false,
                         waiting_input: false,
                         _lock: lock,
+                        _slot: slot,
                         outputs_before,
                     },
                 );

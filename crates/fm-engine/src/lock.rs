@@ -53,6 +53,24 @@ impl JobLock {
     }
 }
 
+/// プール `pool` の空いている枠を 1 つ取る(`size` 個まで)。空きがなければ `None`。
+/// 枠ごとにロックのファイルを使うので、別の実行とも数を分け合える。
+pub fn pool_slot(
+    ws: &Workspace,
+    pool: &str,
+    size: usize,
+    holder: &str,
+) -> anyhow::Result<Option<JobLock>> {
+    // ジョブの名前に `-` は使えないので、ジョブのロックとは重ならない。
+    for i in 0..size {
+        if let TryLock::Acquired(l) = JobLock::try_acquire(ws, &format!("pool-{pool}-{i}"), holder)?
+        {
+            return Ok(Some(l));
+        }
+    }
+    Ok(None)
+}
+
 impl Drop for JobLock {
     fn drop(&mut self) {
         let _ = self.file.set_len(0);

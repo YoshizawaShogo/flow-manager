@@ -237,6 +237,14 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// 動いている実行(セッションの ticket)。
     pub active_runs: std::collections::BTreeSet<u64>,
+    /// 動いているジョブと、それを動かしている実行。ほかの実行の知らせで表示を上書きしない。
+    running_by: HashMap<String, u64>,
+    /// 今処理している知らせの、実行(ticket)。
+    event_run: u64,
+    /// 確かめている間に、もう一度確かめるよう頼まれた。
+    recheck: bool,
+    /// 確かめている間に動いた・終わったジョブ(確かめた結果はもう古い)。
+    moved_while_checking: std::collections::BTreeSet<String>,
     /// ブランチの中で動いているなら、その名前。
     pub branch: Option<String>,
     pub branches: Vec<BranchRow>,
@@ -296,6 +304,10 @@ impl App {
             message: None,
             confirm: None,
             active_runs: std::collections::BTreeSet::new(),
+            running_by: HashMap::new(),
+            event_run: 0,
+            recheck: false,
+            moved_while_checking: std::collections::BTreeSet::new(),
             branch: None,
             branches: Vec::new(),
             outdated: BTreeMap::new(),
@@ -489,6 +501,7 @@ impl App {
             E::Notice(env) => {
                 if let SessionNotice::Run { event } = env.event {
                     // 複数の端末から頼んだ実行が同時に動くことがあるので、実行ごとに数える。
+                    self.event_run = env.ticket.unwrap_or(0);
                     if let Some(t) = env.ticket {
                         match &event {
                             Event::RunStarted { .. } => {
@@ -508,6 +521,7 @@ impl App {
                 self.live = false;
                 self.running = false;
                 self.active_runs.clear();
+                self.running_by.clear();
             }
             E::Shell(bytes) => {
                 if let Some(s) = &mut self.shell {
@@ -523,7 +537,7 @@ impl App {
                 self.message = Some("the shell exited".into());
             }
             E::Planned(result) => match result {
-                Ok(c) if !c.request.force && !self.running => {
+                Ok(c) if !c.request.force => {
                     // 計画を立てたついでに、調べたジョブの ↻ を新しくする。
                     for n in &c.checked {
                         self.outdated.remove(n);
@@ -547,10 +561,14 @@ impl App {
             E::Checked(result) => {
                 self.checking = false;
                 if let Ok(c) = result {
-                    self.last_ran = c.last_ran;
-                    if !self.running {
-                        self.outdated = c.outdated;
+                    self.last_ran.extend(c.last_ran);
+                    self.outdated = c.outdated;
+                    for n in std::mem::take(&mut self.moved_while_checking) {
+                        self.outdated.remove(&n);
                     }
+                }
+                if std::mem::take(&mut self.recheck) {
+                    self.check_outdated(&mut fx);
                 }
             }
         }
@@ -570,6 +588,10 @@ impl App {
                 self.run_id = Some(run_id);
                 self.running = true;
                 for t in &targets {
+                    if self.running_by.contains_key(&t.name) {
+                        // ほかの実行が動かしている最中。その表示のままにする。
+                        continue;
+                    }
                     self.status.insert(t.name.clone(), JobStatus::Waiting);
                     self.start_ms.remove(&t.name);
                     self.took_ms.remove(&t.name);
@@ -611,6 +633,8 @@ impl App {
                 }
             }
             Event::JobStarted { name, at_ms } => {
+                self.running_by.insert(name.clone(), self.event_run);
+                self.no_longer_outdated(&name);
                 self.status.insert(name.clone(), JobStatus::Running);
                 self.start_ms.insert(name, at_ms);
             }
@@ -636,8 +660,28 @@ impl App {
                 reason,
                 ..
             } => {
+                if self
+                    .running_by
+                    .get(&name)
+                    .is_some_and(|r| *r != self.event_run)
+                {
+                    // 待っていた側の実行が(停止などで)先に終わっただけ。ジョブはまだ動いている。
+                    return;
+                }
+                self.running_by.remove(&name);
+                if status.is_success() {
+                    self.no_longer_outdated(&name);
+                }
                 self.status.insert(name.clone(), status);
-                self.took_ms.insert(name.clone(), duration_ms);
+                // 所要時間は、実際に動いたときのものだけを残す。
+                if !matches!(status, JobStatus::UpToDate | JobStatus::Skipped) {
+                    self.took_ms.insert(name.clone(), duration_ms);
+                    if status == JobStatus::Ok
+                        && let Some(s) = self.start_ms.get(&name)
+                    {
+                        self.last_ran.insert(name.clone(), (*s, duration_ms));
+                    }
+                }
                 self.waiting_input.remove(&name);
                 self.notices
                     .retain(|n| !(n.input_wait && n.target.as_deref() == Some(&name)));
@@ -696,6 +740,8 @@ impl App {
             }
             Event::RunFinished { ok, .. } => {
                 self.running = !self.active_runs.is_empty();
+                let run = self.event_run;
+                self.running_by.retain(|_, r| *r != run);
                 self.check_outdated(fx);
                 self.message = Some(if ok {
                     "run finished".into()
@@ -1002,19 +1048,27 @@ impl App {
         }
     }
 
-    /// 最新でないジョブを確かめ直す(実行中と、確かめている最中は何もしない)。
+    /// 最新でないジョブを確かめ直す。確かめている最中なら、終わってからもう一度だけ行う。
     pub fn check_outdated(&mut self, fx: &mut Vec<Effect>) {
-        if !self.running && !self.checking {
-            self.checking = true;
-            fx.push(Effect::CheckOutdated);
+        if self.checking {
+            self.recheck = true;
+            return;
+        }
+        self.checking = true;
+        self.moved_while_checking.clear();
+        fx.push(Effect::CheckOutdated);
+    }
+
+    /// 動き始めた・成功したジョブは、もう「変わった」ではない。
+    fn no_longer_outdated(&mut self, name: &str) {
+        self.outdated.remove(name);
+        if self.checking {
+            self.moved_while_checking.insert(name.to_string());
         }
     }
 
-    /// 今実行したら動くなら、その理由(実行中は出さない)。
+    /// 今実行したら動くなら、その理由。ほかのジョブの実行中でも出す。
     pub fn outdated_reason(&self, name: &str) -> Option<&str> {
-        if self.running {
-            return None;
-        }
         self.outdated.get(name).map(String::as_str)
     }
 
@@ -1343,7 +1397,19 @@ impl App {
                     }
                 } else if inside(a.right) {
                     match self.right {
-                        Right::Console => self.start_typing(),
+                        // 入力を待っているジョブだけ、クリックで打ち始める。そうでなければ、見るために
+                        // 触っただけで r や q がジョブに送られてしまう(打ちたいときは i)。
+                        Right::Console => {
+                            if self
+                                .selected_target()
+                                .is_some_and(|t| self.waiting_input.contains(&t))
+                            {
+                                self.start_typing();
+                            } else if self.focus != Focus::Terminal {
+                                self.focus = Focus::Tree;
+                                self.message = Some("i: type into the running job".into());
+                            }
+                        }
                         Right::Shell => self.focus = Focus::Terminal,
                         Right::Params => {
                             self.focus = Focus::Terminal;
@@ -1941,14 +2007,16 @@ mod tests {
             outdated: map,
             last_ran: [("rtl.a".to_string(), (1_000, 2_000))].into(),
         })));
+        assert!(a.checking, "asked twice, so it checks once more");
         // 前回の結果をそのまま使うジョブは、前回成功したときの時刻と所要時間を出す。
         assert_eq!(a.ran("rtl.a"), Some((1_000, Some(2_000))));
         assert_eq!(a.ran("rtl.b"), None);
-        assert!(!a.checking);
         assert_eq!(a.outdated_reason("cpu.alu"), Some("input rtl/a.v changed"));
-        // 実行中は出さず、終わったら確かめ直す。
+        a.checking = false;
+        a.recheck = false;
+        // ほかのジョブの実行中でも出し、実行が終わったら確かめ直す。
         a.running = true;
-        assert_eq!(a.outdated_reason("cpu.alu"), None);
+        assert_eq!(a.outdated_reason("cpu.alu"), Some("input rtl/a.v changed"));
         let fx = a.update(run(Event::RunFinished {
             ok: true,
             at_ms: 0,
@@ -2185,6 +2253,104 @@ mod tests {
             a.update(key(KeyCode::Char('A'))),
             vec![Effect::Accept("cpu".into())]
         );
+    }
+
+    #[test]
+    fn overlapping_runs_keep_each_others_display() {
+        let from = |ticket, event| {
+            AppEvent::Notice(Envelope {
+                ticket: Some(ticket),
+                event: SessionNotice::Run { event },
+            })
+        };
+        let started = |targets: Vec<TargetInfo>| Event::RunStarted {
+            run_id: "r".into(),
+            planned: vec![],
+            targets,
+            jobs: 1,
+            at_ms: 0,
+        };
+        let done = |name: &str, status, ms| Event::JobFinished {
+            name: name.into(),
+            status,
+            at_ms: 0,
+            duration_ms: ms,
+            exit_code: None,
+            reason: None,
+        };
+        let mut a = app();
+        for n in ["rtl.a", "rtl.b", "cpu.alu"] {
+            a.status.insert(n.into(), JobStatus::UpToDate);
+            a.outdated.insert(n.into(), "input changed".into());
+        }
+        a.update(from(1, started(vec![info("rtl.a", 0, &[])])));
+        a.update(from(
+            1,
+            Event::JobStarted {
+                name: "rtl.a".into(),
+                at_ms: 5,
+            },
+        ));
+        // 実行に含まれないジョブは、実行中でも「変わった」と出す(最新には見せない)。
+        assert_eq!(a.shown("rtl.b"), Shown::Changed);
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::Running));
+        // 重ねて始めた実行は、動いているジョブの表示を変えない。先に止まっても同じ。
+        a.update(from(
+            2,
+            started(vec![info("rtl.a", 0, &[]), info("rtl.b", 1, &[])]),
+        ));
+        a.update(from(
+            2,
+            Event::JobQueued {
+                name: "rtl.a".into(),
+            },
+        ));
+        a.update(from(2, done("rtl.a", JobStatus::Cancelled, 0)));
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::Running));
+        assert_eq!(a.ran("rtl.a"), Some((5, None)));
+        // 終わったら、もう一方が「最新」と知らせても、実際に動いた時刻と所要時間を残す。
+        a.update(from(1, done("rtl.a", JobStatus::Ok, 700)));
+        a.update(from(2, done("rtl.a", JobStatus::UpToDate, 0)));
+        assert_eq!(a.shown("rtl.a"), Shown::Status(JobStatus::UpToDate));
+        assert_eq!(a.ran("rtl.a"), Some((5, Some(700))));
+        // 確かめている間に終わったジョブを、古い結果で「変わった」に戻さない。
+        a.checking = false;
+        a.check_outdated(&mut Vec::new());
+        a.update(from(2, done("rtl.b", JobStatus::Ok, 1)));
+        a.update(AppEvent::Checked(Ok(Checked {
+            outdated: [("rtl.b".to_string(), "old".to_string())].into(),
+            ..Checked::default()
+        })));
+        assert_eq!(a.shown("rtl.b"), Shown::Status(JobStatus::Ok));
+    }
+
+    #[test]
+    fn clicking_the_console_keeps_the_keys_unless_the_job_waits_for_input() {
+        let mut a = app();
+        a.selected = Some("cpu.alu".into());
+        a.right = Right::Console;
+        a.status.insert("cpu.alu".into(), JobStatus::Running);
+        let right = view::areas(&a).right;
+        let click = AppEvent::Term(TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: right.x + 5,
+            row: right.y + 5,
+            modifiers: KeyModifiers::NONE,
+        }));
+        a.update(click);
+        assert!(matches!(
+            a.update(key(KeyCode::Char('a')))[..],
+            [Effect::Plan(_)]
+        ));
+        // 入力を待っているジョブなら、クリックで打ち始める。
+        a.waiting_input.insert("cpu.alu".into());
+        a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: right.x + 5,
+            row: right.y + 5,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert_eq!(a.focus, Focus::Terminal);
     }
 
     #[test]
