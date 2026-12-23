@@ -40,7 +40,8 @@ pub struct GuiApp {
     view: View,
     /// `view` を作ったときのもの(違えば作り直す)。
     view_of: Option<(u64, Folds)>,
-    /// 開け閉めしたグループと、そのときの左上。作り直した図でも、同じ所に見えるようにする。
+    /// 開け閉めしたグループと、押したボタンの場所。作り直した図でも、ボタンが同じ所に見えるようにする
+    /// (続けて押せば元に戻り、縮んだ箱を見失わない)。
     keep_at: Option<(String, Pos2)>,
     /// 選んだものが見えていなければ、次に描くときに見える所まで動かす。
     reveal: bool,
@@ -330,6 +331,12 @@ fn port(k: usize, n: usize) -> f32 {
     (k as f32 - (n as f32 - 1.0) / 2.0) * step
 }
 
+/// 箱の右上の、開け閉めのボタンの場所(開いた枠でも畳んだ箱でも同じ)。
+fn fold_button(r: Rect) -> Rect {
+    let at = Pos2::new(r.right() - 14.0, r.top() + 13.0);
+    Rect::from_center_size(at, Vec2::splat(18.0))
+}
+
 /// `target` が全部見えるように `view` を動かす。動かす量は最小にし、入りきらないときだけ広げる。
 fn bring_into(view: Rect, target: Rect) -> Rect {
     let size = view.size().max(target.size());
@@ -546,8 +553,9 @@ impl GuiApp {
     fn look(&mut self, look: Option<Look>) {
         match look {
             Some(Look::Toggle(g)) => {
-                let min = self.box_rect(&g).map(|r| r.min);
-                self.keep_at = min.map(|m| (g.clone(), m));
+                self.keep_at = self
+                    .box_rect(&g)
+                    .map(|r| (g.clone(), fold_button(r).center()));
                 self.folds.toggle(&self.model.infos, &g);
             }
             Some(Look::At(g)) => {
@@ -653,9 +661,11 @@ impl GuiApp {
             if let Some((name, before)) = self.keep_at.take()
                 && let Some(after) = self.box_rect(&name)
             {
-                self.scene_rect = self.scene_rect.translate(after.min - before);
+                self.scene_rect = self
+                    .scene_rect
+                    .translate(fold_button(after).center() - before);
                 // 開いて画面からはみ出したら、全部見える所まで動かす。
-                self.scene_rect = bring_into(self.scene_rect, after.expand(20.0));
+                self.scene_rect = bring_into(self.scene_rect, after);
             }
         }
         let view = self.view.clone();
@@ -747,8 +757,7 @@ impl GuiApp {
                     clicked = Some(g.name.clone());
                 }
                 look = self.group_menu(&resp, &g.name).or(look.take());
-                let at = Pos2::new(r.right() - 14.0, head.center().y + 1.0);
-                let r = Rect::from_center_size(at, Vec2::splat(18.0));
+                let r = fold_button(r);
                 let n = g.name.as_str();
                 if glyph_button(ui, r, ("fold", n), Glyph::Minus, "fold into one box") {
                     look = Some(Look::Toggle(g.name.clone()));
@@ -810,8 +819,7 @@ impl GuiApp {
                 }
                 if n.folded {
                     look = self.group_menu(&resp, &n.name).or(look.take());
-                    let at = Pos2::new(r.right() - 14.0, r.top() + 14.0);
-                    let r = Rect::from_center_size(at, Vec2::splat(18.0));
+                    let r = fold_button(*r);
                     let name = n.name.as_str();
                     if glyph_button(ui, r, ("fold", name), Glyph::Plus, "unfold") {
                         look = Some(Look::Toggle(n.name.clone()));
@@ -1164,6 +1172,24 @@ mod tests {
         app.select("report");
         drive(&ctx, &mut app, &[vec![], vec![]]);
         assert_eq!(app.view.nodes.len(), 6);
+    }
+
+    #[test]
+    fn folding_keeps_the_button_under_the_pointer() {
+        let (_dir, ctx, mut app) = app_with(crate::view::tests::sample());
+        for g in ["common", "stats"] {
+            let before = app.scene_rect;
+            let at = on_screen(&ctx, ("fold", g));
+            drive(&ctx, &mut app, &click(at));
+            assert!(app.view.nodes.iter().any(|n| n.folded));
+            let folded = on_screen(&ctx, ("fold", g));
+            assert!(folded.distance(at) < 0.5, "{g}: {at} -> {folded}");
+            // 同じ所をもう一度押せば、見え方も元のまま。
+            drive(&ctx, &mut app, &click(at));
+            assert!(!app.view.nodes.iter().any(|n| n.folded));
+            let moved = (app.scene_rect.min - before.min).length();
+            assert!(moved < 0.5, "{g}: {before} -> {}", app.scene_rect);
+        }
     }
 
     #[test]

@@ -1175,7 +1175,12 @@ impl App {
     /// 終了する。実行中は終了しない(動かしたまま忘れないように、先に止めてもらう)。
     fn quit_unless_running(&mut self, fx: &mut Vec<Effect>) {
         if self.running {
-            self.message = Some("a run is in progress; Stop all (S) first, then quit".into());
+            self.message = Some("cannot quit while running".into());
+            self.notify(
+                Level::Warning,
+                None,
+                "to quit, stop the run first: Stop all (S)".into(),
+            );
             return;
         }
         self.quit = true;
@@ -2307,7 +2312,8 @@ mod tests {
         for k in [key(KeyCode::Char('q')), ctrl_c()] {
             assert!(!a.update(k).contains(&Effect::Quit));
             assert!(!a.quit);
-            assert!(a.message.as_ref().unwrap().contains("Stop all (S)"));
+            assert!(a.message.as_ref().unwrap().contains("cannot quit"));
+            assert!(a.notices.last().unwrap().text.contains("Stop all (S)"));
         }
         let mut fx = Vec::new();
         a.press(Button::Quit, &mut fx);
