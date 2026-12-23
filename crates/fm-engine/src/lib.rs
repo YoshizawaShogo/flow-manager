@@ -13,6 +13,7 @@ pub mod exec;
 pub mod filelist;
 pub mod hash;
 pub mod history;
+pub mod link;
 pub mod lock;
 pub mod merge;
 pub mod run;

@@ -343,6 +343,47 @@ fn apply(
     })
 }
 
+/// 本体の、マージでの呼び名。
+pub const MAIN: &str = "main";
+
+/// 本体かブランチの場所。
+pub fn place(main: &Workspace, name: &str) -> Workspace {
+    Workspace {
+        root: if name == MAIN {
+            main.root.clone()
+        } else {
+            branch::branch_dir(main, name)
+        },
+        variant: None,
+    }
+}
+
+/// `from` を `into` に取り込むと変わるもの。どちらも、ブランチの名前か `main`。
+pub fn preview_between(main: &Workspace, into: &str, from: &str) -> anyhow::Result<Vec<Change>> {
+    if into == MAIN {
+        changes(main, from)
+    } else {
+        incoming(&place(main, into), Some(&main.root), from, &[])
+    }
+}
+
+/// `from` を `into` に取り込む。
+pub fn merge_between(
+    main: &Workspace,
+    into: &str,
+    from: &str,
+    on: OnConflict,
+) -> anyhow::Result<Merged> {
+    if into != MAIN {
+        return pull(&place(main, into), Some(&main.root), from, &[], on);
+    }
+    // 自分のブランチなら、依頼と承認を続けて行う(他人のものは、依頼が来ているときだけ取り込める)。
+    if status(main, from) != Status::Pending {
+        request(&place(main, from), "")?;
+    }
+    accept(main, from, on == OnConflict::Theirs)
+}
+
 impl Merged {
     /// 1 行の説明(CLI・TUI・GUI で使う)。
     pub fn summary(&self, from: &str) -> String {

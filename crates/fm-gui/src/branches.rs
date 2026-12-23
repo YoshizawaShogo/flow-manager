@@ -3,7 +3,9 @@
 //! マージは向きを間違えやすいので、次の順に 1 つずつ決める。
 //! 1. 変えたい方(取り込む側)を図でクリックする
 //! 2. 何を取り込むかを、図か一覧から選ぶ(取り込める件数を添える)
-//! 3. 矢印と「A が変わり、B はそのまま」の文、変わるファイルを見てから実行する
+//! 3. 矢印と「A が変わり、B はそのまま」の文、変わるファイルを見てから、TUI に渡す
+//!
+//! 実際に取り込むのは TUI(確認の窓に答えてから)。ここでは何も書き換えない。
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -15,9 +17,8 @@ use eframe::egui::{
 };
 use fm_engine::Workspace;
 use fm_engine::branch::{self, BranchMeta};
-use fm_engine::merge::{self, Change, ChangeKind, OnConflict, Status};
+use fm_engine::merge::{self, Change, ChangeKind, MAIN, Status};
 
-const MAIN: &str = "main";
 const LANE_H: f32 = 84.0;
 const CARD: Vec2 = Vec2::new(290.0, 64.0);
 
@@ -36,6 +37,8 @@ enum Step {
     What(String),
     /// (取り込む側, 相手) を決め、中身を確かめている。
     Check(String, String),
+    /// TUI に渡し、答えを待っている。
+    Asked(String, String),
     Done {
         into: String,
         from: String,
@@ -45,9 +48,14 @@ enum Step {
 
 type Preview = Result<Vec<Change>, String>;
 
-enum Reply {
-    Preview(String, String, Preview),
-    Merged(String, String, Result<String, String>),
+/// 調べ終わった (取り込む側, 相手, 変わるもの)。
+type Reply = (String, String, Preview);
+
+/// `into` に `from` を取り込みたい、という TUI への頼み。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub into: String,
+    pub from: String,
 }
 
 pub struct Branches {
@@ -58,8 +66,6 @@ pub struct Branches {
     rows: Vec<BranchMeta>,
     step: Step,
     previews: HashMap<(String, String), Preview>,
-    on: OnConflict,
-    working: bool,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
 }
@@ -85,8 +91,6 @@ impl Branches {
             main,
             step: Step::Look,
             previews: HashMap::new(),
-            on: OnConflict::Refuse,
-            working: false,
             tx,
             rx,
         };
@@ -156,46 +160,31 @@ impl Branches {
         let (main, tx, ctx) = (self.main.clone(), self.tx.clone(), ctx.clone());
         let (into, from) = (into.to_string(), from.to_string());
         std::thread::spawn(move || {
-            let r = preview(&main, &into, &from).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Reply::Preview(into, from, r));
+            let r = merge::preview_between(&main, &into, &from).map_err(|e| format!("{e:#}"));
+            let _ = tx.send((into, from, r));
             ctx.request_repaint();
         });
     }
 
-    fn start_merge(&mut self, into: &str, from: &str, ctx: &egui::Context) {
-        self.working = true;
-        let (main, tx, ctx, on) = (self.main.clone(), self.tx.clone(), ctx.clone(), self.on);
-        let (into, from) = (into.to_string(), from.to_string());
-        std::thread::spawn(move || {
-            let r = perform(&main, &into, &from, on).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Reply::Merged(into, from, r));
-            ctx.request_repaint();
-        });
+    /// TUI からの結果。
+    pub fn answered(&mut self, into: String, from: String, result: Result<String, String>) {
+        self.reload();
+        self.step = Step::Done { into, from, result };
     }
 
-    /// 裏で調べた結果を受け取る。何かを取り込んだら true(ほかのタブも読み直す)。
-    fn poll(&mut self) -> bool {
-        let mut merged = false;
-        while let Ok(r) = self.rx.try_recv() {
-            match r {
-                Reply::Preview(into, from, p) => {
-                    self.previews.insert((into, from), p);
-                }
-                Reply::Merged(into, from, result) => {
-                    self.working = false;
-                    self.on = OnConflict::Refuse;
-                    merged |= result.is_ok();
-                    self.reload();
-                    self.step = Step::Done { into, from, result };
-                }
-            }
+    /// TUI が閉じたので、答えはもう来ない。
+    pub fn unlinked(&mut self) {
+        if let Step::Asked(into, from) = self.step.clone() {
+            self.answered(into, from, Err("the TUI was closed".into()));
         }
-        merged
     }
 
-    /// 描いて、操作を受け付ける。何かを取り込んだら true。
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
-        let merged = self.poll();
+    /// 描いて、操作を受け付ける。`linked` は、頼める TUI があるか。取り込みたいものが決まったら返す。
+    pub fn show(&mut self, ui: &mut egui::Ui, linked: bool) -> Option<Ask> {
+        while let Ok((into, from, p)) = self.rx.try_recv() {
+            self.previews.insert((into, from), p);
+        }
+        let mut ask = None;
         let ctx = ui.ctx().clone();
         match self.step.clone() {
             Step::What(into) => {
@@ -213,18 +202,18 @@ impl Branches {
                 self.click(&clicked);
             }
             ui.add_space(8.0);
-            self.panel(ui, &ctx);
+            ask = self.panel(ui, linked);
         });
-        merged
+        if let Some(a) = &ask {
+            self.step = Step::Asked(a.into.clone(), a.from.clone());
+        }
+        ask
     }
 
     fn click(&mut self, name: &str) {
-        if self.working {
-            return;
-        }
         self.step = match &self.step {
+            Step::Asked(..) => return,
             Step::What(into) if self.worth_taking(into, name) => {
-                self.on = OnConflict::Refuse;
                 Step::Check(into.clone(), name.into())
             }
             Step::What(into) => Step::What(into.clone()),
@@ -250,6 +239,7 @@ impl Branches {
                 ui.heading("?");
             }
             Step::Check(a, b)
+            | Step::Asked(a, b)
             | Step::Done {
                 into: a, from: b, ..
             } => {
@@ -339,6 +329,7 @@ impl Branches {
             Step::Look => (None, None),
             Step::Into(a) | Step::What(a) => (Some(a.as_str()), None),
             Step::Check(a, b)
+            | Step::Asked(a, b)
             | Step::Done {
                 into: a, from: b, ..
             } => (Some(a.as_str()), Some(b.as_str())),
@@ -420,7 +411,7 @@ impl Branches {
         clicked
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn panel(&mut self, ui: &mut egui::Ui, linked: bool) -> Option<Ask> {
         match self.step.clone() {
             Step::Look => {
                 if self.rows.is_empty() {
@@ -432,7 +423,7 @@ impl Branches {
                     ui.label(format!(
                         "{a} belongs to someone else, so you cannot change it. You can still merge it into yours: click yours first."
                     ));
-                    return;
+                    return None;
                 }
                 ui.horizontal(|ui| {
                     if big_button(ui, &format!("Merge something into {a}…"), INTO).clicked() {
@@ -451,7 +442,13 @@ impl Branches {
                     }
                 });
             }
-            Step::Check(a, b) => self.check(ui, ctx, &a, &b),
+            Step::Check(a, b) => return self.check(ui, linked, &a, &b),
+            Step::Asked(a, b) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Confirm it in the TUI to merge {b} into {a}."));
+                });
+            }
             Step::Done { into, from, result } => {
                 match result {
                     Ok(s) => {
@@ -467,9 +464,11 @@ impl Branches {
                 }
             }
         }
+        None
     }
 
-    fn check(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, a: &str, b: &str) {
+    fn check(&mut self, ui: &mut egui::Ui, linked: bool, a: &str, b: &str) -> Option<Ask> {
+        let mut ask = None;
         let back = |me: &mut Self| me.step = Step::What(a.into());
         let changes = match self.previews.get(&(a.to_string(), b.to_string())) {
             Some(Ok(c)) => c.clone(),
@@ -478,14 +477,14 @@ impl Branches {
                 if ui.button("Back").clicked() {
                     back(self);
                 }
-                return;
+                return None;
             }
             _ => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Looking at what would change…");
                 });
-                return;
+                return None;
             }
         };
         if changes.is_empty() {
@@ -493,7 +492,7 @@ impl Branches {
             if ui.button("Back").clicked() {
                 back(self);
             }
-            return;
+            return None;
         }
         let conflicts = changes.iter().filter(|c| c.conflict).count();
         ui.label(RichText::new(format!("{a} will change. {b} stays as it is.")).size(15.0));
@@ -501,36 +500,27 @@ impl Branches {
         if conflicts > 0 {
             ui.colored_label(
                 BAD,
-                format!("{conflicts} file(s) were edited on both sides. For those:"),
+                format!("{conflicts} file(s) were edited on both sides; the TUI asks which version to use."),
             );
-            ui.radio_value(
-                &mut self.on,
-                OnConflict::Theirs,
-                format!("use {b}'s version"),
-            );
-            // 本体へは、取り込む側のものを残して続ける形はない(断るか、直してから頼む)。
-            if a != MAIN {
-                ui.radio_value(
-                    &mut self.on,
-                    OnConflict::Mine,
-                    format!("keep {a}'s version"),
-                );
-            }
             ui.add_space(4.0);
         }
         ui.horizontal(|ui| {
-            let ready = !self.working && (conflicts == 0 || self.on != OnConflict::Refuse);
-            ui.add_enabled_ui(ready, |ui| {
-                if big_button(ui, &format!("Merge {b} into {a}"), INTO).clicked() {
-                    self.start_merge(a, b, ctx);
+            ui.add_enabled_ui(linked, |ui| {
+                let text = format!("Merge {b} into {a}… (confirm in the TUI)");
+                if big_button(ui, &text, INTO).clicked() {
+                    ask = Some(Ask {
+                        into: a.into(),
+                        from: b.into(),
+                    });
                 }
             });
-            if self.working {
-                ui.spinner();
-            } else if ui.button("Back").clicked() {
+            if ui.button("Back").clicked() {
                 back(self);
             }
         });
+        if !linked {
+            ui.label("This window only shows things. To merge, open it from `fm tui` (press g).");
+        }
         ui.add_space(6.0);
         ui.label(format!("What changes in {a}:"));
         for c in &changes {
@@ -554,6 +544,7 @@ impl Branches {
                 }
             });
         }
+        ask
     }
 }
 
@@ -581,41 +572,10 @@ fn count(c: &[Change]) -> String {
     }
 }
 
-fn at(main: &Workspace, name: &str) -> Workspace {
-    Workspace {
-        root: branch::branch_dir(main, name),
-        variant: None,
-    }
-}
-
-fn preview(main: &Workspace, into: &str, from: &str) -> anyhow::Result<Vec<Change>> {
-    if into == MAIN {
-        merge::changes(main, from)
-    } else {
-        merge::incoming(&at(main, into), Some(&main.root), from, &[])
-    }
-}
-
-fn perform(main: &Workspace, into: &str, from: &str, on: OnConflict) -> anyhow::Result<String> {
-    let m = if into == MAIN {
-        // 自分のブランチなら、依頼と承認を続けて行う(他人のものは、依頼が来ているときだけ選べる)。
-        if merge::status(main, from) != Status::Pending {
-            merge::request(&at(main, from), "")?;
-        }
-        merge::accept(main, from, on == OnConflict::Theirs)?
-    } else {
-        merge::pull(&at(main, into), Some(&main.root), from, &[], on)?
-    };
-    let mut s = m.summary(from);
-    if let Some(e) = &m.build_error {
-        s.push_str(&format!("\nbut `fm build` failed there: {e}"));
-    }
-    Ok(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fm_engine::merge::{OnConflict, merge_between, preview_between};
 
     fn write(root: &std::path::Path, p: &str, s: &str) {
         std::fs::write(root.join(p), s).unwrap();
@@ -654,19 +614,25 @@ mod tests {
         assert_eq!(b.step, Step::What("x".into()));
         b.click("y");
         assert_eq!(b.step, Step::Check("x".into(), "y".into()));
-        let c = preview(&b.main, "x", "y").unwrap();
+        let c = preview_between(&b.main, "x", "y").unwrap();
         assert_eq!(
             c.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
             ["b.src"]
         );
-        perform(&b.main, "x", "y", OnConflict::Refuse).unwrap();
+        merge_between(&b.main, "x", "y", OnConflict::Refuse).unwrap();
+        b.answered("x".into(), "y".into(), Ok("merged".into()));
+        assert!(matches!(&b.step, Step::Done { into, .. } if into == "x"));
+        // 答えを待っている間に TUI が閉じたら、待ち続けない。
+        b.step = Step::Asked("x".into(), "y".into());
+        b.unlinked();
+        assert!(matches!(&b.step, Step::Done { result: Err(_), .. }));
         // 変わるのは取り込む側だけ。
         let read = |r: &std::path::Path| std::fs::read_to_string(r.join("b.src")).unwrap();
         assert_eq!(read(&x), "edited in y\n");
         assert_eq!(read(&y), "edited in y\n");
         assert_eq!(read(&root), "v1\n");
         // 本体へは、自分のブランチなら依頼も兼ねる。
-        perform(&b.main, "main", "x", OnConflict::Refuse).unwrap();
+        merge_between(&b.main, "main", "x", OnConflict::Refuse).unwrap();
         assert_eq!(read(&root), "edited in y\n");
         assert_eq!(merge::status(&ws, "x"), Status::Accepted);
     }

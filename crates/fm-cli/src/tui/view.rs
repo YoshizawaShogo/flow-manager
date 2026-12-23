@@ -529,6 +529,7 @@ pub fn draw(f: &mut Frame<'_>, app: &App) {
         draw_menu(f, app);
     }
     draw_confirm(f, app);
+    draw_merge(f, app);
 }
 
 /// More のメニューの位置(下の列の More ボタンの上)。描画とクリックの判定で共有する。
@@ -1860,6 +1861,125 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
         cancel: at(buttons_row, pad + run_w + gap, cancel_w),
         lines,
     })
+}
+
+/// マージの確認の窓。描画とクリックの判定で同じものを使う。
+pub struct MergeLayout {
+    pub area: Rect,
+    pub lines: Vec<Line<'static>>,
+    pub title: String,
+    pub choices: Vec<(Rect, fm_engine::merge::OnConflict)>,
+    pub cancel: Rect,
+}
+
+pub fn merge_layout(app: &App) -> Option<MergeLayout> {
+    use fm_engine::merge::ChangeKind;
+    let m = app.merge.as_ref()?;
+    let (into, from) = (&m.into, &m.from);
+    let screen = Rect::new(0, 0, app.size.0, app.size.1);
+    let w = 74.min(screen.width);
+    let inner_w = usize::from(w.saturating_sub(4));
+    let fit = |s: String| fit_head(&s, inner_w).trim_end().to_string();
+    let bad = Style::new().fg(Color::Red);
+    let mut lines = vec![
+        Line::styled(
+            fit(format!("{into} will change. {from} stays as it is.")),
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+    ];
+    let conflicts = m.conflicts();
+    // 枠・見出し・押すところなどを除いて、入るだけ並べる。両方で変わったものを先に。
+    let room = usize::from(screen.height).saturating_sub(if conflicts > 0 { 11 } else { 7 });
+    let mut changes: Vec<_> = m.changes.iter().collect();
+    changes.sort_by_key(|c| !c.conflict);
+    let shown = if changes.len() > room {
+        room.saturating_sub(1)
+    } else {
+        changes.len()
+    };
+    for c in &changes[..shown] {
+        let sign = match c.kind {
+            ChangeKind::Added => "+ new    ",
+            ChangeKind::Modified => "~ changed",
+            ChangeKind::Deleted => "- deleted",
+        };
+        let note = if c.conflict {
+            "  (edited on both sides)".to_string()
+        } else if c.rebuilt {
+            format!("  ({into} keeps its own)")
+        } else if c.outside_scope {
+            "  (not declared by its jobs)".into()
+        } else {
+            String::new()
+        };
+        let text = fit(format!("  {sign}  {}{note}", c.path));
+        lines.push(if c.conflict {
+            Line::styled(text, bad)
+        } else {
+            Line::raw(text)
+        });
+    }
+    if shown < changes.len() {
+        lines.push(Line::raw(format!("  … and {} more", changes.len() - shown)));
+    }
+    if conflicts > 0 {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            fit(format!(
+                "{conflicts} file(s) were edited on both sides. For those:"
+            )),
+            bad,
+        ));
+        lines.push(Line::raw(fit(format!("  theirs = {from}'s version"))));
+        if m.choices().len() > 1 {
+            lines.push(Line::raw(fit(format!("  its own = {into}'s version"))));
+        }
+    }
+    lines.push(Line::raw(""));
+    let h = u16::try_from(lines.len() + 3)
+        .unwrap_or(u16::MAX)
+        .min(screen.height);
+    let area = Rect::new((screen.width - w) / 2, (screen.height - h) / 2, w, h);
+    let y = area.y + u16::try_from(lines.len()).unwrap_or(0) + 1;
+    let cancel = " Cancel (Esc) ";
+    let len = |s: &str| u16::try_from(s.chars().count()).unwrap_or(0);
+    let gap = 2;
+    let all: u16 = m.choices().iter().map(|c| len(c.0) + gap).sum::<u16>() + len(cancel);
+    let mut x = area.x + 2 + w.saturating_sub(4).saturating_sub(all) / 2;
+    let mut spans = vec![Span::raw(" ".repeat(usize::from(x - area.x - 2)))];
+    let mut choices = Vec::new();
+    let go = Style::new()
+        .bg(Color::Green)
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    for (label, _, on) in m.choices() {
+        choices.push((Rect::new(x, y, len(label), 1), on));
+        spans.push(Span::styled(label, go));
+        spans.push(Span::raw(" ".repeat(usize::from(gap))));
+        x += len(label) + gap;
+    }
+    spans.push(Span::styled(
+        cancel,
+        Style::new().bg(Color::DarkGray).fg(Color::White),
+    ));
+    lines.push(Line::from(spans));
+    Some(MergeLayout {
+        area,
+        title: format!(" Merge {from} into {into}? "),
+        choices,
+        cancel: Rect::new(x, y, len(cancel), 1),
+        lines,
+    })
+}
+
+fn draw_merge(f: &mut Frame<'_>, app: &App) {
+    let Some(l) = merge_layout(app) else {
+        return;
+    };
+    f.render_widget(Clear, l.area);
+    let blk = block(l.title, true).padding(ratatui::widgets::Padding::horizontal(1));
+    f.render_widget(Paragraph::new(l.lines).block(blk), l.area);
 }
 
 fn draw_confirm(f: &mut Frame<'_>, app: &App) {

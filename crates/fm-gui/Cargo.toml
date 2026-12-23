@@ -1,6 +1,6 @@
 [package]
 name = "fm-gui"
-description = "fm の GUI(依存グラフ・タイムライン・ログ・実行の制御)"
+description = "fm の GUI(依存グラフ・タイムライン・ログ。見るだけの画面)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

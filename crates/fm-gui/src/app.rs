@@ -1,14 +1,17 @@
 //! 画面: 左に階層、中央に依存グラフ/タイムライン、下に選んだジョブの詳細とログ。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2, epaint::CubicBezierShape,
 };
 use fm_engine::JobStatus;
+use fm_engine::link::{Message, Selection};
+use fm_engine::tree::{self, Pick};
 
 use crate::branches::Branches;
+use crate::link::Link;
 use crate::model::{Model, Shown};
 use crate::view::{self, Folds, Node, View, within};
 
@@ -30,6 +33,10 @@ pub struct GuiApp {
     branches: Branches,
     tab: Tab,
     selected: Option<String>,
+    /// 複数選択したジョブ(Ctrl+クリック)。TUI の □ と同じもの。
+    picked: BTreeSet<String>,
+    /// この GUI を開いた TUI。単独で開いたなら、ない。
+    link: Option<Link>,
     scene_rect: Rect,
     /// 動作確認用: `FM_GUI_SCREENSHOT=path.ppm` なら数フレーム描いてから画面を保存して終了する。
     screenshot: Option<String>,
@@ -48,7 +55,7 @@ pub struct GuiApp {
 }
 
 impl GuiApp {
-    pub fn new(ctx: &egui::Context, ws: fm_engine::Workspace) -> Self {
+    pub fn new(ctx: &egui::Context, ws: fm_engine::Workspace, linked: bool) -> Self {
         Self {
             branches: Branches::new(&ws),
             model: Model::new(ws, ctx),
@@ -57,6 +64,8 @@ impl GuiApp {
                 Ok("branches") => Tab::Branches,
                 _ => Tab::Graph,
             },
+            picked: BTreeSet::new(),
+            link: linked.then(|| Link::stdio(ctx)),
             scene_rect: Rect::ZERO,
             screenshot: std::env::var("FM_GUI_SCREENSHOT").ok(),
             selected: std::env::var("FM_GUI_SELECT").ok(),
@@ -282,6 +291,37 @@ fn color(s: impl Into<Shown>) -> Color32 {
     }
 }
 
+/// 複数選択の印の、中心から端まで。
+const PICK_R: f32 = 7.5;
+
+/// 複数選択に足すクリックか(Ctrl を押している)。
+fn adding(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.modifiers.command)
+}
+
+/// 複数選択の印。状態の色と紛れないよう、白地に黒で描く。グループの一部だけなら横線。
+fn pick_badge(p: &egui::Painter, at: Pos2, pick: Pick) {
+    if pick == Pick::None {
+        return;
+    }
+    let r = Rect::from_center_size(at, Vec2::splat(PICK_R * 2.0));
+    let line = Stroke::new(2.0, Color32::BLACK);
+    p.rect(
+        r,
+        CornerRadius::same(3),
+        Color32::WHITE,
+        Stroke::new(1.0, Color32::from_gray(40)),
+        StrokeKind::Outside,
+    );
+    let v = |x: f32, y: f32| at + Vec2::new(x, y);
+    if pick == Pick::Some {
+        p.line_segment([v(-4.0, 0.0), v(4.0, 0.0)], line);
+    } else {
+        p.line_segment([v(-4.0, 0.0), v(-1.0, 3.5)], line);
+        p.line_segment([v(-1.0, 3.5), v(4.5, -3.5)], line);
+    }
+}
+
 /// ノードの塗り(状態の色を暗い背景に混ぜた不透明な色。辺が透けないように)。
 fn fill(s: Shown) -> Color32 {
     let c = color(s);
@@ -382,6 +422,12 @@ impl eframe::App for GuiApp {
 
 impl GuiApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
+        self.hear(ui.ctx());
+        self.paint(ui);
+        self.tell();
+    }
+
+    fn paint(&mut self, ui: &mut egui::Ui) {
         if self.model.poll() {
             self.branches.reload();
         }
@@ -421,12 +467,19 @@ impl GuiApp {
             toggle_maximized(ui.ctx());
         }
 
+        // Esc は、まず複数選択を外す(なければ、範囲を絞るのをやめる)。
+        if !self.picked.is_empty()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.picked.clear();
+        }
+
         egui::Panel::top("toolbar").show(ui, |ui| {
             title_bar(ui, &format!("fm — {}", self.model.ws.root.display()));
             ui.horizontal(|ui| {
-                let hint = "rebuild from the Flowfile and recheck every job";
+                let hint = "read everything again (this window never changes anything)";
                 if ui.button("⟳ Reload").on_hover_text(hint).clicked() {
-                    self.model.rebuild();
+                    self.model.reread();
                 }
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Graph, "Graph");
@@ -445,6 +498,25 @@ impl GuiApp {
                     ui.label(format!("run {id}"));
                 }
                 ui.label(state);
+                if !self.model.stale.is_empty() {
+                    ui.separator();
+                    let text = RichText::new("the Flowfile changed: Reload (R) in the TUI");
+                    ui.label(text.color(color(JobStatus::Skipped)))
+                        .on_hover_text(self.model.stale.join("\n"));
+                }
+                if !self.picked.is_empty() {
+                    ui.separator();
+                    let hint = if self.link.is_some() {
+                        "they are picked in the TUI too: r there runs them"
+                    } else {
+                        "open this window from `fm tui` (press g) to run what you pick"
+                    };
+                    ui.label(format!("{} picked", self.picked.len()))
+                        .on_hover_text(hint);
+                    if ui.button("Clear").on_hover_text("Esc").clicked() {
+                        self.picked.clear();
+                    }
+                }
             });
             ui.add_space(2.0);
         });
@@ -488,8 +560,13 @@ impl GuiApp {
             Tab::Graph => self.graph(ui),
             Tab::Timeline => self.timeline(ui),
             Tab::Branches => {
-                if self.branches.show(ui) {
-                    self.model.reload();
+                if let Some(a) = self.branches.show(ui, self.link.is_some())
+                    && let Some(link) = &self.link
+                {
+                    link.send(Message::Merge {
+                        into: a.into,
+                        from: a.from,
+                    });
                 }
             }
         });
@@ -497,23 +574,85 @@ impl GuiApp {
 }
 
 impl GuiApp {
+    /// TUI から届いたものを反映する。
+    fn hear(&mut self, ctx: &egui::Context) {
+        let Some(link) = &mut self.link else { return };
+        let (messages, open) = link.receive();
+        if !open {
+            self.link = None;
+        }
+        for m in messages {
+            match m {
+                Message::Select(s) => {
+                    if let Some(link) = &mut self.link {
+                        link.shared = s.clone();
+                    }
+                    // 絞った範囲の外のものなら、見ている所は変えない(利用者が GUI で決めた範囲なので)。
+                    self.reveal |= s.current != self.selected
+                        && s.current.as_ref().is_some_and(|n| self.folds.shows(n));
+                    self.selected = s.current;
+                    self.picked = s.picked;
+                }
+                Message::Merged { into, from, result } => {
+                    self.branches.answered(into, from, result);
+                    self.model.reread();
+                }
+                Message::Raise => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Message::Merge { .. } => {}
+            }
+        }
+        if !open {
+            self.branches.unlinked();
+        }
+    }
+
+    /// ここで選んだものを TUI に伝える。
+    fn tell(&mut self) {
+        let Some(link) = &mut self.link else { return };
+        let now = Selection {
+            current: self.selected.clone(),
+            picked: self.picked.clone(),
+        };
+        if link.shared != now {
+            link.shared = now.clone();
+            link.send(Message::Select(now));
+        }
+    }
+
+    fn toggle_pick(&mut self, name: &str) {
+        if let Some(n) = tree::find(&self.model.tree, name) {
+            tree::toggle_pick(&self.model.infos, n, &mut self.picked);
+        }
+    }
+
+    fn pick_of(&self, name: &str) -> Pick {
+        if self.picked.is_empty() {
+            return Pick::None;
+        }
+        tree::find(&self.model.tree, name).map_or(Pick::None, |n| {
+            tree::pick_state(&self.model.infos, n, &self.picked)
+        })
+    }
+
     fn tree_node(&mut self, ui: &mut egui::Ui, n: &fm_engine::tree::TreeNode) {
         let s = self.model.shown_all(n.targets());
         let label = RichText::new(format!("{} {}", mark(s), n.label)).color(color(s));
         let on = self.selected.as_deref() == Some(n.path.as_str());
         if n.children.is_empty() {
-            if ui.selectable_label(on, label).clicked() {
-                self.select(&n.path);
-            }
+            ui.horizontal(|ui| {
+                let resp = ui.selectable_label(on, label);
+                self.tree_click(ui, &resp, &n.path);
+            });
             return;
         }
         let id = ui.make_persistent_id(&n.path);
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
             .show_header(ui, |ui| {
                 let resp = ui.selectable_label(on, label);
-                if resp.clicked() {
-                    self.select(&n.path);
-                }
+                self.tree_click(ui, &resp, &n.path);
                 let look = self.group_menu(&resp, &n.path);
                 self.look(look);
             })
@@ -522,6 +661,19 @@ impl GuiApp {
                     self.tree_node(ui, c);
                 }
             });
+    }
+
+    fn tree_click(&mut self, ui: &mut egui::Ui, resp: &egui::Response, name: &str) {
+        // 印の分の幅は、付いていなくても取っておく(選んだときに一覧の幅が変わらないように)。
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(PICK_R * 2.0 + 2.0), Sense::hover());
+        pick_badge(ui.painter(), r.center(), self.pick_of(name));
+        if resp.clicked() {
+            if adding(ui) {
+                self.toggle_pick(name);
+            } else {
+                self.select(name);
+            }
+        }
     }
 
     /// 一覧から選ぶ。見る範囲の外のものなら、範囲を絞るのをやめて、図でも見えるようにする。
@@ -633,7 +785,7 @@ impl GuiApp {
 
     fn graph(&mut self, ui: &mut egui::Ui) {
         if self.model.infos.is_empty() {
-            ui.label("No graph yet. Press Build or run `fm build`.");
+            ui.label("No graph yet. Run `fm build`.");
             return;
         }
         self.view_bar(ui);
@@ -751,6 +903,7 @@ impl GuiApp {
                     FontId::proportional(12.0),
                     Color32::from_gray(if on { 255 } else { 165 }),
                 );
+                pick_badge(&painter, r.left_top(), self.pick_of(&g.name));
                 let id = ui.scope_id().with(("group", &g.name));
                 let resp = ui.interact(head, id, Sense::click());
                 if resp.clicked() {
@@ -833,6 +986,9 @@ impl GuiApp {
         });
         self.scene_rect = scene_rect;
         self.look(look);
+        if let Some(name) = clicked.take_if(|_| adding(ui)) {
+            self.toggle_pick(&name);
+        }
         // もう一度クリックしたら、選ぶのをやめる。
         if clicked.is_some() {
             self.selected = clicked.filter(|c| selected.as_ref() != Some(c));
@@ -882,6 +1038,7 @@ impl GuiApp {
             FontId::proportional(13.0),
             Color32::WHITE,
         );
+        pick_badge(painter, r.left_top(), self.pick_of(&n.name));
         ui.interact(r, ui.scope_id().with(&n.name), Sense::click())
             .on_hover_text(hint)
     }
@@ -1001,8 +1158,13 @@ impl GuiApp {
                 );
                 painter.rect_filled(bar, CornerRadius::same(3), color(st));
                 let r = ui.interact(bar, ui.scope_id().with(("bar", name)), Sense::click());
+                pick_badge(&painter, bar.left_center(), self.pick_of(name));
                 if r.clicked() {
-                    self.selected = Some(name.clone());
+                    if adding(ui) {
+                        self.toggle_pick(name);
+                    } else {
+                        self.selected = Some(name.clone());
+                    }
                 }
                 r.on_hover_text(format!("{name}: {}", duration(e - s)));
             }
@@ -1138,7 +1300,8 @@ mod tests {
         std::fs::write(dir.path().join("Flowfile"), "").unwrap();
         let ws = fm_engine::Workspace::find(dir.path(), None).unwrap();
         let ctx = egui::Context::default();
-        let mut app = GuiApp::new(&ctx, ws);
+        let mut app = GuiApp::new(&ctx, ws, false);
+        app.model.tree = tree::build(&tree::display_order(&infos));
         app.model.infos = infos;
         app.model.generation += 1;
         drive(&ctx, &mut app, &[vec![], vec![], vec![]]);
@@ -1229,6 +1392,67 @@ mod tests {
         );
         let moved = on_screen(&ctx, ("fold", "common")).distance(at);
         assert!(moved < 3.0, "the point under the pointer moved by {moved}");
+    }
+
+    #[test]
+    fn what_is_picked_here_and_in_the_tui_is_the_same() {
+        use std::sync::mpsc::channel;
+        let (_dir, ctx, mut app) = app_with(crate::view::tests::sample());
+        let (to, sent) = channel();
+        let (tui, from) = channel();
+        app.link = Some(Link::new(to, from));
+        let select = |current: Option<&str>, picked: &[&str]| {
+            Message::Select(Selection {
+                current: current.map(Into::into),
+                picked: picked.iter().map(ToString::to_string).collect(),
+            })
+        };
+        let sent = || sent.try_iter().collect::<Vec<_>>();
+        // 枠の見出しをクリックする(右上のボタンより左)。
+        let head = |ctx: &egui::Context, g| on_screen(ctx, ("fold", g)) - Vec2::new(70.0, 0.0);
+        let at = head(&ctx, "common");
+        drive(&ctx, &mut app, &click(at));
+        assert_eq!(sent(), [select(Some("common"), &[])]);
+        // Ctrl+クリックは、カーソルを動かさずに複数選択に足す。
+        let hold = |m| vec![egui::Event::ModifiersChanged(m)];
+        let mut frames = click(at);
+        frames.insert(0, hold(egui::Modifiers::COMMAND));
+        frames.push(hold(egui::Modifiers::NONE));
+        drive(&ctx, &mut app, &frames);
+        assert_eq!(
+            sent(),
+            [select(Some("common"), &["common.lib", "common.text"])]
+        );
+        assert_eq!(app.pick_of("common"), Pick::All);
+        // TUI で選ばれたものを映し、送り返さない。
+        tui.send(select(Some("report"), &["stats.main"])).unwrap();
+        drive(&ctx, &mut app, &[vec![], vec![]]);
+        assert_eq!(app.selected.as_deref(), Some("report"));
+        assert_eq!(app.pick_of("stats"), Pick::Some);
+        assert_eq!(sent(), []);
+        // 絞って見ている範囲は、TUI のカーソルが外へ出ても変えない。
+        app.look(Some(Look::At(Some("stats".into()))));
+        tui.send(select(Some("common.lib"), &["stats.main"]))
+            .unwrap();
+        drive(&ctx, &mut app, &[vec![], vec![]]);
+        assert_eq!(app.folds.focus.as_deref(), Some("stats"));
+        // Esc は、先に複数選択を外す。
+        let esc = || egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        drive(&ctx, &mut app, &[vec![esc()], vec![]]);
+        assert_eq!(sent(), [select(Some("common.lib"), &[])]);
+        assert!(app.folds.focus.is_some());
+        drive(&ctx, &mut app, &[vec![esc()], vec![]]);
+        assert!(app.folds.focus.is_none());
+        // TUI が閉じても、GUI は見るだけの画面として残る。
+        drop(tui);
+        drive(&ctx, &mut app, &[vec![], vec![]]);
+        assert!(app.link.is_none());
     }
 
     #[test]

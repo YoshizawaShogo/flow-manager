@@ -59,6 +59,15 @@ pub enum AppEvent {
     Problem(String),
     /// 今実行したら動くジョブと理由。
     Checked(Result<app::Checked, String>),
+    /// GUI が開いて、つながった。
+    GuiOpened(Sender<fm_engine::link::Message>),
+    GuiClosed,
+    Gui(fm_engine::link::Message),
+    MergePreview {
+        into: String,
+        from: String,
+        result: Result<Vec<fm_engine::merge::Change>, String>,
+    },
     Tick,
 }
 
@@ -222,15 +231,47 @@ fn execute_effect(
         Effect::LoadBranches => app.branches = load_branches(ws),
         Effect::OpenGui => {
             let (ws, tx) = (ws.clone(), tx.clone());
-            std::thread::spawn(move || match crate::commands::gui::open(&ws) {
-                Ok(mut child) => {
-                    let _ = tx.send(AppEvent::Message("opened the GUI".into()));
-                    let _ = child.wait();
+            std::thread::spawn(move || {
+                match crate::commands::gui::open(&ws, true) {
+                    Ok(mut child) => {
+                        if let (Some(to), Some(from)) = (child.stdin.take(), child.stdout.take()) {
+                            let _ = tx.send(AppEvent::GuiOpened(fm_engine::link::sender(to)));
+                            fm_engine::link::receive(std::io::BufReader::new(from), |m| {
+                                tx.send(AppEvent::Gui(m)).is_ok()
+                            });
+                        }
+                        let _ = child.wait();
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::Problem(format!("{e:#}")));
+                    }
                 }
-                Err(e) => {
-                    let _ = tx.send(AppEvent::Problem(format!("{e:#}")));
-                }
+                let _ = tx.send(AppEvent::GuiClosed);
             });
+        }
+        Effect::PreviewMerge { into, from } => {
+            let (main, tx) = (main_of(ws), tx.clone());
+            std::thread::spawn(move || {
+                let result = fm_engine::merge::preview_between(&main, &into, &from)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(AppEvent::MergePreview { into, from, result });
+            });
+        }
+        Effect::Merge { into, from, on } => {
+            let result = fm_engine::merge::merge_between(&main_of(ws), &into, &from, on);
+            let here = app.branch.as_deref().unwrap_or(fm_engine::merge::MAIN);
+            if result.is_ok() && here == into {
+                execute_effect(Effect::Reload, app, tx, ws, link);
+            }
+            app.branches = load_branches(ws);
+            let result = result.map_err(|e| format!("{e:#}")).map(|m| {
+                let mut s = m.summary(&from);
+                if let Some(e) = &m.build_error {
+                    s.push_str(&format!("; but `fm build` failed there: {e}"));
+                }
+                s
+            });
+            app.merge_done(into, from, result);
         }
         Effect::Accept(_) | Effect::MarkChanged(_) => {
             let (Effect::Accept(names) | Effect::MarkChanged(names)) = &e else {
@@ -617,6 +658,14 @@ const INPUT_POLL: Duration = Duration::from_millis(50);
 ///
 /// 編集は `$VISUAL`、`$EDITOR`、`vi` の順、読むのは `$PAGER`、`less` の順に使う。
 /// 定義を編集したら、`fm build` をやり直す。
+/// 本体(ブランチの中で開いていても)。
+fn main_of(ws: &Workspace) -> Workspace {
+    Workspace {
+        root: fm_engine::branch::main_root(ws),
+        variant: None,
+    }
+}
+
 /// Branches タブに出すブランチ。本体なら全部(取り込むと変わるファイルも)、ブランチの中なら自分だけ。
 fn load_branches(ws: &Workspace) -> Vec<app::BranchRow> {
     use fm_engine::{branch, merge};

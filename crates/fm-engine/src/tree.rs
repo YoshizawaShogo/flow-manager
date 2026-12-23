@@ -3,7 +3,9 @@
 //! 兄弟の並び順は、配下で最も早く表示されるターゲットの順(トポロジカル順、
 //! 同順位は記述順)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::TargetInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeNode {
@@ -33,6 +35,68 @@ impl TreeNode {
             c.collect(out);
         }
     }
+}
+
+/// 複数選択の印。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    None,
+    /// 中の一部だけ。
+    Some,
+    All,
+}
+
+fn parent_of<'a>(infos: &'a [TargetInfo], name: &str) -> Option<&'a str> {
+    let info = infos.iter().find(|i| i.name == name)?;
+    info.parent.as_deref()
+}
+
+/// `node` を選んだときに対象になるジョブ。親と一緒に動く子は、親だけで表す。
+pub fn jobs_under(infos: &[TargetInfo], node: &TreeNode) -> Vec<String> {
+    let all = node.targets();
+    all.iter()
+        .filter(|t| !parent_of(infos, t).is_some_and(|p| all.contains(&p)))
+        .map(|t| (*t).to_string())
+        .collect()
+}
+
+/// `node` が全部選ばれているか、一部か、選ばれていないか。
+pub fn pick_state(infos: &[TargetInfo], node: &TreeNode, picked: &BTreeSet<String>) -> Pick {
+    if picked.is_empty() {
+        return Pick::None;
+    }
+    let jobs = jobs_under(infos, node);
+    let on = |t: &&String| {
+        picked.contains(*t) || parent_of(infos, t).is_some_and(|p| picked.contains(p))
+    };
+    match jobs.iter().filter(on).count() {
+        0 => Pick::None,
+        n if n == jobs.len() => Pick::All,
+        _ => Pick::Some,
+    }
+}
+
+/// `node` を選ぶか、全部選ばれていれば外す。
+pub fn toggle_pick(infos: &[TargetInfo], node: &TreeNode, picked: &mut BTreeSet<String>) {
+    let jobs = jobs_under(infos, node);
+    if jobs.iter().all(|j| picked.contains(j)) {
+        for j in &jobs {
+            picked.remove(j);
+        }
+    } else {
+        picked.extend(jobs);
+    }
+}
+
+/// 名前から節を探す。
+pub fn find<'a>(nodes: &'a [TreeNode], path: &str) -> Option<&'a TreeNode> {
+    nodes.iter().find_map(|n| {
+        if n.path == path {
+            return Some(n);
+        }
+        let inside = path.strip_prefix(&n.path)?.starts_with('.');
+        inside.then(|| find(&n.children, path)).flatten()
+    })
 }
 
 /// `names` は (完全修飾名, 表示順)。

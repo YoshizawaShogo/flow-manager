@@ -13,7 +13,7 @@ use crate::{error, info};
 
 pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
     let ws = ctx.workspace()?;
-    match open(&ws) {
+    match open(&ws, false) {
         Ok(_) => {
             info!("opened the GUI (log: .fm/gui.log)");
             Ok(ExitCode::SUCCESS)
@@ -27,7 +27,9 @@ pub fn run(ctx: &Ctx<'_>) -> anyhow::Result<ExitCode> {
 
 /// GUI を開く(端末の Ctrl-C などが届かないように、別のプロセスグループで)。
 /// 起動直後に落ちた場合(画面がないなど)は、その理由を返す。
-pub fn open(ws: &Workspace) -> anyhow::Result<Child> {
+///
+/// `linked` なら、標準入出力で `fm_engine::link` のやり取りをする。
+pub fn open(ws: &Workspace, linked: bool) -> anyhow::Result<Child> {
     let exe = fm_sandbox::current_exe()?;
     let gui = exe.with_file_name("fm-gui");
     anyhow::ensure!(
@@ -43,9 +45,19 @@ pub fn open(ws: &Workspace) -> anyhow::Result<Child> {
     if let Some(v) = &ws.variant {
         cmd.arg("--variant").arg(v);
     }
+    let pipe = || {
+        if linked {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
+    if linked {
+        cmd.arg("--linked");
+    }
     let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(pipe())
+        .stdout(pipe())
         .stderr(log)
         .process_group(0)
         .spawn()?;

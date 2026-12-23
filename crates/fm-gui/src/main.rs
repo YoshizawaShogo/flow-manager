@@ -2,11 +2,14 @@
 //!
 //! TUI は依存順の直列表示になるが、実際のジョブは並列に動く。GUI はその構造を見せる:
 //! 依存グラフ(namespace で囲んだ DAG)と、時間軸のタイムライン(同時実行数の推移つき)。
-//! 実行中ならセッションにつながって、状態の変化をそのまま映す。操作(実行・停止・入力)は `fm tui` で行う。
+//! 実行中ならセッションにつながって、状態の変化をそのまま映す。
+//!
+//! GUI は見ることと選ぶことだけを行い、何も書き換えない。変える操作(実行・停止・マージなど)は TUI で行う。
 
 mod app;
 mod branches;
 mod layout;
+mod link;
 mod model;
 mod view;
 
@@ -15,6 +18,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut dir = std::env::current_dir().unwrap_or_default();
     let mut variant = None;
+    let mut linked = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -26,6 +30,8 @@ fn main() -> ExitCode {
                 }
             },
             "--variant" => variant = args.next(),
+            // TUI が開くときに付ける: 標準入出力で TUI とやり取りする。
+            "--linked" => linked = true,
             "-h" | "--help" => {
                 println!("usage: fm-gui [-C DIR] [--variant NAME]");
                 return ExitCode::SUCCESS;
@@ -59,7 +65,7 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "fm",
         options,
-        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(&cc.egui_ctx, ws)))),
+        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(&cc.egui_ctx, ws, linked)))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

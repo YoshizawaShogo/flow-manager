@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use fm_engine::events::{Event, JobStatus, TargetInfo};
+use fm_engine::link::{Message as Link, Selection};
+use fm_engine::merge::{Change, MAIN, OnConflict};
 use fm_engine::session::{Notice as SessionNotice, Request, RunRequest};
+pub use fm_engine::tree::Pick;
 use fm_engine::tree::{self, TreeNode};
 use ratatui::crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -99,6 +102,33 @@ pub struct Confirm {
     pub changed: BTreeMap<String, String>,
 }
 
+/// GUI で選ばれたマージの、確認の窓。`from` を `into` に取り込む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeAsk {
+    pub into: String,
+    pub from: String,
+    pub changes: Vec<Change>,
+}
+
+impl MergeAsk {
+    pub fn conflicts(&self) -> usize {
+        self.changes.iter().filter(|c| c.conflict).count()
+    }
+
+    /// 選べる答え: (押すところの文, キー, 両方で変わったファイルの扱い)。
+    pub fn choices(&self) -> Vec<(&'static str, char, OnConflict)> {
+        if self.conflicts() == 0 {
+            return vec![(" Merge (y) ", 'y', OnConflict::Refuse)];
+        }
+        let mut v = vec![(" Take theirs (t) ", 't', OnConflict::Theirs)];
+        // 本体へは、取り込む側のものを残して続ける形はない(断るか、直してから頼む)。
+        if self.into != MAIN {
+            v.push((" Keep its own (k) ", 'k', OnConflict::Mine));
+        }
+        v
+    }
+}
+
 /// 値の変更の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -113,14 +143,6 @@ pub struct ParamEdit {
     param: fm_lang::params::Param,
     from: String,
     to: String,
-}
-
-/// 複数選択の印。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pick {
-    None,
-    Some,
-    All,
 }
 
 /// ジョブの、画面に出す状態。記号・色・所要時間の欄・行の明るさ・階層のまとめは、すべてこれ 1 つで決める。
@@ -207,6 +229,17 @@ pub enum Effect {
     MarkChanged(Vec<String>),
     /// GUI(依存グラフとタイムライン)を別の窓で開く。
     OpenGui,
+    /// GUI で選ばれたマージで、何が変わるかを調べる。
+    PreviewMerge {
+        into: String,
+        from: String,
+    },
+    /// 確認の済んだマージをする。
+    Merge {
+        into: String,
+        from: String,
+        on: OnConflict,
+    },
     /// 端末をブランチの TUI に渡す(閉じると本体に戻る)。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
@@ -237,6 +270,15 @@ pub struct App {
     pub editing: Option<String>,
     /// 選んだものに関係なく、すべての値を見せる。
     pub params_all: bool,
+    /// この TUI が開いた GUI への送り口。
+    pub gui: Option<std::sync::mpsc::Sender<Link>>,
+    /// GUI を開いている途中か、開いている。
+    gui_open: bool,
+    /// GUI と最後に合わせた選択。
+    shared: Option<Selection>,
+    /// GUI で選ばれたが、手が離せなくてまだ合わせていないもの。
+    from_gui: Option<Selection>,
+    pub merge: Option<MergeAsk>,
     /// 元に戻せる変更と、やり直せる変更(どちらも最後のものが次)。
     undo: Vec<ParamEdit>,
     redo: Vec<ParamEdit>,
@@ -316,6 +358,11 @@ impl App {
             param_scroll: 0,
             editing: None,
             params_all: false,
+            gui: None,
+            gui_open: false,
+            shared: None,
+            from_gui: None,
+            merge: None,
             undo: Vec::new(),
             redo: Vec::new(),
             run_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -378,57 +425,24 @@ impl App {
         }
     }
 
-    /// その行を選んだときに入るジョブ。実行時に作られた子は、作ったジョブに含まれるので数えない。
     fn jobs_under(&self, node: &TreeNode) -> Vec<String> {
-        let all = node.targets();
-        all.iter()
-            .filter(|t| {
-                let parent = self.infos.iter().find(|i| i.name == **t);
-                let parent = parent.and_then(|i| i.parent.as_deref());
-                !parent.is_some_and(|p| all.contains(&p))
-            })
-            .map(|t| (*t).to_string())
-            .collect()
+        tree::jobs_under(&self.infos, node)
     }
 
-    /// 複数選択の印: 全部選ばれているか、一部か、選ばれていないか。
     pub fn pick_state(&self, node: &TreeNode) -> Pick {
-        if self.picked.is_empty() {
-            return Pick::None;
-        }
-        let in_parent = |t: &String| {
-            let info = self.infos.iter().find(|i| &i.name == t);
-            let parent = info.and_then(|i| i.parent.as_ref());
-            parent.is_some_and(|p| self.picked.contains(p))
-        };
-        let jobs = self.jobs_under(node);
-        let on = jobs
-            .iter()
-            .filter(|t| self.picked.contains(*t) || in_parent(t))
-            .count();
-        if on == jobs.len() && on > 0 {
-            Pick::All
-        } else if on > 0 {
-            Pick::Some
-        } else {
-            Pick::None
-        }
+        tree::pick_state(&self.infos, node, &self.picked)
     }
 
     /// `path` の行を、選ぶか外す。
     fn toggle_pick(&mut self, path: &str) {
-        let rows = self.rows();
-        let Some((_, node)) = rows.iter().find(|(_, n)| n.path == path) else {
+        let Some(node) = tree::find(&self.nodes, path) else {
             return;
         };
-        let jobs = self.jobs_under(node);
-        if jobs.iter().all(|j| self.picked.contains(j)) {
-            for j in &jobs {
-                self.picked.remove(j);
-            }
-        } else {
-            self.picked.extend(jobs);
-        }
+        tree::toggle_pick(&self.infos, node, &mut self.picked);
+        self.say_picked();
+    }
+
+    fn say_picked(&mut self) {
         self.message = Some(match self.picked.len() {
             0 => "nothing picked: commands work on the current row".into(),
             n => format!("{n} job(s) picked: Run and the other commands work on them; Esc clears"),
@@ -758,6 +772,19 @@ impl App {
                 self.message = Some("see notices".into());
                 self.notify(Level::Error, None, m);
             }
+            E::GuiOpened(to) => {
+                self.gui = Some(to);
+                self.shared = None;
+                self.message =
+                    Some("opened the GUI: what you select there is selected here".into());
+            }
+            E::GuiClosed => {
+                self.gui = None;
+                self.gui_open = false;
+                self.from_gui = None;
+            }
+            E::Gui(m) => self.gui_message(m, &mut fx),
+            E::MergePreview { into, from, result } => self.merge_previewed(into, from, result),
             E::Tick => self.tick += 1,
             E::Checked(result) => {
                 self.checking = false;
@@ -782,12 +809,129 @@ impl App {
                 }
             }
         }
+        self.sync_selection();
         if self.right == Right::Console
             && let Some(e) = self.log_effect()
         {
             fx.push(e);
         }
         fx
+    }
+
+    fn gui_message(&mut self, m: Link, fx: &mut Vec<Effect>) {
+        match m {
+            Link::Select(s) => self.from_gui = Some(s),
+            Link::Merge { into, from } => {
+                if self.confirm.is_some() || self.merge.is_some() {
+                    let why = "answer the question in the TUI first".to_string();
+                    self.tell_gui(Link::Merged {
+                        into,
+                        from,
+                        result: Err(why),
+                    });
+                    return;
+                }
+                self.message = Some(format!(
+                    "looking at what merging {from} into {into} changes…"
+                ));
+                fx.push(Effect::PreviewMerge { into, from });
+            }
+            Link::Merged { .. } | Link::Raise => {}
+        }
+    }
+
+    fn tell_gui(&self, m: Link) {
+        if let Some(gui) = &self.gui {
+            let _ = gui.send(m);
+        }
+    }
+
+    /// 選択を GUI と合わせる: GUI で選ばれたものへ移り、こちらで変わったら送る。
+    ///
+    /// 打っている途中や確認の窓が開いている間は動かさず、終わってから最後に選ばれたものへ移る。
+    fn sync_selection(&mut self) {
+        let typing =
+            self.focus == Focus::Terminal && matches!(self.right, Right::Console | Right::Shell);
+        let busy = typing
+            || self.editing.is_some()
+            || self.menu
+            || self.confirm.is_some()
+            || self.merge.is_some();
+        if busy {
+            return;
+        }
+        if let Some(s) = self.from_gui.take() {
+            if let Some(name) = s.current.filter(|n| self.selected.as_ref() != Some(n))
+                && tree::find(&self.nodes, &name).is_some()
+            {
+                // 見ているタブと、キーの行き先は変えない。
+                let focus = self.focus;
+                self.jump_to(&name);
+                self.focus = focus;
+            }
+            let known = |n: &String| self.infos.iter().any(|i| &i.name == n);
+            let picked = s.picked.into_iter().filter(known).collect();
+            if self.picked != picked {
+                self.picked = picked;
+                self.say_picked();
+            }
+            self.shared = Some(self.selection());
+        }
+        if self.gui.is_some() && self.shared.as_ref() != Some(&self.selection()) {
+            let now = self.selection();
+            self.tell_gui(Link::Select(now.clone()));
+            self.shared = Some(now);
+        }
+    }
+
+    fn selection(&self) -> Selection {
+        Selection {
+            current: self.selected.clone(),
+            picked: self.picked.clone(),
+        }
+    }
+
+    fn merge_previewed(&mut self, into: String, from: String, result: Result<Vec<Change>, String>) {
+        let result = match result {
+            Ok(c) if c.is_empty() => Err(format!("{into} already has everything from {from}")),
+            // 調べている間に、ほかの確認が始まった。
+            Ok(_) if self.confirm.is_some() || self.merge.is_some() => {
+                Err("answer the question in the TUI first".into())
+            }
+            other => other,
+        };
+        match result {
+            Ok(changes) => {
+                self.menu = false;
+                self.message = None;
+                self.merge = Some(MergeAsk {
+                    into,
+                    from,
+                    changes,
+                });
+            }
+            Err(e) => self.merge_done(into, from, Err(e)),
+        }
+    }
+
+    /// マージが済んだか、しないことになった。GUI にも伝える。
+    pub fn merge_done(&mut self, into: String, from: String, result: Result<String, String>) {
+        match &result {
+            Ok(s) => self.notify(Level::Info, None, format!("{into}: {s}")),
+            Err(e) => self.message = Some(format!("not merged: {}", e.replace('\n', "; "))),
+        }
+        self.tell_gui(Link::Merged { into, from, result });
+    }
+
+    /// 確認の窓への答え。`None` ならやめる。
+    fn answer_merge(&mut self, on: Option<OnConflict>, fx: &mut Vec<Effect>) {
+        let Some(MergeAsk { into, from, .. }) = self.merge.take() else {
+            return;
+        };
+        match on {
+            Some(on) => fx.push(Effect::Merge { into, from, on }),
+            None => self.merge_done(into, from, Err("cancelled in the TUI".into())),
+        }
     }
 
     fn run_event(&mut self, event: Event, fx: &mut Vec<Effect>) {
@@ -1008,6 +1152,20 @@ impl App {
 
     fn key(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // マージの確認の窓。うっかり打ったキーで進まないよう、書いてあるキーだけが効く。
+        if let Some(m) = &self.merge {
+            match k.code {
+                KeyCode::Esc => self.answer_merge(None, fx),
+                KeyCode::Char(c) if !ctrl => {
+                    let on = m.choices().into_iter().find(|(_, key, _)| *key == c);
+                    if let Some((_, _, on)) = on {
+                        self.answer_merge(Some(on), fx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // 確認の窓。
         if self.confirm.is_some() {
             match k.code {
@@ -1377,8 +1535,14 @@ impl App {
             }
             Button::More => self.menu = true,
             Button::Gui => {
-                self.message = Some("opening the GUI…".into());
-                fx.push(Effect::OpenGui);
+                if self.gui_open {
+                    self.tell_gui(Link::Raise);
+                    self.message = Some("the GUI is already open".into());
+                } else {
+                    self.gui_open = true;
+                    self.message = Some("opening the GUI…".into());
+                    fx.push(Effect::OpenGui);
+                }
             }
             Button::MarkChanged => match self.acting_on() {
                 on if on.is_empty() => {
@@ -1706,6 +1870,14 @@ impl App {
         };
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(l) = view::merge_layout(self) {
+                    if inside(l.cancel) {
+                        self.answer_merge(None, fx);
+                    } else if let Some((_, on)) = l.choices.iter().find(|(r, _)| inside(*r)) {
+                        self.answer_merge(Some(*on), fx);
+                    }
+                    return;
+                }
                 if let Some(l) = view::confirm_layout(self) {
                     // 確認の窓: ボタンだけが効く(外をクリックしても閉じない)。
                     if inside(l.run) {
@@ -2693,6 +2865,152 @@ mod tests {
             Some(vec!["rtl.a".into(), "rtl.b".into()])
         );
         assert_eq!(a.group_jobs("rtl.a"), None);
+    }
+
+    fn linked(a: &mut App) -> std::sync::mpsc::Receiver<Link> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.update(AppEvent::GuiOpened(tx));
+        rx
+    }
+
+    fn select(current: &str, picked: &[&str]) -> Link {
+        Link::Select(Selection {
+            current: Some(current.into()),
+            picked: picked.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    #[test]
+    fn the_cursor_and_the_gui_follow_each_other() {
+        let mut a = app();
+        a.selected = Some("rtl.a".into());
+        let rx = linked(&mut a);
+        let sent = || rx.try_iter().collect::<Vec<_>>();
+        // 開いたときは、こちらの選択を GUI に映す。
+        assert_eq!(sent(), [select("rtl.a", &[])]);
+        // 畳んだグループの中でも、開いてそこへ移る。送り返しはしない。
+        a.folds.insert("cpu".into(), false);
+        a.update(AppEvent::Gui(select("cpu.alu", &["rtl.a", "rtl.b"])));
+        assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
+        assert!(a.rows().iter().any(|(_, n)| n.path == "cpu.alu"));
+        assert_eq!(a.acting_on(), ["rtl"]);
+        assert_eq!(sent(), []);
+        // こちらで動かしたら、GUI に送る。
+        a.update(key(KeyCode::Esc));
+        assert_eq!(sent(), [select("cpu.alu", &[])]);
+        // ここにないジョブは無視する。
+        a.update(AppEvent::Gui(select("gone", &["gone"])));
+        assert_eq!(
+            (a.selected.as_deref(), a.picked.len()),
+            (Some("cpu.alu"), 0)
+        );
+        a.update(AppEvent::GuiClosed);
+        assert!(a.gui.is_none());
+    }
+
+    #[test]
+    fn a_selection_in_the_gui_waits_while_the_tui_is_busy() {
+        let mut a = app();
+        a.selected = Some("rtl.a".into());
+        let _rx = linked(&mut a);
+        a.confirm = Some(Confirm::default());
+        a.update(AppEvent::Gui(select("rtl.b", &[])));
+        a.update(AppEvent::Gui(select("cpu.alu", &[])));
+        assert_eq!(a.selected.as_deref(), Some("rtl.a"));
+        a.update(key(KeyCode::Esc));
+        assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
+        // ジョブに打っている間に移ると、別のジョブへ打ってしまう。
+        a.right = Right::Console;
+        a.focus = Focus::Terminal;
+        a.update(AppEvent::Gui(select("rtl.a", &[])));
+        assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
+        a.update(AppEvent::Term(TermEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        ))));
+        assert_eq!(a.selected.as_deref(), Some("rtl.a"));
+    }
+
+    #[test]
+    fn a_merge_picked_in_the_gui_is_confirmed_here() {
+        let change = |conflict| Change {
+            path: "a.src".into(),
+            kind: fm_engine::merge::ChangeKind::Modified,
+            conflict,
+            outside_scope: false,
+            rebuilt: false,
+        };
+        let mut a = app();
+        let rx = linked(&mut a);
+        let ask = |a: &mut App, into: &str, changes| {
+            let (into, from) = (into.to_string(), "y".to_string());
+            let m = Link::Merge {
+                into: into.clone(),
+                from: from.clone(),
+            };
+            assert_eq!(
+                a.update(AppEvent::Gui(m)),
+                [Effect::PreviewMerge {
+                    into: into.clone(),
+                    from: from.clone()
+                }]
+            );
+            a.update(AppEvent::MergePreview {
+                into,
+                from,
+                result: Ok(changes),
+            })
+        };
+        let merge = |into: &str, on| {
+            vec![Effect::Merge {
+                into: into.into(),
+                from: "y".into(),
+                on,
+            }]
+        };
+        let answer = || match rx.try_iter().last() {
+            Some(Link::Merged { result, .. }) => result,
+            m => panic!("{m:?}"),
+        };
+        ask(&mut a, "x", vec![change(false)]);
+        // 書いていないキーでは、進みも閉じもしない。
+        for k in [KeyCode::Enter, KeyCode::Char('t'), KeyCode::Char('q')] {
+            assert!(a.update(key(k)).is_empty() && a.merge.is_some());
+        }
+        assert_eq!(
+            a.update(key(KeyCode::Char('y'))),
+            merge("x", OnConflict::Refuse)
+        );
+        // 両方で変わっていれば、どちらを採るかを選ばないと進まない。
+        ask(&mut a, "x", vec![change(true)]);
+        assert!(a.update(key(KeyCode::Char('y'))).is_empty());
+        assert_eq!(
+            a.update(key(KeyCode::Char('k'))),
+            merge("x", OnConflict::Mine)
+        );
+        ask(&mut a, "main", vec![change(true)]);
+        assert!(a.update(key(KeyCode::Char('k'))).is_empty());
+        // クリックでも答えられる。
+        let l = view::merge_layout(&a).unwrap();
+        let click = |a: &mut App, r: ratatui::layout::Rect| {
+            a.update(AppEvent::Term(TermEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x + 1,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            })))
+        };
+        assert_eq!(
+            click(&mut a, l.choices[0].0),
+            merge("main", OnConflict::Theirs)
+        );
+        ask(&mut a, "main", vec![change(true)]);
+        let l = view::merge_layout(&a).unwrap();
+        assert!(click(&mut a, l.cancel).is_empty() && a.merge.is_none());
+        assert_eq!(answer(), Err("cancelled in the TUI".into()));
+        // 取り込むものがなければ、窓は出さない。
+        ask(&mut a, "x", Vec::new());
+        assert!(a.merge.is_none() && answer().is_err());
     }
 
     #[test]
