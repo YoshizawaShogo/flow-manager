@@ -7,6 +7,9 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+# crates.io には公開しない。依存クレートのライセンス表記 (THIRD-PARTY-LICENSES.txt) に、自分たちの
+# クレートを載せないためにも使う。
+publish = false
 authors = ["Shogo Yoshizawa"]
 
 # 外部クレートの採用基準: 有名で開発が活発なもの、または長年使われて枯れたものだけ。

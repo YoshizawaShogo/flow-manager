@@ -1,0 +1,55 @@
+# cargo-about の設定: 依存クレートのライセンス表記 (THIRD-PARTY-LICENSES.txt) を生成する。
+# fm と fm-gui の `--license` で表示するため、ビルド済みバイナリを配るときも表記が一緒に届く。
+#
+# 再生成 (依存を更新したら実行してコミットする。pre-push と CI で古くなっていないか確認する):
+#   cargo about generate --offline --locked --fail -o THIRD-PARTY-LICENSES.txt about.hbs
+# cargo-about のインストール (コマンド本体は cli 機能を有効にしたときだけ入る):
+#   cargo install cargo-about --locked --features cli
+
+# 受け入れるライセンス (deny.toml の許可リストと揃える)。`A OR B` の表記では先に書いた
+# ものを選ぶので、短い MIT を先頭に置く。
+accepted = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "BSL-1.0", "ISC"]
+
+# fm は Linux 専用。Windows や macOS だけで使うクレートを表記に含めない。
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+# 自分たちのクレート (publish = false) は第三者の依存ではないので含めない。
+private = { ignore = true }
+
+# 実行ファイルに入らない開発用・ビルド用の依存は含めない。
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+
+# GUI に同梱されるフォント。フォントのライセンスは、このクレートに限って受け入れる (deny.toml と同じ)。
+[epaint_default_fonts]
+accepted = ["MIT", "Apache-2.0", "OFL-1.1", "Ubuntu-font-1.0"]
+
+# このクレートの文書は、フォントごとに分かれていて自動では全部拾えないので、1 つずつ指す。中身が変わると
+# チェックサムが合わず、生成が失敗して気づける。
+[epaint_default_fonts.clarify]
+license = "MIT AND OFL-1.1 AND Ubuntu-font-1.0"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/Hack-Regular.txt"
+license = "MIT"
+checksum = "47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/emoji-icon-font-mit-license.txt"
+license = "MIT"
+checksum = "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/egui-icons.txt"
+license = "MIT"
+checksum = "36dbbfd79d73974f864116879c17dd11559e1340277385f1ac52d8d29a5f5c79"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/OFL.txt"
+license = "OFL-1.1"
+checksum = "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/UFL.txt"
+license = "Ubuntu-font-1.0"
+checksum = "2f0015108d68627bd788d313f529c21ff4da2c2c42a5e1f3883acc83480f9002"

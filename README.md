@@ -78,6 +78,22 @@ fm tui
 - Apache License, Version 2.0([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License([LICENSE-MIT](LICENSE-MIT))
 
+ビルド済みの実行ファイルを配っても受け取った人がライセンスを確認できるよう、`fm --license` と `fm-gui --license` で、
+このプロジェクトのライセンス全文と、組み込まれている依存クレートとフォントのライセンス表記
+([THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt))を表示する。
+
+依存クレートの表記は [cargo-about](https://github.com/EmbarkStudios/cargo-about) で生成している
+(設定は [about.toml](about.toml)、テンプレートは [about.hbs](about.hbs))。依存を更新したら再生成してコミットする。
+古いままだと pre-push フックと CI が失敗する。
+
+```bash
+cargo install cargo-about --locked --features cli
+```
+
+```bash
+cargo about generate --offline --locked --fail -o THIRD-PARTY-LICENSES.txt about.hbs
+```
+
 ### コントリビューション
 
 特に明示しない限り、あなたが本プロジェクトに意図的に提出したコントリビューションは、

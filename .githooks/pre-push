@@ -5,3 +5,6 @@ cargo test --workspace
 
 # サプライチェーンの検査(ライセンス・脆弱性・禁止クレート・取得元)。deny.toml を使う。
 cargo deny check
+
+# 実行ファイルに埋め込む依存クレートのライセンス表記が、今の依存に追従しているか。
+scripts/check-third-party-licenses.sh

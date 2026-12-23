@@ -33,7 +33,17 @@ fn main() -> ExitCode {
             // TUI が開くときに付ける: 標準入出力で TUI とやり取りする。
             "--linked" => linked = true,
             "-h" | "--help" => {
-                println!("usage: fm-gui [-C DIR] [--variant NAME]");
+                println!("usage: fm-gui [-C DIR] [--variant NAME] | --version | --license");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("fm-gui {}", fm_engine::license::VERSION_TEXT);
+                return ExitCode::SUCCESS;
+            }
+            "--license" => {
+                use std::io::Write as _;
+                let text = fm_engine::license::text("fm-gui");
+                let _ = std::io::stdout().write_all(text.as_bytes());
                 return ExitCode::SUCCESS;
             }
             other => {

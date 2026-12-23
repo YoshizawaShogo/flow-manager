@@ -4,6 +4,7 @@ description = "fm の実行エンジン(再実行判定・並列実行・履歴�
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 authors.workspace = true
 
 [dependencies]

@@ -7,10 +7,15 @@ use clap::{Args, Parser, Subcommand};
 use crate::output::ColorChoice;
 
 #[derive(Debug, Parser)]
-#[command(name = "fm", version, about = "Flow manager", propagate_version = true)]
+#[command(name = "fm", version = fm_engine::license::VERSION_TEXT, about = "Flow manager", propagate_version = true)]
 pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,
+
+    /// Show the full license texts, including the third-party crates and fonts
+    // サブコマンドなしで使うので、引数の解釈より前に main で扱う。ここは `--help` に出すため。
+    #[arg(long)]
+    pub license: bool,
 
     #[command(subcommand)]
     pub command: Command,

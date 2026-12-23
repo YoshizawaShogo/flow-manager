@@ -15,6 +15,7 @@ pub mod gitignore;
 pub mod hash;
 pub mod health;
 pub mod history;
+pub mod license;
 pub mod link;
 pub mod lock;
 pub mod managed;

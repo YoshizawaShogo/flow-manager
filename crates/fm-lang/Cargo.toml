@@ -4,6 +4,7 @@ description = "Flowfile の構文解析・名前解決・中間表現の生成"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 authors.workspace = true
 
 [dependencies]

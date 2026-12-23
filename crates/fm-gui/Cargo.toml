@@ -4,6 +4,7 @@ description = "fm の GUI(依存グラフ・タイムライン・ログ。見る
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 authors.workspace = true
 
 [[bin]]

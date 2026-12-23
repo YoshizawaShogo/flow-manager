@@ -19,6 +19,13 @@ fn main() -> ExitCode {
         Some("__sandbox") => std::process::exit(fm_sandbox::helper_main(&args[2..])),
         Some("__tracee") => std::process::exit(fm_sandbox::tracee_main(&args[2..])),
         Some("__pty") => std::process::exit(fm_sandbox::pty_main(&args[2..])),
+        Some("--license") => {
+            // 途中で閉じられても(`| head` など)、失敗にしない。
+            use std::io::Write as _;
+            let text = fm_engine::license::text("fm");
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            return ExitCode::SUCCESS;
+        }
         Some("__enter") => std::process::exit(fm_sandbox::enter_main(&args[2..])),
         _ => {}
     }
