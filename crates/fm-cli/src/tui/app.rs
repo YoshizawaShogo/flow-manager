@@ -111,6 +111,8 @@ pub enum About {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Confirm {
     pub request: RunRequest,
+    /// 開いていない別のブランチ(か本体)で動かすなら、その名前。
+    pub branch: Option<String>,
     pub will_run: usize,
     pub up_to_date: usize,
     pub estimate_ms: u64,
@@ -291,6 +293,13 @@ pub enum Effect {
     },
     /// ジョブの一覧に移って、作るブランチの範囲を選んでもらう。
     ChooseScope,
+    /// 開いていないブランチを全部動かす計画を立てる(結果は `Planned`)。
+    PlanIn(String),
+    /// そのブランチを開いて、全部動かす。
+    RunIn {
+        branch: String,
+        jobs: usize,
+    },
     /// 別のブランチ(か本体)に移る。
     SwitchBranch(String),
     /// ブランチの中から、本体にマージを依頼する。
@@ -959,7 +968,7 @@ impl App {
                 self.message.set("the shell exited".into());
             }
             E::Planned(result) => match result {
-                Ok(c) if !c.request.force => {
+                Ok(c) if !c.request.force && c.branch.is_none() => {
                     // 計画を立てたついでに、調べたジョブの ↻ を新しくする。
                     for n in &c.checked {
                         self.outdated.remove(n);
@@ -1745,6 +1754,16 @@ impl App {
 
     fn confirm_run(&mut self, fx: &mut Vec<Effect>) {
         if let Some(c) = self.confirm.take() {
+            if let Some(branch) = c.branch {
+                self.message.set(format!("opening {branch} to run it…"));
+                fx.push(Effect::RunIn {
+                    branch,
+                    jobs: self.run_jobs,
+                });
+                return;
+            }
+            // 進み具合が見えるように、ジョブの一覧に移る。
+            self.show_left(Left::Jobs, fx);
             self.message.set(format!(
                 "starting {} job(s), up to {} at a time",
                 c.will_run, self.run_jobs
@@ -1762,7 +1781,11 @@ impl App {
     }
 
     fn planned(&mut self, c: Confirm) {
-        if c.will_run == 0 {
+        if c.will_run == 0
+            && let Some(b) = &c.branch
+        {
+            self.message.set(format!("{b}: already up to date"));
+        } else if c.will_run == 0 {
             // 何を確かめた結果なのかが分かるように、頼んだものの名前を出す。
             let what = match &c.request.targets[..] {
                 [] => "everything".to_string(),
@@ -1827,9 +1850,18 @@ impl App {
 
     pub fn press(&mut self, b: Button, fx: &mut Vec<Effect>) {
         self.do_press(b, fx);
-        if matches!(fx.last(), Some(Effect::Plan(_))) {
+        if matches!(fx.last(), Some(Effect::Plan(_) | Effect::PlanIn(_))) {
             // 調べ終わるまでの間も、押したことが分かるように。
             self.message.set("checking what has to run…".into());
+        }
+    }
+
+    /// `name` を全部動かす計画を立てる(開いているかどうかで、立て方が違う)。
+    pub fn run_all_of(&self, name: &str) -> Effect {
+        if name == self.here() {
+            Effect::Plan(RunRequest::default())
+        } else {
+            Effect::PlanIn(name.to_string())
         }
     }
 
@@ -1841,8 +1873,12 @@ impl App {
 
     fn do_press(&mut self, b: Button, fx: &mut Vec<Effect>) {
         match b {
-            Button::Run
-            | Button::ForceRerun
+            // 一覧で選んでいるブランチを、全部動かす。
+            Button::Run | Button::RunAll if self.left == Left::Branches => {
+                let name = self.branch_names()[self.branch_row()].to_string();
+                fx.push(self.run_all_of(&name));
+            }
+            Button::ForceRerun
             | Button::StopJob
             | Button::MarkChanged
             | Button::MakeBranch
@@ -3476,10 +3512,52 @@ mod tests {
                 name: "dev2-q".into()
             }]
         );
-        // 見えていないジョブには、何もしない。
+        // 一覧では、選んでいるブランチを全部動かす。開いていないものなら、警告つきで確かめる。
         a.selected = Some("rtl.a".into());
-        assert!(a.update(key(KeyCode::Char('r'))).is_empty());
+        a.look_at_branch(0);
+        assert_eq!(
+            a.update(key(KeyCode::Char('r'))),
+            [Effect::Plan(RunRequest::default())]
+        );
+        a.look_at_branch(1);
+        assert_eq!(a.branch_at, "dev");
+        for k in ['r', 'a'] {
+            assert_eq!(
+                a.update(key(KeyCode::Char(k))),
+                [Effect::PlanIn("dev".into())]
+            );
+        }
+        assert_eq!(
+            press(&mut a, "[Run everything"),
+            [Effect::PlanIn("dev".into())]
+        );
+        a.update(AppEvent::Planned(Ok(Confirm {
+            branch: Some("dev".into()),
+            will_run: 2,
+            changed: [("rtl.a".to_string(), "x".to_string())].into(),
+            ..Confirm::default()
+        })));
+        // 別のブランチの計画で、ここの表示を変えない。
+        assert!(a.outdated.is_empty());
+        let l = view::confirm_layout(&a).unwrap();
+        assert!(l.title.contains("in dev"), "{}", l.title);
+        let warn = l
+            .lines
+            .iter()
+            .find(|l| l.to_string().contains("another branch"));
+        assert_eq!(warn.unwrap().style.fg, Some(ratatui::style::Color::Yellow));
+        assert_eq!(
+            a.update(key(KeyCode::Char('y'))),
+            [Effect::RunIn {
+                branch: "dev".into(),
+                jobs: a.run_jobs
+            }]
+        );
+        // 見えていないジョブには、何もしない。
+        assert!(a.update(key(KeyCode::Char('C'))).is_empty());
         assert!(a.message.get().unwrap().contains("press b"));
+        a.look_at_branch(2);
+        assert_eq!(a.branch_at, "dev2");
         // 戻れば、前に見ていたタブになる。
         a.update(key(KeyCode::Char('b')));
         assert_eq!((a.left, a.right), (Left::Jobs, Right::Target));

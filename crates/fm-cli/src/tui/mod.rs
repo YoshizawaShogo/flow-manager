@@ -95,8 +95,43 @@ pub struct Start<'a> {
     pub stay: bool,
     /// ブランチの一覧を出して始める(一覧から移ってきたとき)。
     pub list: bool,
+    /// 開いてすぐに全部動かすなら、同時に動かす数。
+    pub run: Option<usize>,
     /// 開いてすぐに知らせること。
     pub note: Option<&'a str>,
+}
+
+/// 次に開くブランチと、開いて全部動かすなら同時に動かす数。TUI の間で、1 行ずつの文字で渡す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Goto {
+    name: String,
+    run: Option<usize>,
+}
+
+impl Goto {
+    fn to_text(&self) -> String {
+        match self.run {
+            Some(n) => format!("{}\n{n}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let name = lines.next().filter(|n| !n.is_empty())?.to_string();
+        Some(Self {
+            name,
+            run: lines.next().and_then(|n| n.parse().ok()),
+        })
+    }
+}
+
+/// ほかのブランチの TUI から戻ってきた理由。
+enum Ended {
+    /// そこ(名前)で終了した。
+    Quit(String),
+    /// ここに戻ってきた。`Some` なら、全部動かす。
+    Back(Option<usize>),
 }
 
 /// 本体が読めないとき: 読めるブランチを開く(前に見ていたものを先に)。なければ、理由を出して終わる。
@@ -270,6 +305,9 @@ fn event_loop(
         for e in first {
             execute_effect(e, app, tx, ws, &mut link);
         }
+        if let Some(jobs) = how.run {
+            run_everything(app, tx, ws, &mut link, jobs);
+        }
     }
     let mut looked = Instant::now();
     if let Some(name) = &reopen {
@@ -299,34 +337,48 @@ fn event_loop(
         let mut done = app.quit;
         let mut closed_in = None;
         for e in effects {
-            if let Effect::SwitchBranch(name) = &e {
+            let goto = match &e {
+                Effect::SwitchBranch(name) => Some((name, None)),
+                Effect::RunIn { branch, jobs } => Some((branch, Some(*jobs))),
+                _ => None,
+            };
+            if let Some((name, run)) = goto {
+                let goto = Goto {
+                    name: name.clone(),
+                    run,
+                };
                 if let Some(file) = how.next {
                     // 開いた側の TUI に任せる(ここから開くと、移るたびに 1 段ずつ深くなるため)。
-                    match std::fs::write(file, name) {
+                    match std::fs::write(file, goto.to_text()) {
                         Ok(()) => done = true,
                         Err(e) => app.message.set(format!("cannot switch: {e}")),
                     }
                     continue;
                 }
-                if let Some(last) = {
-                    // 一覧から移ったなら一覧のまま、前の続きを開くなら、そこで見ていた画面にする。
-                    let list = reopen.take().is_none();
-                    switch_branch(terminal, paused, app, ws, name, list)
-                } {
-                    // 離れていた間に実行が終わっているかもしれないので、届いているものを先に反映する。
-                    while let Ok(e) = rx.try_recv() {
-                        app.update(e);
+                // 一覧から移ったなら一覧のまま、前の続きを開くなら、そこで見ていた画面にする。
+                let list = reopen.take().is_none();
+                let mut run = None;
+                match switch_branch(terminal, paused, app, ws, goto, list) {
+                    Ended::Quit(last) => {
+                        // 離れていた間に実行が終わっているかもしれないので、届いているものを先に反映する。
+                        while let Ok(e) = rx.try_recv() {
+                            app.update(e);
+                        }
+                        if !app.running {
+                            closed_in = Some(last);
+                            done = true;
+                            continue;
+                        }
+                        let why = "main is still running: stop it first (S), or leave it open";
+                        app.message.set(why.into());
                     }
-                    if !app.running {
-                        closed_in = Some(last);
-                        done = true;
-                        continue;
-                    }
-                    let why = "main is still running: stop it first (S), or leave it open";
-                    app.message.set(why.into());
+                    Ended::Back(r) => run = r,
                 }
                 for e in [Effect::Reload, Effect::LoadBranches] {
                     execute_effect(e, app, tx, ws, &mut link);
+                }
+                if let Some(jobs) = run {
+                    run_everything(app, tx, ws, &mut link, jobs);
                 }
                 continue;
             }
@@ -367,7 +419,7 @@ fn execute_effect(
     match e {
         Effect::Quit => return true,
         // 端末を渡す必要があるので、event_loop で扱う。
-        Effect::Open(_) | Effect::SwitchBranch(_) => {}
+        Effect::Open(_) | Effect::SwitchBranch(_) | Effect::RunIn { .. } => {}
         Effect::LoadBranches => refresh_branches(app, ws, tx),
         Effect::OpenGui => {
             let (ws, tx) = (ws.clone(), tx.clone());
@@ -558,6 +610,17 @@ fn execute_effect(
                 let _ = tx.send(AppEvent::Checked(result));
             });
         }
+        Effect::PlanIn(name) => {
+            let (at, tx) = (fm_engine::merge::place(&main_of(ws), &name), tx.clone());
+            std::thread::spawn(move || {
+                let planned = plan(&at, fm_engine::session::RunRequest::default());
+                let planned = planned.map(|c| Confirm {
+                    branch: Some(name),
+                    ..c
+                });
+                let _ = tx.send(AppEvent::Planned(planned));
+            });
+        }
         Effect::Plan(req) => {
             let (ws, tx) = (ws.clone(), tx.clone());
             std::thread::spawn(move || {
@@ -680,6 +743,7 @@ fn plan(ws: &Workspace, req: fm_engine::session::RunRequest) -> Result<Confirm, 
     }
     Ok(Confirm {
         request: req,
+        branch: None,
         will_run: p.will_run.len(),
         up_to_date: p.up_to_date.len(),
         estimate_ms: p.estimate_ms,
@@ -909,32 +973,53 @@ fn switch_branch(
     paused: &AtomicBool,
     app: &mut App,
     ws: &Workspace,
-    name: &str,
+    mut goto: Goto,
     mut list: bool,
-) -> Option<String> {
+) -> Ended {
     // 幅などは、保存したものを通して移った先に引き継ぐ。
     saved::save(app, ws, None);
-    let mut name = name.to_string();
     loop {
-        match open_branch(terminal, paused, ws, &name, list) {
-            Ok(None) => return Some(name),
-            Ok(Some(next)) if next == app.here() => {
-                app.message.set(format!("back in {next}"));
+        match open_branch(terminal, paused, ws, &goto, list) {
+            Ok(None) => return Ended::Quit(goto.name),
+            Ok(Some(next)) if next.name == app.here() => {
+                app.message.set(format!("back in {}", next.name));
                 saved::load(ws).restore_widths(app);
-                app.branch_at = next;
+                app.branch_at = next.name;
                 app.show_left(app::Left::Branches, &mut Vec::new());
-                return None;
+                return Ended::Back(next.run);
             }
             Ok(Some(next)) => {
-                name = next;
+                goto = next;
                 list = true;
             }
             Err(e) => {
+                let name = &goto.name;
                 app.notify(Level::Error, None, format!("cannot open {name}: {e:#}"));
-                return None;
+                return Ended::Back(None);
             }
         }
     }
+}
+
+/// 開いたばかりのここを、全部動かす(確認は、開く前に済んでいる)。Flowfile は今のもので作り直す。
+fn run_everything(
+    app: &mut App,
+    tx: &Sender<AppEvent>,
+    ws: &Workspace,
+    link: &mut Option<std::os::unix::net::UnixStream>,
+    jobs: usize,
+) {
+    app.show_left(app::Left::Jobs, &mut Vec::new());
+    if !rebuild(app, ws, "opening it to run") {
+        return;
+    }
+    app.message
+        .set(format!("running everything in {}", app.here()));
+    let request = fm_engine::session::RunRequest {
+        jobs: Some(jobs),
+        ..Default::default()
+    };
+    execute_effect(Effect::Submit(request), app, tx, ws, link);
 }
 
 /// `name` の TUI を開き、終わるまで待つ。次に開くものを言い残していれば、それを返す。
@@ -942,9 +1027,9 @@ fn open_branch(
     terminal: &mut ratatui::DefaultTerminal,
     paused: &AtomicBool,
     ws: &Workspace,
-    name: &str,
+    goto: &Goto,
     list: bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Goto>> {
     let exe = fm_sandbox::current_exe()?;
     let id = format!(
         "fm-next-{}-{}",
@@ -955,8 +1040,11 @@ fn open_branch(
     // 自分で新しく作れたときだけ使う(ほかの人が置いたものを読まないように)。
     std::fs::File::create_new(&file)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["tui", "--branch", name, "--next"]).arg(&file);
-    if list {
+    cmd.args(["tui", "--branch", &goto.name, "--next"])
+        .arg(&file);
+    if let Some(n) = goto.run {
+        cmd.args(["--run", &n.to_string()]);
+    } else if list {
         cmd.arg("--list");
     }
     // `-C` で外から開いたときも、同じワークディレクトリを見つけられるように。
@@ -967,7 +1055,7 @@ fn open_branch(
     let next = std::fs::read_to_string(&file).unwrap_or_default();
     let _ = std::fs::remove_file(&file);
     let status = status?;
-    if !next.is_empty() {
+    if let Some(next) = Goto::parse(&next) {
         return Ok(Some(next));
     }
     anyhow::ensure!(status.success(), "it ended with {status}");
@@ -1131,6 +1219,18 @@ fn tz_offset() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_to_go_next_survives_the_trip() {
+        for run in [None, Some(8)] {
+            let g = Goto {
+                name: "dev".into(),
+                run,
+            };
+            assert_eq!(Goto::parse(&g.to_text()), Some(g));
+        }
+        assert_eq!(Goto::parse(""), None);
+    }
 
     #[test]
     fn the_console_shows_the_last_real_log_from_any_run() {

@@ -1518,6 +1518,11 @@ fn branch_lines(app: &App) -> Vec<Row> {
         Color::Cyan,
         Effect::AskCopy(name.clone()),
     );
+    let run = button(
+        "Run everything in it (r)".into(),
+        Color::Green,
+        app.run_all_of(&name),
+    );
     let Some(b) = app.branches.iter().find(|b| b.name == name) else {
         out.push(field(
             "",
@@ -1556,6 +1561,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
                 Effect::ChooseScope,
             ));
         }
+        out.push(run);
         out.push(copy);
         return out;
     };
@@ -1640,6 +1646,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
     };
     let differs = !b.changes.is_empty();
     if name == here {
+        out.push(run);
         if differs && app.main_writable {
             out.push(merge_into_main("Merge it into main…"));
         }
@@ -1658,6 +1665,7 @@ fn branch_lines(app: &App) -> Vec<Row> {
         Color::Cyan,
         Effect::SwitchBranch(name.clone()),
     ));
+    out.push(run);
     out.push(copy);
     if here != MAIN {
         out.push(take(&name));
@@ -2168,6 +2176,15 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
         ));
     }
     lines.push(head(summary));
+    if let Some(b) = &c.branch {
+        let text = format!(
+            "! This is another branch: you are in {}. {b} opens and runs there.",
+            app.here()
+        );
+        for t in wrap_words(&text, inner_w) {
+            lines.push(Line::styled(t, Style::new().fg(Color::Yellow)));
+        }
+    }
     // 頼んだものだけでなく、依存元もまとめて確かめて動かす。
     if !c.request.targets.is_empty() {
         lines.push(Line::styled("  including everything they depend on", dim));
@@ -2271,7 +2288,12 @@ pub fn confirm_layout(app: &App) -> Option<ConfirmLayout> {
     };
     Some(ConfirmLayout {
         area,
-        title: format!(" {verb} {target}? "),
+        title: match (&c.branch, app.branch_names().len() > 1) {
+            // ブランチがあるときは、どこで動かすのかをいつも書く。
+            (Some(b), _) => format!(" {verb} {target} in {b}? "),
+            (None, true) => format!(" {verb} {target} in {}? ", app.here()),
+            (None, false) => format!(" {verb} {target}? "),
+        },
         minus: at(setting_row, lw, 3),
         plus: at(setting_row, lw + 3 + value.chars().count(), 3),
         run: at(buttons_row, pad, run_w),
