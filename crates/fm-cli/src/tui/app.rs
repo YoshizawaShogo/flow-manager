@@ -2367,7 +2367,7 @@ impl App {
     fn ask_create(&mut self) {
         if self.branch.is_some() {
             self.message
-                .set("branches of a part are made in main; go there first (b)".into());
+                .set("only in main: press b, choose main, Enter; then select and press B".into());
             return;
         }
         let scope = self.branch_scope();
@@ -4185,6 +4185,9 @@ mod tests {
         a.branch = Some("dev".into());
         a.update(key(KeyCode::Char('B')));
         assert!(a.copy.is_none());
+        // 選んだジョブで作ることと、main への行き方の両方を書く。
+        let help = view::menu_help(&a, view::Button::MakeBranch);
+        assert!(help.contains("selected jobs") && help.contains("choose main, Enter"));
     }
 
     #[test]

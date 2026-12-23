@@ -640,7 +640,7 @@ pub fn menu_help(app: &App, b: Button) -> String {
         return b.help().to_string();
     }
     if app.branch.is_some() {
-        return "only in main: go there first (b)".into();
+        return "works on the selected jobs, but only in main: b, choose main, Enter".into();
     }
     let scope = app.branch_scope();
     let what = match &scope[..] {
