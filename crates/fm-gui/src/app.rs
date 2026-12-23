@@ -291,35 +291,9 @@ fn color(s: impl Into<Shown>) -> Color32 {
     }
 }
 
-/// 複数選択の印の、中心から端まで。
-const PICK_R: f32 = 7.5;
-
 /// 複数選択に足すクリックか(Ctrl を押している)。
 fn adding(ui: &egui::Ui) -> bool {
     ui.input(|i| i.modifiers.command)
-}
-
-/// 複数選択の印。状態の色と紛れないよう、白地に黒で描く。グループの一部だけなら横線。
-fn pick_badge(p: &egui::Painter, at: Pos2, pick: Pick) {
-    if pick == Pick::None {
-        return;
-    }
-    let r = Rect::from_center_size(at, Vec2::splat(PICK_R * 2.0));
-    let line = Stroke::new(2.0, Color32::BLACK);
-    p.rect(
-        r,
-        CornerRadius::same(3),
-        Color32::WHITE,
-        Stroke::new(1.0, Color32::from_gray(40)),
-        StrokeKind::Outside,
-    );
-    let v = |x: f32, y: f32| at + Vec2::new(x, y);
-    if pick == Pick::Some {
-        p.line_segment([v(-4.0, 0.0), v(4.0, 0.0)], line);
-    } else {
-        p.line_segment([v(-4.0, 0.0), v(-1.0, 3.5)], line);
-        p.line_segment([v(-1.0, 3.5), v(4.5, -3.5)], line);
-    }
 }
 
 /// ノードの塗り(状態の色を暗い背景に混ぜた不透明な色。辺が透けないように)。
@@ -507,11 +481,11 @@ impl GuiApp {
                 if !self.picked.is_empty() {
                     ui.separator();
                     let hint = if self.link.is_some() {
-                        "they are picked in the TUI too: r there runs them"
+                        "they are selected in the TUI too: r there runs them"
                     } else {
-                        "open this window from `fm tui` (press g) to run what you pick"
+                        "open this window from `fm tui` (press g) to run what you select"
                     };
-                    ui.label(format!("{} picked", self.picked.len()))
+                    ui.label(format!("{} selected", self.picked.len()))
                         .on_hover_text(hint);
                     if ui.button("Clear").on_hover_text("Esc").clicked() {
                         self.picked.clear();
@@ -622,9 +596,32 @@ impl GuiApp {
         }
     }
 
-    fn toggle_pick(&mut self, name: &str) {
-        if let Some(n) = tree::find(&self.model.tree, name) {
-            tree::toggle_pick(&self.model.infos, n, &mut self.picked);
+    /// Ctrl+クリック: 今選んでいるものに足すか、選んであれば外す。
+    fn add(&mut self, name: &str) {
+        let nodes = &self.model.tree;
+        let infos = &self.model.infos;
+        if self.picked.is_empty()
+            && let Some(n) = self.selected.as_ref().and_then(|s| tree::find(nodes, s))
+        {
+            self.picked.extend(tree::jobs_under(infos, n));
+        }
+        if let Some(n) = tree::find(nodes, name) {
+            tree::toggle_pick(infos, n, &mut self.picked);
+        }
+        // 詳細に出すのは最後に足したもの。外したときは、残っているもの。
+        self.selected = if self.pick_of(name) == Pick::All {
+            Some(name.to_string())
+        } else {
+            self.picked.first().cloned()
+        };
+    }
+
+    /// 選んだ見た目にするか。複数選んでいれば、その全部。
+    fn is_on(&self, name: &str) -> bool {
+        if self.picked.is_empty() {
+            self.selected.as_deref() == Some(name)
+        } else {
+            self.pick_of(name) == Pick::All
         }
     }
 
@@ -640,12 +637,10 @@ impl GuiApp {
     fn tree_node(&mut self, ui: &mut egui::Ui, n: &fm_engine::tree::TreeNode) {
         let s = self.model.shown_all(n.targets());
         let label = RichText::new(format!("{} {}", mark(s), n.label)).color(color(s));
-        let on = self.selected.as_deref() == Some(n.path.as_str());
+        let on = self.is_on(&n.path);
         if n.children.is_empty() {
-            ui.horizontal(|ui| {
-                let resp = ui.selectable_label(on, label);
-                self.tree_click(ui, &resp, &n.path);
-            });
+            let resp = ui.selectable_label(on, label);
+            self.tree_click(ui, &resp, &n.path);
             return;
         }
         let id = ui.make_persistent_id(&n.path);
@@ -663,13 +658,10 @@ impl GuiApp {
             });
     }
 
-    fn tree_click(&mut self, ui: &mut egui::Ui, resp: &egui::Response, name: &str) {
-        // 印の分の幅は、付いていなくても取っておく(選んだときに一覧の幅が変わらないように)。
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(PICK_R * 2.0 + 2.0), Sense::hover());
-        pick_badge(ui.painter(), r.center(), self.pick_of(name));
+    fn tree_click(&mut self, ui: &egui::Ui, resp: &egui::Response, name: &str) {
         if resp.clicked() {
             if adding(ui) {
-                self.toggle_pick(name);
+                self.add(name);
             } else {
                 self.select(name);
             }
@@ -841,13 +833,25 @@ impl GuiApp {
             self.scene_rect = Rect::from_center_size(bbox.center(), bbox.size().max(least));
         }
         let selected = self.selected.clone();
-        let is_selected = |n: &str| {
-            selected.as_deref().is_some_and(|s| {
-                // 畳んだ箱は、中のジョブを選んだときも光らせる。
-                let folded = || view.nodes.iter().any(|x| x.name == n && x.folded);
-                within(n, s) || (within(s, n) && folded())
+        // 畳んだ箱は、中のジョブを選んだときも光らせる。
+        let folded = |n: &str| view.nodes.iter().any(|x| x.name == n && x.folded);
+        let lit: std::collections::HashSet<&str> = view
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .filter(|n| {
+                if self.picked.is_empty() {
+                    let on = |s: &str| within(n, s) || (within(s, n) && folded(n));
+                    return selected.as_deref().is_some_and(on);
+                }
+                match self.pick_of(n) {
+                    Pick::All => true,
+                    Pick::Some => folded(n),
+                    Pick::None => false,
+                }
             })
-        };
+            .collect();
+        let is_selected = |n: &str| lit.contains(n);
         if std::mem::take(&mut self.reveal) {
             let target = rects
                 .iter()
@@ -884,7 +888,7 @@ impl GuiApp {
             let picked = Stroke::new(3.0, Color32::WHITE);
             for g in &layout.groups {
                 let r = group_rect(g);
-                let on = selected.as_deref() == Some(g.name.as_str());
+                let on = self.is_on(&g.name);
                 painter.rect(
                     r,
                     CornerRadius::same(6),
@@ -904,7 +908,6 @@ impl GuiApp {
                     FontId::proportional(12.0),
                     Color32::from_gray(if on { 255 } else { 165 }),
                 );
-                pick_badge(&painter, r.left_top(), self.pick_of(&g.name));
                 let id = ui.scope_id().with(("group", &g.name));
                 let resp = ui.interact(head, id, Sense::click());
                 if resp.clicked() {
@@ -988,7 +991,7 @@ impl GuiApp {
         self.scene_rect = scene_rect;
         self.look(look);
         if let Some(name) = clicked.take_if(|_| adding(ui)) {
-            self.toggle_pick(&name);
+            self.add(&name);
         }
         // もう一度クリックしたら、選ぶのをやめる。
         if clicked.is_some() {
@@ -1040,7 +1043,6 @@ impl GuiApp {
             FontId::proportional(13.0),
             Color32::WHITE,
         );
-        pick_badge(painter, r.left_top(), self.pick_of(&n.name));
         ui.interact(r, ui.scope_id().with(&n.name), Sense::click())
             .on_hover_text(hint)
     }
@@ -1160,10 +1162,13 @@ impl GuiApp {
                 );
                 painter.rect_filled(bar, CornerRadius::same(3), color(st));
                 let r = ui.interact(bar, ui.scope_id().with(("bar", name)), Sense::click());
-                pick_badge(&painter, bar.left_center(), self.pick_of(name));
+                if self.is_on(name) {
+                    let line = Stroke::new(2.0, Color32::WHITE);
+                    painter.rect_stroke(bar, CornerRadius::same(3), line, StrokeKind::Outside);
+                }
                 if r.clicked() {
                     if adding(ui) {
-                        self.toggle_pick(name);
+                        self.add(name);
                     } else {
                         self.picked.clear();
                         self.selected = Some(name.clone());
@@ -1415,17 +1420,32 @@ mod tests {
         let at = head(&ctx, "common");
         drive(&ctx, &mut app, &click(at));
         assert_eq!(sent(), [select(Some("common"), &[])]);
-        // Ctrl+クリックは、カーソルを動かさずに複数選択に足す。
-        let hold = |m| vec![egui::Event::ModifiersChanged(m)];
-        let mut frames = click(at);
-        frames.insert(0, hold(egui::Modifiers::COMMAND));
-        frames.push(hold(egui::Modifiers::NONE));
-        drive(&ctx, &mut app, &frames);
+        // Ctrl+クリックは、今選んでいるものに足す。
+        let ctrl_click = |at| {
+            let hold = |m| vec![egui::Event::ModifiersChanged(m)];
+            let mut frames = click(at);
+            frames.insert(0, hold(egui::Modifiers::COMMAND));
+            frames.push(hold(egui::Modifiers::NONE));
+            frames
+        };
+        let stats = head(&ctx, "stats");
+        drive(&ctx, &mut app, &ctrl_click(stats));
+        let all = [
+            "common.lib",
+            "common.text",
+            "stats.bin",
+            "stats.deep.x",
+            "stats.main",
+        ];
+        assert_eq!(sent(), [select(Some("stats"), &all)]);
+        assert!(app.is_on("common") && app.is_on("stats.main") && !app.is_on("report"));
+        // もう一度なら外れ、残ったものを選んだままにする。
+        drive(&ctx, &mut app, &ctrl_click(stats));
         assert_eq!(
             sent(),
-            [select(Some("common"), &["common.lib", "common.text"])]
+            [select(Some("common.lib"), &["common.lib", "common.text"])]
         );
-        assert_eq!(app.pick_of("common"), Pick::All);
+        assert!(app.is_on("common") && !app.is_on("stats"));
         // ただのクリックは、それだけを選び直す。
         let at = head(&ctx, "stats");
         drive(&ctx, &mut app, &click(at));
@@ -1434,7 +1454,7 @@ mod tests {
         tui.send(select(Some("report"), &["stats.main"])).unwrap();
         drive(&ctx, &mut app, &[vec![], vec![]]);
         assert_eq!(app.selected.as_deref(), Some("report"));
-        assert_eq!(app.pick_of("stats"), Pick::Some);
+        assert!(app.is_on("stats.main") && !app.is_on("stats") && !app.is_on("report"));
         assert_eq!(sent(), []);
         // 絞って見ている範囲は、TUI のカーソルが外へ出ても変えない。
         app.look(Some(Look::At(Some("stats".into()))));

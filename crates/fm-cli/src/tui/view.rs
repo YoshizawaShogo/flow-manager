@@ -730,11 +730,17 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     row_style(shown)
                 };
-                if app.selected.as_deref() == Some(node.path.as_str()) {
+                // 反転は「操作の対象」。複数選んでいるときのカーソルは、下線で示す。
+                let cursor = app.selected.as_deref() == Some(node.path.as_str());
+                let state = app.pick_state(node);
+                if state == Pick::All || (cursor && app.picked.is_empty()) {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
+                if cursor && !app.picked.is_empty() {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
                 let dim = Style::new().fg(Color::DarkGray);
-                let pick = match app.pick_state(node) {
+                let pick = match state {
                     Pick::All => Span::styled("▣ ", Style::new().fg(Color::Yellow)),
                     Pick::Some => Span::styled("◧ ", Style::new().fg(Color::Yellow)),
                     Pick::None => Span::styled("□ ", dim),
@@ -2038,6 +2044,37 @@ mod tests {
         assert_eq!(fit_tail("tools.synth.effort", 10), "…th.effort");
         assert_eq!(fit_tail("abc", 5), "abc  ");
         assert_eq!(fit_head("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn everything_commands_work_on_is_reversed() {
+        let info = |name: &str, order| TargetInfo {
+            name: name.into(),
+            parent: None,
+            deps: Vec::new(),
+            order,
+            managed: false,
+            has_run: true,
+        };
+        let mut app = App::new(vec![info("aaa", 0), info("bbb", 1), info("ccc", 2)], 0);
+        app.size = (100, 20);
+        app.selected = Some("ccc".into());
+        let look = |app: &App| {
+            let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            t.draw(|f| draw(f, app)).unwrap();
+            let buf = t.backend().buffer();
+            // 名前の最初の文字: 枠・□・字下げ・状態の記号の右。
+            let x = 1 + PICK_W + 4;
+            let y = areas(app).tree.y + 1 + TREE_HEADER;
+            [0, 1, 2].map(|k| {
+                let m = buf[(x, y + k)].modifier;
+                let has = |b| m.contains(b);
+                (has(Modifier::REVERSED), has(Modifier::UNDERLINED))
+            })
+        };
+        assert_eq!(look(&app), [(false, false), (false, false), (true, false)]);
+        app.picked = ["aaa".to_string(), "bbb".to_string()].into();
+        assert_eq!(look(&app), [(true, false), (true, false), (false, true)]);
     }
 
     #[test]
