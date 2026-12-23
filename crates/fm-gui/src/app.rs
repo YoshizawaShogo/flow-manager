@@ -475,6 +475,18 @@ impl GuiApp {
                     ui.label(format!("run {id}"));
                 }
                 ui.label(state);
+                ui.separator();
+                ui.weak("view only").on_hover_text(if self.link.is_some() {
+                    format!(
+                        "{}\nWhat you select here is selected in the TUI too: press r there to run it.",
+                        crate::branches::VIEW_ONLY
+                    )
+                } else {
+                    format!(
+                        "{}\nOpen this window from `fm tui` (press g) to share the selection with it.",
+                        crate::branches::VIEW_ONLY
+                    )
+                });
                 if !self.model.stale.is_empty() {
                     ui.separator();
                     let text = RichText::new("the Flowfile changed: Reload (R) in the TUI");

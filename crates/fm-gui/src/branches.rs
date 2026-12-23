@@ -19,6 +19,10 @@ use fm_engine::Workspace;
 use fm_engine::branch::{self, BranchMeta};
 use fm_engine::merge::{self, Change, ChangeKind, MAIN, Status};
 
+/// なぜここで完結しないのか(押したのに変わらない、と思われる所で伝える)。
+pub const VIEW_ONLY: &str = "This window is view only: it never changes anything. \
+     Runs and merges are all confirmed in one place, the TUI.";
+
 const LANE_H: f32 = 84.0;
 const CARD: Vec2 = Vec2::new(290.0, 64.0);
 
@@ -434,7 +438,8 @@ impl Branches {
                     return None;
                 }
                 ui.horizontal(|ui| {
-                    if big_button(ui, &format!("Merge something into {a}…"), INTO).clicked() {
+                    if big_button(ui, &format!("Choose what to merge into {a}…"), INTO).clicked()
+                    {
                         self.step = Step::What(a.clone());
                     }
                     ui.label(format!(
@@ -454,8 +459,14 @@ impl Branches {
             Step::Asked(a, b) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("Confirm it in the TUI to merge {b} into {a}."));
+                    ui.label(
+                        RichText::new(format!(
+                            "Now answer in the TUI: it asks whether to merge {b} into {a}."
+                        ))
+                        .size(15.0),
+                    );
                 });
+                ui.weak(VIEW_ONLY);
             }
             Step::Done { into, from, result } => {
                 match result {
@@ -514,7 +525,7 @@ impl Branches {
         }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(linked, |ui| {
-                let text = format!("Merge {b} into {a}… (confirm in the TUI)");
+                let text = format!("Send to the TUI: merge {b} into {a}");
                 if big_button(ui, &text, INTO).clicked() {
                     ask = Some(Ask {
                         into: a.into(),
@@ -527,7 +538,8 @@ impl Branches {
             }
         });
         if !linked {
-            ui.label("This window only shows things. To merge, open it from `fm tui` (press g).");
+            ui.label(VIEW_ONLY);
+            ui.label("To merge, open this window from `fm tui` (press g), or use the TUI itself.");
         }
         ui.add_space(6.0);
         ui.label(format!("What changes in {a}:"));
