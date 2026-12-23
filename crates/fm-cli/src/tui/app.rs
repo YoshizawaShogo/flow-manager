@@ -440,14 +440,73 @@ impl App {
         };
         tree::toggle_pick(&self.infos, node, &mut self.picked);
         self.say_picked();
+        if self.picked.is_empty() {
+            self.look_at(path.to_string());
+        } else {
+            self.look_at_last_pick();
+        }
+    }
+
+    /// 複数選んでいるとき、右ペインに出すのは一覧で一番下のもの。
+    fn look_at_last_pick(&mut self) {
+        let rows = self.rows();
+        let last = rows
+            .iter()
+            .rev()
+            .find(|(_, n)| self.pick_state(n) != Pick::None);
+        if let Some(path) = last.map(|(_, n)| n.path.clone()) {
+            self.look_at(path);
+        }
+    }
+
+    /// 右ペインに出すものを変える(複数選択には触らない)。
+    fn look_at(&mut self, path: String) {
+        if self.selected.as_ref() != Some(&path) {
+            self.selected = Some(path);
+            self.log_scroll = 0;
+            self.page_scroll = 0;
+            self.reset_params_view();
+        }
+    }
+
+    /// Shift+↑↓: 選んでいる範囲を、上か下へ 1 つ広げる。
+    fn extend_picks(&mut self, down: bool) {
+        // 開いているグループの行は、中のジョブがそれぞれの行にあるので数えない。
+        let rows: Vec<(String, Vec<String>)> = self
+            .rows()
+            .iter()
+            .filter(|(_, n)| n.children.is_empty() || !self.expanded(n))
+            .map(|(_, n)| (n.path.clone(), self.jobs_under(n)))
+            .collect();
+        if self.picked.is_empty()
+            && let Some(n) = self
+                .selected
+                .as_ref()
+                .and_then(|s| tree::find(&self.nodes, s))
+        {
+            self.picked.extend(self.jobs_under(n));
+        }
+        let on = |(_, jobs): &(String, Vec<String>)| jobs.iter().any(|j| self.picked.contains(j));
+        let next = if down {
+            rows.iter().rposition(on).map(|k| k + 1)
+        } else {
+            rows.iter().position(on).and_then(|k| k.checked_sub(1))
+        };
+        if let Some((_, jobs)) = next.and_then(|k| rows.get(k)) {
+            self.picked.extend(jobs.iter().cloned());
+        }
+        self.say_picked();
+        self.look_at_last_pick();
+        if down {
+            self.ensure_visible();
+        }
     }
 
     /// ほかのジョブを選び直したら、複数選択はやめる(見ているものと、操作の対象が食い違わないように)。
-    /// キーでの移動では外さない(移動しながら Space で足すため)。
     fn unpick(&mut self) {
         if !self.picked.is_empty() {
             self.picked.clear();
-            self.message = Some("picks cleared (Ctrl+click or □ adds one)".into());
+            self.message = Some("picks cleared (□, Ctrl+click or Shift+↑↓ picks several)".into());
         }
     }
 
@@ -677,6 +736,7 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) {
+        self.unpick();
         let rows: Vec<String> = self.rows().iter().map(|(_, n)| n.path.clone()).collect();
         if rows.is_empty() {
             return;
@@ -870,19 +930,20 @@ impl App {
             return;
         }
         if let Some(s) = self.from_gui.take() {
-            if let Some(name) = s.current.filter(|n| self.selected.as_ref() != Some(n))
+            let known = |n: &String| self.infos.iter().any(|i| &i.name == n);
+            let picked = s.picked.into_iter().filter(known).collect();
+            if self.picked != picked {
+                self.picked = picked;
+                self.say_picked();
+            }
+            let to = tree::last_picked(&self.nodes, &self.picked).or(s.current);
+            if let Some(name) = to.filter(|n| self.selected.as_ref() != Some(n))
                 && tree::find(&self.nodes, &name).is_some()
             {
                 // 見ているタブと、キーの行き先は変えない。
                 let focus = self.focus;
                 self.jump_to(&name);
                 self.focus = focus;
-            }
-            let known = |n: &String| self.infos.iter().any(|i| &i.name == n);
-            let picked = s.picked.into_iter().filter(known).collect();
-            if self.picked != picked {
-                self.picked = picked;
-                self.say_picked();
             }
             self.shared = Some(self.selection());
         }
@@ -1275,6 +1336,9 @@ impl App {
                 }
             }
             _ if self.focus == Focus::Notices => self.notice_key(k),
+            KeyCode::Up | KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.extend_picks(k.code == KeyCode::Down);
+            }
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-10),
@@ -1284,12 +1348,6 @@ impl App {
             KeyCode::Left => self.set_fold(false),
             KeyCode::Right => self.set_fold(true),
             KeyCode::Enter => self.toggle_fold(),
-            KeyCode::Char(' ') => {
-                if let Some(s) = self.selected.clone() {
-                    self.toggle_pick(&s);
-                    self.move_selection(1);
-                }
-            }
             KeyCode::Esc if !self.picked.is_empty() => {
                 self.picked.clear();
                 self.message = Some("nothing picked: commands work on the current row".into());
@@ -1362,7 +1420,9 @@ impl App {
             self.folds.insert(path, open);
         } else if !open && let Some((parent, _)) = sel.rsplit_once('.') {
             // 子で ← を押したら親へ。
-            self.selected = Some(parent.to_string());
+            let parent = parent.to_string();
+            self.unpick();
+            self.look_at(parent);
             self.ensure_visible();
         }
     }
@@ -1433,10 +1493,14 @@ impl App {
 
     fn planned(&mut self, c: Confirm) {
         if c.will_run == 0 {
-            self.message = Some(format!(
-                "everything is up to date ({} target(s)); F to force a rerun",
-                c.up_to_date
-            ));
+            // 何を確かめた結果なのかが分かるように、頼んだものの名前を出す。
+            let what = match &c.request.targets[..] {
+                [] => "everything".to_string(),
+                [a] => a.clone(),
+                [a, b] => format!("{a}, {b}"),
+                [a, rest @ ..] => format!("{a} and {} more", rest.len()),
+            };
+            self.message = Some(format!("{what}: already up to date; F to rerun anyway"));
         } else {
             self.confirm = Some(c);
         }
@@ -1944,7 +2008,7 @@ impl App {
                         .map(|(d, n)| (*d, n.path.clone(), !n.children.is_empty()))
                         .collect();
                     if let Some((_, path, group)) = rows.get(row).cloned() {
-                        // 左端の □ か Ctrl+クリックなら、選ぶか外すだけ(見ているジョブは変えない)。
+                        // 左端の □ か Ctrl+クリックなら、足すか外す。
                         if x < a.tree.x + 1 + view::PICK_W
                             || m.modifiers.contains(KeyModifiers::CONTROL)
                         {
@@ -2901,26 +2965,26 @@ mod tests {
         assert_eq!(sent(), [select("rtl.a", &[])]);
         // 畳んだグループの中でも、開いてそこへ移る。送り返しはしない。
         a.folds.insert("cpu".into(), false);
-        a.update(AppEvent::Gui(select("cpu.alu", &["rtl.a", "rtl.b"])));
+        a.update(AppEvent::Gui(select("cpu.alu", &[])));
         assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
         assert!(a.rows().iter().any(|(_, n)| n.path == "cpu.alu"));
+        // 複数なら全部が対象になり、右に出すのは一覧で一番下のもの。
+        a.update(AppEvent::Gui(select("rtl.b", &["rtl.a", "rtl.b"])));
+        assert_eq!(a.selected.as_deref(), Some("rtl.b"));
         assert_eq!(a.acting_on(), ["rtl"]);
         assert_eq!(sent(), []);
         // こちらで動かしたら、GUI に送る。
         a.update(key(KeyCode::Esc));
-        assert_eq!(sent(), [select("cpu.alu", &[])]);
+        assert_eq!(sent(), [select("rtl.b", &[])]);
         // ここにないジョブは無視する。
         a.update(AppEvent::Gui(select("gone", &["gone"])));
-        assert_eq!(
-            (a.selected.as_deref(), a.picked.len()),
-            (Some("cpu.alu"), 0)
-        );
+        assert_eq!((a.selected.as_deref(), a.picked.len()), (Some("rtl.b"), 0));
         a.update(AppEvent::GuiClosed);
         assert!(a.gui.is_none());
     }
 
     #[test]
-    fn clicking_a_job_drops_the_picks_but_moving_by_key_does_not() {
+    fn clicking_a_job_drops_the_picks_but_changing_tabs_does_not() {
         let mut a = app();
         let tree = view::areas(&a).tree;
         let first = tree.y + 1 + view::TREE_HEADER;
@@ -2938,7 +3002,6 @@ mod tests {
         };
         let (a1, b1) = (row(&a, "rtl.a"), row(&a, "rtl.b"));
         click(&mut a, tree.x + 1, a1);
-        a.update(key(KeyCode::Down));
         // タブを変えても、選んだものは残る。
         a.update(key(KeyCode::Char('d')));
         assert_eq!(a.acting_on(), ["rtl.a"]);
@@ -3236,10 +3299,11 @@ mod tests {
             })]
         };
         a.selected = Some("rtl.b".into());
-        // □ のクリックと Ctrl+クリックで 2 つ選ぶ。見ているジョブは変わらない。
+        // □ のクリックと Ctrl+クリックで 2 つ選ぶ。右に出すのは、一覧で一番下のもの。
         click(&mut a, "rtl.a", 1, KeyModifiers::NONE);
+        assert_eq!(a.selected.as_deref(), Some("rtl.a"));
         click(&mut a, "cpu.alu", 12, KeyModifiers::CONTROL);
-        assert_eq!(a.selected.as_deref(), Some("rtl.b"));
+        assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
         assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["rtl.a", "cpu"]));
         assert_eq!(
             a.update(key(KeyCode::Char('C'))),
@@ -3256,14 +3320,22 @@ mod tests {
         assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["rtl", "cpu"]));
         click(&mut a, "rtl", 1, KeyModifiers::NONE);
         assert_eq!(state(&a, "rtl"), Pick::None);
-        // Esc で全部外れて、今の行に戻る。
+        // Esc で、見ていたものだけに戻る。
         a.update(key(KeyCode::Esc));
-        assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["rtl.b"]));
-        // Space で選んで、次の行へ進む。
-        a.selected = Some("rtl.a".into());
-        a.update(key(KeyCode::Char(' ')));
-        a.update(key(KeyCode::Char(' ')));
-        assert_eq!(a.acting_on(), ["rtl"]);
+        assert_eq!(a.update(key(KeyCode::Char('r'))), plan(&["cpu.alu"]));
+        // Shift+↑↓ で広げる。開いているグループの行は飛ばす。
+        let shift = |c| AppEvent::Term(TermEvent::Key(KeyEvent::new(c, KeyModifiers::SHIFT)));
+        a.selected = Some("rtl.b".into());
+        a.update(shift(KeyCode::Down));
+        assert_eq!(a.selected.as_deref(), Some("cpu.alu"));
+        assert_eq!(a.acting_on(), ["rtl.b", "cpu"]);
+        a.update(shift(KeyCode::Up));
+        a.update(shift(KeyCode::Up));
+        assert_eq!(a.acting_on(), ["rtl", "cpu"]);
+        // ただの ↑↓ は、クリックと同じく 1 つを選び直す。
+        a.update(key(KeyCode::Up));
+        assert!(a.picked.is_empty());
+        assert_eq!(a.acting_on().len(), 1);
     }
 
     #[test]

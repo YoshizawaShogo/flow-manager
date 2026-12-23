@@ -446,8 +446,8 @@ pub(super) fn help_lines() -> Vec<Line<'static>> {
         head("Moving around"),
         key("↑ ↓  j k", "select a job"),
         key(
-            "Space  □",
-            "pick several jobs or groups; commands then work on all of them",
+            "Shift+↑ ↓  □",
+            "pick several (or Ctrl+click); commands then work on all of them",
         ),
         key("Esc", "clear what is picked"),
         key("← → Enter", "fold / unfold a group"),
@@ -730,14 +730,11 @@ fn draw_tree(f: &mut Frame<'_>, app: &App, area: Rect) {
                 } else {
                     row_style(shown)
                 };
-                // 反転は「操作の対象」。複数選んでいるときのカーソルは、下線で示す。
+                // 反転は「操作の対象」。印はこれだけにする。
                 let cursor = app.selected.as_deref() == Some(node.path.as_str());
                 let state = app.pick_state(node);
                 if state == Pick::All || (cursor && app.picked.is_empty()) {
                     style = style.add_modifier(Modifier::REVERSED);
-                }
-                if cursor && !app.picked.is_empty() {
-                    style = style.add_modifier(Modifier::UNDERLINED);
                 }
                 let dim = Style::new().fg(Color::DarkGray);
                 let pick = match state {
@@ -2066,15 +2063,11 @@ mod tests {
             // 名前の最初の文字: 枠・□・字下げ・状態の記号の右。
             let x = 1 + PICK_W + 4;
             let y = areas(app).tree.y + 1 + TREE_HEADER;
-            [0, 1, 2].map(|k| {
-                let m = buf[(x, y + k)].modifier;
-                let has = |b| m.contains(b);
-                (has(Modifier::REVERSED), has(Modifier::UNDERLINED))
-            })
+            [0, 1, 2].map(|k| buf[(x, y + k)].modifier.contains(Modifier::REVERSED))
         };
-        assert_eq!(look(&app), [(false, false), (false, false), (true, false)]);
+        assert_eq!(look(&app), [false, false, true]);
         app.picked = ["aaa".to_string(), "bbb".to_string()].into();
-        assert_eq!(look(&app), [(true, false), (true, false), (false, true)]);
+        assert_eq!(look(&app), [true, true, false]);
     }
 
     #[test]

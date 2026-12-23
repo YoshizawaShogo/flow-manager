@@ -88,6 +88,15 @@ pub fn toggle_pick(infos: &[TargetInfo], node: &TreeNode, picked: &mut BTreeSet<
     }
 }
 
+/// 選ばれているジョブのうち、一覧で一番下のもの。複数選んでいるとき、中身を見せるのはこれ。
+pub fn last_picked(nodes: &[TreeNode], picked: &BTreeSet<String>) -> Option<String> {
+    let mut all = nodes
+        .iter()
+        .rev()
+        .flat_map(|n| n.targets().into_iter().rev());
+    all.find(|t| picked.contains(*t)).map(String::from)
+}
+
 /// 名前から節を探す。
 pub fn find<'a>(nodes: &'a [TreeNode], path: &str) -> Option<&'a TreeNode> {
     nodes.iter().find_map(|n| {

@@ -608,12 +608,8 @@ impl GuiApp {
         if let Some(n) = tree::find(nodes, name) {
             tree::toggle_pick(infos, n, &mut self.picked);
         }
-        // 詳細に出すのは最後に足したもの。外したときは、残っているもの。
-        self.selected = if self.pick_of(name) == Pick::All {
-            Some(name.to_string())
-        } else {
-            self.picked.first().cloned()
-        };
+        // 詳細に出すのは、一覧で一番下のもの(TUI と同じ決まり)。
+        self.selected = tree::last_picked(nodes, &self.picked);
     }
 
     /// 選んだ見た目にするか。複数選んでいれば、その全部。
@@ -1437,7 +1433,7 @@ mod tests {
             "stats.deep.x",
             "stats.main",
         ];
-        assert_eq!(sent(), [select(Some("stats"), &all)]);
+        assert_eq!(sent(), [select(Some("stats.deep.x"), &all)]);
         assert!(app.is_on("common") && app.is_on("stats.main") && !app.is_on("report"));
         // もう一度なら外れ、残ったものを選んだままにする。
         drive(&ctx, &mut app, &ctrl_click(stats));
