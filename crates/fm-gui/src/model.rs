@@ -1,7 +1,9 @@
 //! GUI が表示するデータ。実行中なら セッション(`.fm/run-<uid>.sock`)からのイベント、そうでなければ
 //! 中間表現と最新の実行履歴から作る。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -78,20 +80,38 @@ pub struct Model {
     pub live: bool,
     pub finished: Option<bool>,
     pub messages: Vec<(String, String)>,
+    /// ブランチなら、そこで動かせるジョブ。ほかは本体から引き継いだ結果に固定されている。
+    scope: Option<BTreeSet<String>>,
+    /// 手放したら、裏のスレッドを止める(ブランチを移るたびに増え続けないように)。
+    alive: Arc<AtomicBool>,
     feed: Receiver<Feed>,
     reread: Sender<()>,
 }
 
+impl Drop for Model {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Model {
+    /// ブランチの範囲外で、動かないジョブか。
+    pub fn is_fixed(&self, name: &str) -> bool {
+        let fixed = |s| fm_engine::branch::is_fixed(s, &self.infos, name);
+        self.scope.as_ref().is_some_and(fixed)
+    }
+
     pub fn new(ws: Workspace, ctx: &eframe::egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let (reread, asked) = mpsc::channel();
         watch(ws.clone(), tx.clone(), asked, ctx.clone());
         let ctx = ctx.clone();
         let ws2 = ws.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let going = Arc::clone(&alive);
         // 接続係: 動いているセッションがあればつなぎ、イベントを流す。終わったら待ち直す。
         std::thread::spawn(move || {
-            loop {
+            while going.load(Ordering::SeqCst) {
                 if let Some(mut stream) = session::connect(&ws2)
                     && session::send(&mut stream, &session::Request::Subscribe).is_ok()
                 {
@@ -133,6 +153,8 @@ impl Model {
             live: false,
             finished: None,
             messages: Vec::new(),
+            scope: None,
+            alive,
             feed: rx,
             reread,
         };
@@ -147,6 +169,7 @@ impl Model {
 
     /// 中間表現と実行履歴から読み直す。
     pub fn reload(&mut self) {
+        self.scope = fm_engine::branch::current(&self.ws).map(|b| b.targets);
         if let Ok(Some(g)) = fm_engine::load_graph(&self.ws) {
             self.set_infos(g.targets.iter().map(TargetInfo::from_target).collect());
         }

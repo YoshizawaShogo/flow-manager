@@ -19,6 +19,7 @@ fn main() -> ExitCode {
     let mut dir = std::env::current_dir().unwrap_or_default();
     let mut variant = None;
     let mut linked = false;
+    let mut show = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -32,6 +33,8 @@ fn main() -> ExitCode {
             "--variant" => variant = args.next(),
             // TUI が開くときに付ける: 標準入出力で TUI とやり取りする。
             "--linked" => linked = true,
+            // 最初に見せるブランチ(か main)。
+            "--show" => show = args.next(),
             "-h" | "--help" => {
                 println!("usage: fm-gui [-C DIR] [--variant NAME] | --version | --license");
                 return ExitCode::SUCCESS;
@@ -75,7 +78,7 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "fm",
         options,
-        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(&cc.egui_ctx, ws, linked)))),
+        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(&cc.egui_ctx, ws, linked, show)))),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

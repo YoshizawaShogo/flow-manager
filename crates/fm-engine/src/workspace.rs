@@ -66,13 +66,38 @@ impl Workspace {
         self.state_dir().join("runs")
     }
 
+    /// ブランチを外(`<本体>/.fm/branches/<名前>`)から見ているなら、中に入ったときのパス(本体と同じ)。
+    fn seen_from_inside(&self) -> Workspace {
+        let mut root = self.root.as_path();
+        if let Some(main) = root
+            .parent()
+            .filter(|p| p.ends_with(".fm/branches"))
+            .and_then(|p| p.parent()?.parent())
+        {
+            root = main;
+        }
+        // ブランチの中から見た本体。
+        if root.ends_with(".fm/main")
+            && let Some(r) = root.parent().and_then(Path::parent)
+        {
+            root = r;
+        }
+        Workspace {
+            root: root.to_path_buf(),
+            variant: self.variant.clone(),
+        }
+    }
+
     /// 実行中の fm run への接続口。セッションは起動した人の権限でジョブを動かすので、利用者ごとに分ける。
     /// Unix ドメインソケットのパス長の上限(約 108 バイト)を超える場合は、自分だけが使える場所
     /// (`who::private_dir`)に、ワークディレクトリごとの名前で置く。
     pub fn socket_path(&self) -> PathBuf {
         let me = rustix::process::getuid().as_raw();
-        let preferred = self.state_dir().join(format!("run-{me}.sock"));
-        if preferred.as_os_str().len() < 100 {
+        let name = format!("run-{me}.sock");
+        let preferred = self.state_dir().join(&name);
+        // 中から見ても外から見ても同じ場所になるように、中から見たパスで決める。
+        let inside = self.seen_from_inside().state_dir();
+        if inside.join(&name).as_os_str().len() < 100 {
             return preferred;
         }
         // 安全な場所がなければ、長いままのパスを返す(接続口を作れず、理由つきで失敗する)。
@@ -80,7 +105,7 @@ impl Workspace {
             return preferred;
         };
         // ブランチの中は本体と同じパスに見えるので、ブランチの名前も混ぜる。
-        let mut key = self.state_dir().as_os_str().as_encoded_bytes().to_vec();
+        let mut key = inside.as_os_str().as_encoded_bytes().to_vec();
         if let Some(b) = crate::branch::current(self) {
             key.extend_from_slice(format!("\0branch {}", b.name).as_bytes());
         }
@@ -229,6 +254,28 @@ pub fn stale_reasons(ws: &Workspace, graph: &Graph) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_has_one_socket_from_inside_and_outside() {
+        let at = |root: String| Workspace {
+            root: root.into(),
+            variant: None,
+        };
+        let name = |w: &Workspace| w.socket_path().file_name().unwrap().to_owned();
+        for main in ["/p/x".to_string(), format!("/{}", "long/".repeat(30))] {
+            let main = main.trim_end_matches('/').to_string();
+            let inside = at(main.clone());
+            for seen in [
+                format!("{main}/.fm/branches/dev"),
+                format!("{main}/.fm/main/.fm/branches/dev"),
+                format!("{main}/.fm/main"),
+            ] {
+                let outside = at(seen);
+                assert_eq!(outside.seen_from_inside().root, inside.root);
+                assert_eq!(name(&outside), name(&inside));
+            }
+        }
+    }
 
     #[test]
     fn finds_compiles_and_detects_staleness() {

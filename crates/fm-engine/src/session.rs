@@ -454,11 +454,24 @@ fn client(stream: UnixStream, shared: &Arc<Shared>) {
 
 /// 動いているセッションに接続する。なければ `None`。ほかの人が用意した偽の接続口には、何も送らない。
 pub fn connect(ws: &Workspace) -> Option<UnixStream> {
-    UnixStream::connect(ws.socket_path()).ok().filter(is_me)
+    let path = ws.socket_path();
+    let stream = if path.as_os_str().len() < 108 {
+        UnixStream::connect(&path).ok()?
+    } else {
+        // ブランチを外から見ると、接続口のパスが上限を超えることがある。フォルダを開いて、短いパスでつなぐ。
+        use std::os::fd::AsRawFd as _;
+        let dir = std::fs::File::open(path.parent()?).ok()?;
+        let name = path.file_name()?;
+        let short = Path::new("/proc/self/fd")
+            .join(dir.as_raw_fd().to_string())
+            .join(name);
+        UnixStream::connect(short).ok()?
+    };
+    is_me(&stream).then_some(stream)
 }
 
 /// 本人だけがつなげる接続口を作る。権限を絞るまでの一瞬につながれても、`is_me` で断る。
-fn listen(path: &Path) -> std::io::Result<UnixListener> {
+pub fn listen(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt as _;
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -466,7 +479,7 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
 }
 
 /// つながった相手のプロセスが、自分のものか(OS が教える UID で確かめる)。
-fn is_me(stream: &UnixStream) -> bool {
+pub fn is_me(stream: &UnixStream) -> bool {
     rustix::net::sockopt::socket_peercred(stream).is_ok_and(|c| c.uid == rustix::process::getuid())
 }
 

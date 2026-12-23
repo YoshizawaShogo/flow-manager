@@ -63,6 +63,21 @@ impl BranchMeta {
     }
 }
 
+/// `scope`(ブランチの範囲)の外で、動かないジョブか。作られた子は、親と同じ。
+pub fn is_fixed(scope: &BTreeSet<String>, infos: &[crate::TargetInfo], name: &str) -> bool {
+    let mut n = name;
+    loop {
+        if scope.contains(n) {
+            return false;
+        }
+        let up = infos.iter().find(|i| i.name == n);
+        match up.and_then(|i| i.parent.as_deref()) {
+            Some(p) => n = p,
+            None => return true,
+        }
+    }
+}
+
 /// ブランチの中では、スコープとその上流(スコープが入力に使うものを作るターゲット)だけを見せる。
 /// 下流や関係のないターゲットは隠す(意図せず実行しないように)。上流は動かさず、今の結果を使う。
 pub fn restrict(ws: &Workspace, graph: &mut Graph) {

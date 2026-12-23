@@ -728,20 +728,8 @@ impl App {
 
     /// ブランチの範囲外で、動かないジョブか(作られた子は、親と同じ)。
     pub fn is_fixed(&self, name: &str) -> bool {
-        let Some(scope) = &self.scope else {
-            return false;
-        };
-        let mut n = name;
-        loop {
-            if scope.contains(n) {
-                return false;
-            }
-            let up = self.infos.iter().find(|i| i.name == n);
-            match up.and_then(|i| i.parent.as_deref()) {
-                Some(p) => n = p,
-                None => return true,
-            }
-        }
+        let fixed = |s| fm_engine::branch::is_fixed(s, &self.infos, name);
+        self.scope.as_ref().is_some_and(fixed)
     }
 
     /// 選んだものが全部、ブランチの範囲外か。そうなら、効かないことと理由を知らせる。
@@ -1016,7 +1004,8 @@ impl App {
             }
             E::GuiOpened(to) => {
                 self.gui = Some(to);
-                self.shared = None;
+                self.gui_open = true;
+                self.show_in_gui();
                 self.message
                     .set("opened the GUI: what you select there is selected here".into());
             }
@@ -1131,8 +1120,33 @@ impl App {
                     self.ask_copy(from);
                 }
             }
-            Link::Merged { .. } | Link::Raise => {}
+            Link::Open { branch } => {
+                if self.confirm.is_some() || self.merge.is_some() || self.copy.is_some() {
+                    self.message
+                        .set("answer this first, then ask again from the GUI".into());
+                } else if branch == self.here() {
+                    self.show_in_gui();
+                } else {
+                    fx.push(Effect::SwitchBranch(branch));
+                }
+            }
+            // TUI から GUI へのもの、TUI どうしのもの。
+            Link::Merged { .. }
+            | Link::Raise
+            | Link::Show { .. }
+            | Link::OpenGui { .. }
+            | Link::GuiOpened
+            | Link::GuiClosed
+            | Link::Problem(_) => {}
         }
+    }
+
+    /// GUI の図を、今開いているブランチと選択に合わせる。
+    pub fn show_in_gui(&mut self) {
+        self.tell_gui(Link::Show {
+            branch: self.here().to_string(),
+        });
+        self.shared = None;
     }
 
     fn tell_gui(&self, m: Link) {
@@ -3751,8 +3765,14 @@ mod tests {
         a.selected = Some("rtl.a".into());
         let rx = linked(&mut a);
         let sent = || rx.try_iter().collect::<Vec<_>>();
-        // 開いたときは、こちらの選択を GUI に映す。
-        assert_eq!(sent(), [select("rtl.a", &[])]);
+        // 開いたときは、開いているブランチと選択を GUI に映す。
+        let show = |b: &str| Link::Show { branch: b.into() };
+        assert_eq!(sent(), [show("main"), select("rtl.a", &[])]);
+        // GUI で別のブランチを選んだら、そこへ移る。
+        let open = |b: &str| AppEvent::Gui(Link::Open { branch: b.into() });
+        assert_eq!(a.update(open("dev")), [Effect::SwitchBranch("dev".into())]);
+        a.update(open("main"));
+        assert_eq!(sent(), [show("main"), select("rtl.a", &[])]);
         // 畳んだグループの中でも、開いてそこへ移る。送り返しはしない。
         a.folds.insert("cpu".into(), false);
         a.update(AppEvent::Gui(select("cpu.alu", &[])));

@@ -10,7 +10,7 @@ use fm_engine::JobStatus;
 use fm_engine::link::{Message, Selection};
 use fm_engine::tree::{self, Pick};
 
-use crate::branches::{Ask, Branches};
+use crate::branches::{Ask, Branches, main_of};
 use crate::link::Link;
 use crate::model::{Model, Shown};
 use crate::view::{self, Folds, Node, View, within};
@@ -31,6 +31,8 @@ enum Tab {
 pub struct GuiApp {
     model: Model,
     branches: Branches,
+    ctx: egui::Context,
+    main: fm_engine::Workspace,
     tab: Tab,
     selected: Option<String>,
     /// 複数選択したジョブ(Ctrl+クリック)。TUI の □ と同じもの。
@@ -55,9 +57,16 @@ pub struct GuiApp {
 }
 
 impl GuiApp {
-    pub fn new(ctx: &egui::Context, ws: fm_engine::Workspace, linked: bool) -> Self {
-        Self {
+    pub fn new(
+        ctx: &egui::Context,
+        ws: fm_engine::Workspace,
+        linked: bool,
+        show: Option<String>,
+    ) -> Self {
+        let mut app = Self {
             branches: Branches::new(&ws),
+            ctx: ctx.clone(),
+            main: main_of(&ws),
             model: Model::new(ws, ctx),
             tab: match std::env::var("FM_GUI_TAB").as_deref() {
                 Ok("timeline") => Tab::Timeline,
@@ -76,7 +85,11 @@ impl GuiApp {
             view_of: None,
             keep_at: None,
             reveal: false,
+        };
+        if let Some(b) = show {
+            app.show(&b);
         }
+        app
     }
 }
 
@@ -452,8 +465,20 @@ impl GuiApp {
         }
 
         egui::Panel::top("toolbar").show(ui, |ui| {
-            title_bar(ui, &format!("fm — {}", self.model.ws.root.display()));
+            title_bar(ui, &format!("fm — {}", self.main.root.display()));
             ui.horizontal(|ui| {
+                // 図がどのブランチのものかを、いつも書いておく。
+                if self.branches.any() {
+                    let here = self.branches.here.clone();
+                    let other = here != fm_engine::merge::MAIN;
+                    let c = if other { Color32::from_rgb(253, 216, 53) } else { Color32::LIGHT_GRAY };
+                    let label = RichText::new(format!("Branch: {here}")).color(c).strong();
+                    let hint = "what this window shows; click to choose another";
+                    if ui.link(label).on_hover_text(hint).clicked() {
+                        self.tab = Tab::Branches;
+                    }
+                    ui.separator();
+                }
                 ui.selectable_value(&mut self.tab, Tab::Graph, "Graph");
                 ui.selectable_value(&mut self.tab, Tab::Timeline, "Timeline");
                 ui.selectable_value(&mut self.tab, Tab::Branches, "Branches");
@@ -543,22 +568,50 @@ impl GuiApp {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Graph => self.graph(ui),
             Tab::Timeline => self.timeline(ui),
-            Tab::Branches => {
-                if let Some(a) = self.branches.show(ui, self.link.is_some())
-                    && let Some(link) = &self.link
-                {
+            Tab::Branches => match (self.branches.show(ui, self.link.is_some()), &self.link) {
+                (Some(Ask::Open { branch }), None) => {
+                    self.show(&branch);
+                    self.tab = Tab::Graph;
+                }
+                (Some(a), Some(link)) => {
+                    if matches!(a, Ask::Open { .. }) {
+                        self.tab = Tab::Graph;
+                    }
                     link.send(match a {
                         Ask::Merge { into, from } => Message::Merge { into, from },
                         Ask::Copy { from } => Message::Copy { from },
                         Ask::Rename { from } => Message::Rename { from },
+                        Ask::Open { branch } => Message::Open { branch },
                     });
                 }
-            }
+                _ => {}
+            },
         });
     }
 }
 
 impl GuiApp {
+    /// 図などを、別のブランチ(か本体)のものに替える。
+    fn show(&mut self, branch: &str) {
+        if self.branches.here == branch {
+            return;
+        }
+        let at = fm_engine::merge::place(&self.main, branch);
+        self.model = Model::new(at, &self.ctx);
+        self.branches.here = branch.to_string();
+        // ジョブが違うので、前のブランチでの選択や見せ方は持ち越さない。
+        self.selected = None;
+        self.picked.clear();
+        self.folds = Folds::default();
+        self.view_of = None;
+        self.keep_at = None;
+        self.fit = true;
+        if let Some(link) = &mut self.link {
+            // 空にした選択を、TUI に送り返さない(続けて TUI の選択が届く)。
+            link.shared = Selection::default();
+        }
+    }
+
     /// TUI から届いたものを反映する。
     fn hear(&mut self, ctx: &egui::Context) {
         // 窓に戻ってきたら読み直す(ほかの窓で入力ファイルを直したかもしれない)。
@@ -591,7 +644,9 @@ impl GuiApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                Message::Merge { .. } | Message::Copy { .. } | Message::Rename { .. } => {}
+                Message::Show { branch } => self.show(&branch),
+                // GUI から送るもの、TUI どうしのもの。
+                _ => {}
             }
         }
         if !open {
@@ -648,7 +703,13 @@ impl GuiApp {
 
     fn tree_node(&mut self, ui: &mut egui::Ui, n: &fm_engine::tree::TreeNode) {
         let s = self.model.shown_all(n.targets());
-        let label = RichText::new(format!("{} {}", mark(s), n.label)).color(color(s));
+        let fixed = n.targets().iter().all(|t| self.model.is_fixed(t));
+        let c = if fixed {
+            Color32::from_gray(130)
+        } else {
+            color(s)
+        };
+        let label = RichText::new(format!("{} {}", mark(s), n.label)).color(c);
         let on = self.is_on(&n.path);
         if n.children.is_empty() {
             let resp = ui.selectable_label(on, label);
@@ -1016,12 +1077,20 @@ impl GuiApp {
     fn node(&self, ui: &egui::Ui, n: &Node, r: Rect, selected: bool) -> egui::Response {
         let painter = ui.painter();
         let s = self.model.shown_all(n.jobs.iter().map(String::as_str));
+        // ブランチの範囲外で動かないものは、灰色にして見分けられるようにする。
+        let fixed = n.jobs.iter().all(|j| self.model.is_fixed(j));
+        let (back, edge, ink) = if fixed {
+            let g = Color32::from_gray;
+            (g(38), g(95), g(150))
+        } else {
+            (fill(s), color(s), Color32::WHITE)
+        };
         let paper = |r: Rect| {
             painter.rect(
                 r,
                 CornerRadius::same(5),
-                fill(s),
-                Stroke::new(1.5, color(s)),
+                back,
+                Stroke::new(1.5, edge),
                 StrokeKind::Inside,
             );
         };
@@ -1048,12 +1117,16 @@ impl GuiApp {
                 hint.push_str(&format!("\n{w}"));
             }
         }
+        if fixed {
+            text.push_str("  · fixed");
+            hint.push_str(&format!("\n{}", fm_engine::FIXED));
+        }
         painter.with_clip_rect(r.intersect(ui.clip_rect())).text(
             r.center() - Vec2::new(if n.folded { 20.0 } else { 0.0 }, 0.0),
             Align2::CENTER_CENTER,
             text,
             FontId::proportional(13.0),
-            Color32::WHITE,
+            ink,
         );
         ui.interact(r, ui.scope_id().with(&n.name), Sense::click())
             .on_hover_text(hint)
@@ -1319,7 +1392,7 @@ mod tests {
         std::fs::write(dir.path().join("Flowfile"), "").unwrap();
         let ws = fm_engine::Workspace::find(dir.path(), None).unwrap();
         let ctx = egui::Context::default();
-        let mut app = GuiApp::new(&ctx, ws, false);
+        let mut app = GuiApp::new(&ctx, ws, false, None);
         app.model.tree = tree::build(&tree::display_order(&infos));
         app.model.infos = infos;
         app.model.generation += 1;
@@ -1491,6 +1564,44 @@ mod tests {
         drop(tui);
         drive(&ctx, &mut app, &[vec![], vec![]]);
         assert!(app.link.is_none());
+    }
+
+    #[test]
+    fn showing_a_branch_changes_the_graph_and_tells_what_is_fixed() {
+        use fm_engine::{StateDb, branch};
+        let dir = tempfile::tempdir().unwrap();
+        let flow = "Target up\n    Output\n        o = up.txt\n    Run\n        echo hi > ${o}\nTarget mine\n    Input\n        u = ${up.o}\n    Run\n        cat ${u}\nTarget other\n    Run\n        true\n";
+        std::fs::write(dir.path().join("Flowfile"), flow).unwrap();
+        std::fs::write(dir.path().join("up.txt"), "hi\n").unwrap();
+        let ws = fm_engine::Workspace::find(dir.path(), None).unwrap();
+        let graph = fm_engine::compile(&ws)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .graph;
+        fm_engine::accept(&ws, &graph, &["up".into()]).unwrap();
+        let state = StateDb::open(&ws.state_dir()).unwrap();
+        branch::create(&ws, &graph, &state, "dev", &["mine".into()]).unwrap();
+        drop(state);
+        let ctx = egui::Context::default();
+        let mut app = GuiApp::new(&ctx, ws, false, None);
+        let names = |a: &GuiApp| {
+            let mut n: Vec<_> = a.model.infos.iter().map(|i| i.name.clone()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&app), ["mine", "other", "up"]);
+        assert!(!app.model.is_fixed("up"));
+        app.selected = Some("other".into());
+        // ブランチの図には、範囲とそれが使うものだけが出る。使うだけのものは固定。
+        app.show("dev");
+        drive(&ctx, &mut app, &[vec![], vec![], vec![]]);
+        assert_eq!(names(&app), ["mine", "up"]);
+        assert!(app.model.is_fixed("up") && !app.model.is_fixed("mine"));
+        assert_eq!(
+            (app.branches.here.as_str(), app.selected.clone()),
+            ("dev", None)
+        );
+        app.show("main");
+        assert_eq!(names(&app).len(), 3);
     }
 
     #[test]

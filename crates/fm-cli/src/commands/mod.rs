@@ -159,6 +159,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             stay,
             list,
             run,
+            gui,
             note,
         } => crate::tui::run(
             &ctx,
@@ -167,6 +168,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
                 stay: *stay,
                 list: *list,
                 run: *run,
+                gui: gui.as_deref(),
                 note: note.as_deref(),
             },
         ),
@@ -176,6 +178,7 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             stay: _,
             list,
             run,
+            gui,
             note,
         } => {
             let mut args = vec!["tui".to_string(), "--stay".into()];
@@ -184,6 +187,9 @@ pub fn dispatch(cli: &Cli) -> anyhow::Result<ExitCode> {
             }
             if let Some(n) = note {
                 args.extend(["--note".into(), n.clone()]);
+            }
+            if let Some(p) = gui {
+                args.extend(["--gui".into(), p.to_string_lossy().into_owned()]);
             }
             if let Some(n) = run {
                 args.extend(["--run".into(), n.to_string()]);

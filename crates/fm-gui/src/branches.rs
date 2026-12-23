@@ -60,16 +60,27 @@ type Reply = (String, String, Preview);
 /// TUI への頼み。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    Merge { into: String, from: String },
-    Copy { from: String },
-    Rename { from: String },
+    Merge {
+        into: String,
+        from: String,
+    },
+    Copy {
+        from: String,
+    },
+    Rename {
+        from: String,
+    },
+    /// 開く(TUI があれば、TUI も移る)。
+    Open {
+        branch: String,
+    },
 }
 
 pub struct Branches {
     /// 本体(ブランチの中で開いたときは、`.fm/main` に見えているもの)。
     main: Workspace,
     /// 今開いているのはどれか。
-    here: String,
+    pub here: String,
     rows: Vec<BranchMeta>,
     /// 開いている場所と、書き込める人(本体と各ブランチ)。
     ws: Workspace,
@@ -88,12 +99,22 @@ struct Card {
     note_color: Color32,
 }
 
+/// 本体(ブランチの中で開いたときは、`.fm/main` に見えているもの)。
+pub fn main_of(ws: &Workspace) -> Workspace {
+    Workspace {
+        root: branch::main_root(ws),
+        variant: None,
+    }
+}
+
 impl Branches {
+    /// ブランチがあるか(なければ、どれを見ているかを書くまでもない)。
+    pub fn any(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     pub fn new(ws: &Workspace) -> Self {
-        let main = Workspace {
-            root: branch::main_root(ws),
-            variant: None,
-        };
+        let main = main_of(ws);
         let (tx, rx) = channel();
         let mut b = Self {
             here: branch::current(ws).map_or(MAIN.into(), |b| b.name),
@@ -228,10 +249,10 @@ impl Branches {
             Some(Ask::Merge { into, from }) => {
                 self.step = Step::Asked(into.clone(), from.clone());
             }
+            Some(Ask::Open { .. }) | None => {}
             Some(Ask::Copy { from } | Ask::Rename { from }) => {
                 self.step = Step::Copying(from.clone(), self.names())
             }
-            None => {}
         }
         ask
     }
@@ -462,6 +483,23 @@ impl Branches {
             }
             Step::Into(a) => {
                 let mut copy = None;
+                if a != self.here {
+                    ui.horizontal(|ui| {
+                        let (text, about) = if linked {
+                            (format!("Open {a}"), "The TUI goes there too.")
+                        } else {
+                            (
+                                format!("Show the graph of {a}"),
+                                "This only changes what you see here.",
+                            )
+                        };
+                        if big_button(ui, &text, Color32::from_rgb(102, 187, 106)).clicked() {
+                            copy = Some(Ask::Open { branch: a.clone() });
+                        }
+                        ui.label(about);
+                    });
+                    ui.add_space(6.0);
+                }
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(linked, |ui| {
                         if big_button(ui, &format!("Send to the TUI: copy {a}"), FROM).clicked() {
@@ -472,7 +510,7 @@ impl Branches {
                         }
                     });
                     ui.label(if linked {
-                        format!("To try something: {a} stays as it is.")
+                        format!("A copy is for trying things: {a} stays as it is.")
                     } else {
                         "To copy it, open this window from `fm tui` (press g).".into()
                     });

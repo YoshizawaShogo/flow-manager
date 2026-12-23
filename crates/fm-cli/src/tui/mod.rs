@@ -13,6 +13,7 @@
 //! 流れにまとめ、`App::update` が状態を変えて Effect を返し、ここで実行してから描く。
 
 mod app;
+mod gui;
 mod keys;
 mod saved;
 mod shell;
@@ -36,6 +37,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use self::app::{About, App, Confirm, Effect, Level, Open};
+use self::gui::{Gui, Host};
 use crate::commands::{Ctx, report_diags};
 
 const TICK: Duration = Duration::from_millis(250);
@@ -97,6 +99,8 @@ pub struct Start<'a> {
     pub list: bool,
     /// 開いてすぐに全部動かすなら、同時に動かす数。
     pub run: Option<usize>,
+    /// GUI を持っている TUI への接続口。
+    pub gui: Option<&'a Path>,
     /// 開いてすぐに知らせること。
     pub note: Option<&'a str>,
 }
@@ -106,14 +110,15 @@ pub struct Start<'a> {
 struct Goto {
     name: String,
     run: Option<usize>,
+    /// 移った先で、ブランチの一覧を出す(そうでなければ、そこで前に見ていた画面)。
+    list: bool,
 }
 
 impl Goto {
     fn to_text(&self) -> String {
-        match self.run {
-            Some(n) => format!("{}\n{n}", self.name),
-            None => self.name.clone(),
-        }
+        let run = self.run.map_or(String::new(), |n| n.to_string());
+        let list = if self.list { "list" } else { "" };
+        format!("{}\n{run}\n{list}\n", self.name)
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -122,6 +127,7 @@ impl Goto {
         Some(Self {
             name,
             run: lines.next().and_then(|n| n.parse().ok()),
+            list: lines.next() == Some("list"),
         })
     }
 }
@@ -315,6 +321,9 @@ fn event_loop(
             run_everything(app, tx, ws, &mut link, jobs);
         }
     }
+    // 開いた TUI が GUI を持っていれば、そこを通す。
+    let through = how.gui.and_then(|p| gui::through(p, tx.clone()));
+    let gui = through.unwrap_or_else(|| Gui::Own(Host::new(ws, tx.clone())));
     let opened_as = app.branch.clone();
     let mut looked = Instant::now();
     if let Some(name) = &reopen {
@@ -344,15 +353,21 @@ fn event_loop(
         let mut done = app.quit;
         let mut closed_in = None;
         for e in effects {
+            if e == Effect::OpenGui {
+                gui.open(app.here());
+                continue;
+            }
             let goto = match &e {
                 Effect::SwitchBranch(name) => Some((name, None)),
                 Effect::RunIn { branch, jobs } => Some((branch, Some(*jobs))),
                 _ => None,
             };
             if let Some((name, run)) = goto {
+                // 一覧から移ったなら一覧のまま、前の続きを開くなら、そこで見ていた画面にする。
                 let goto = Goto {
                     name: name.clone(),
                     run,
+                    list: reopen.take().is_none() && app.left == app::Left::Branches,
                 };
                 if let Some(file) = how.next {
                     // 開いた側の TUI に任せる(ここから開くと、移るたびに 1 段ずつ深くなるため)。
@@ -362,10 +377,8 @@ fn event_loop(
                     }
                     continue;
                 }
-                // 一覧から移ったなら一覧のまま、前の続きを開くなら、そこで見ていた画面にする。
-                let list = reopen.take().is_none();
                 let mut run = None;
-                match switch_branch(terminal, paused, app, ws, goto, list) {
+                match switch_branch(terminal, paused, app, ws, &gui, goto) {
                     Ended::Quit(last) => {
                         // 離れていた間に実行が終わっているかもしれないので、届いているものを先に反映する。
                         while let Ok(e) = rx.try_recv() {
@@ -435,26 +448,8 @@ fn execute_effect(
         // 端末を渡す必要があるので、event_loop で扱う。
         Effect::Open(_) | Effect::SwitchBranch(_) | Effect::RunIn { .. } => {}
         Effect::LoadBranches => refresh_branches(app, ws, tx),
-        Effect::OpenGui => {
-            let (ws, tx) = (ws.clone(), tx.clone());
-            std::thread::spawn(move || {
-                match crate::commands::gui::open(&ws, true) {
-                    Ok(mut child) => {
-                        if let (Some(to), Some(from)) = (child.stdin.take(), child.stdout.take()) {
-                            let _ = tx.send(AppEvent::GuiOpened(fm_engine::link::sender(to)));
-                            fm_engine::link::receive(std::io::BufReader::new(from), |m| {
-                                tx.send(AppEvent::Gui(m)).is_ok()
-                            });
-                        }
-                        let _ = child.wait();
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::Problem(format!("{e:#}")));
-                    }
-                }
-                let _ = tx.send(AppEvent::GuiClosed);
-            });
-        }
+        // GUI の持ち主が要るので、event_loop で扱う。
+        Effect::OpenGui => {}
         Effect::AskCopy(from) => app.ask_copy(from),
         Effect::AskRename(from) => app.ask_rename(from),
         Effect::RenameBranch { from, to } => {
@@ -1002,24 +997,26 @@ fn switch_branch(
     paused: &AtomicBool,
     app: &mut App,
     ws: &Workspace,
+    gui: &Gui,
     mut goto: Goto,
-    mut list: bool,
 ) -> Ended {
     // 幅などは、保存したものを通して移った先に引き継ぐ。
     saved::save(app, ws, None);
     loop {
-        match open_branch(terminal, paused, ws, &mut goto, list) {
+        match open_branch(terminal, paused, ws, gui, &mut goto) {
             Ok(None) => return Ended::Quit(goto.name),
             Ok(Some(next)) if next.name == app.here() => {
                 app.message.set(format!("back in {}", next.name));
                 saved::load(ws).restore_widths(app);
                 app.branch_at = next.name;
-                app.show_left(app::Left::Branches, &mut Vec::new());
+                if next.list {
+                    app.show_left(app::Left::Branches, &mut Vec::new());
+                }
+                app.show_in_gui();
                 return Ended::Back(next.run);
             }
             Ok(Some(next)) => {
                 goto = next;
-                list = true;
             }
             Err(e) => {
                 let name = &goto.name;
@@ -1056,8 +1053,8 @@ fn open_branch(
     terminal: &mut ratatui::DefaultTerminal,
     paused: &AtomicBool,
     ws: &Workspace,
+    gui: &Gui,
     goto: &mut Goto,
-    list: bool,
 ) -> anyhow::Result<Option<Goto>> {
     let exe = fm_sandbox::current_exe()?;
     let id = format!(
@@ -1073,8 +1070,16 @@ fn open_branch(
         .arg(&file);
     if let Some(n) = goto.run {
         cmd.args(["--run", &n.to_string()]);
-    } else if list {
+    } else if goto.list {
         cmd.arg("--list");
+    }
+    // 動いている間、GUI との間を中継する。
+    let relay = match gui {
+        Gui::Own(h) => h.relay(),
+        Gui::Through(_) => None,
+    };
+    if let Some(r) = &relay {
+        cmd.arg("--gui").arg(&r.path);
     }
     // `-C` で外から開いたときも、同じワークディレクトリを見つけられるように。
     if !std::env::current_dir().is_ok_and(|d| d.starts_with(&ws.root)) {
@@ -1259,6 +1264,7 @@ mod tests {
             let g = Goto {
                 name: "dev".into(),
                 run,
+                list: run.is_none(),
             };
             assert_eq!(Goto::parse(&g.to_text()), Some(g));
         }

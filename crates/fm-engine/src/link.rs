@@ -27,11 +27,34 @@ pub enum Message {
     /// 選んだものが変わった(どちらからも送る)。
     Select(Selection),
     /// GUI から: `from` を `into` に取り込みたい。
-    Merge { into: String, from: String },
+    Merge {
+        into: String,
+        from: String,
+    },
     /// GUI から: このブランチ(か `main`)を複製したい。名前は TUI が聞く。
-    Copy { from: String },
+    Copy {
+        from: String,
+    },
     /// GUI から: このブランチの名前を変えたい。新しい名前は TUI が聞く。
-    Rename { from: String },
+    Rename {
+        from: String,
+    },
+    /// GUI から: このブランチ(か `main`)を開きたい。
+    Open {
+        branch: String,
+    },
+    /// TUI から: 今開いているのはこれ。GUI の図も合わせる。
+    Show {
+        branch: String,
+    },
+    /// ブランチの TUI から、それを開いた TUI へ: GUI を開いてほしい。
+    OpenGui {
+        show: String,
+    },
+    /// 開いた TUI から、ブランチの TUI へ: GUI がつながった・閉じた・開けなかった。
+    GuiOpened,
+    GuiClosed,
+    Problem(String),
     /// TUI から: `Merge` の結果。やめたときは `Err`。
     Merged {
         into: String,

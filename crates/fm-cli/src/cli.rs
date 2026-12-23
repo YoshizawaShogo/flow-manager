@@ -131,6 +131,9 @@ pub enum Command {
         /// Run everything at the start, N jobs at a time (used by the TUI that opened this one)
         #[arg(long, hide = true, value_name = "N")]
         run: Option<usize>,
+        /// Where to reach the GUI (used by the TUI that opened this one)
+        #[arg(long, hide = true)]
+        gui: Option<std::path::PathBuf>,
         /// Something to tell at the start (used when another branch had to be opened)
         #[arg(long, hide = true)]
         note: Option<String>,
