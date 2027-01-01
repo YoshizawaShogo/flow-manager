@@ -21,7 +21,34 @@ Flowfile ──fm build──▶ .fm/graph(人が読める中間表現)
   使えない環境では警告を出して、隔離なしで実行する。
 - GUI には X11 か Wayland(SSH 越しなら `ssh -X` や VNC)
 
-## インストール
+## ダウンロード
+
+[Releases](https://github.com/YoshizawaShogo/flow-manager/releases) の `fm-linux-x86_64.tar.gz` に、`fm` と `fm-gui` が入っている
+(Linux の x86_64 用)。GitHub Actions がこのリポジトリのソースから作っている。展開して、PATH の通った場所に 2 つとも置く。
+
+```bash
+tar xzf fm-linux-x86_64.tar.gz && install -Dm755 -t ~/.local/bin fm-linux-x86_64/fm fm-linux-x86_64/fm-gui
+```
+
+- `fm`: 静的にリンクしてあるので、Linux の版や glibc に左右されない。画面のないサーバーなら、これだけでよい。
+- `fm-gui`: glibc 2.28 以降(RHEL 8・Ubuntu 20.04・Debian 10 など)と、OpenGL・X11 か Wayland のライブラリが要る。
+
+ダウンロードしたものが同じファイルかは、Releases に一緒に置いてある `.sha256` で確かめる。
+
+```bash
+sha256sum -c fm-linux-x86_64.tar.gz.sha256
+```
+
+[GitHub CLI](https://cli.github.com/) があれば、このリポジトリで作られたものだという証明書も確かめられる。
+
+```bash
+gh attestation verify fm-linux-x86_64.tar.gz --repo YoshizawaShogo/flow-manager
+```
+
+新しい版を配るときは、`Cargo.toml` の `version` を上げてコミットし、同じ番号のタグ(`v0.1.0` など)を push する。
+配るものは手元でも `scripts/package-release.sh` で作れる(`dist/` にできる。docker か podman が要る)。
+
+## ソースからインストール
 
 ```bash
 cargo install --locked --path crates/fm-cli

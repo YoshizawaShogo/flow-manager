@@ -2,3 +2,5 @@
 .claude
 # fm のワークディレクトリ(中間表現・状態・ジョブ履歴)
 .fm/
+# 配布用に作ったもの(scripts/package-release.sh)
+/dist/
