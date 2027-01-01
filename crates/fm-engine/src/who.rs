@@ -29,8 +29,21 @@ pub struct Writers {
 pub fn user_name(uid: u32) -> String {
     match User::from_uid(Uid::from_raw(uid)) {
         Ok(Some(u)) => u.name,
-        _ => uid.to_string(),
+        _ => ask_system("passwd", uid).unwrap_or_else(|| uid.to_string()),
     }
+}
+
+/// 名前を `getent` で調べる。配布用の静的な実行ファイル(musl)は /etc/passwd と /etc/group しか見ないので、
+/// LDAP などで管理している利用者やグループは、これで名前が分かる。
+fn ask_system(db: &str, id: u32) -> Option<String> {
+    let out = std::process::Command::new("getent")
+        .args([db, &id.to_string()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let line = String::from_utf8(out.stdout).ok()?;
+    let name = line.split(':').next()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 impl Writers {
@@ -47,7 +60,8 @@ impl Writers {
         let group = both(0o020, &|m| m.gid() == dir.gid()).then(|| {
             let g = Group::from_gid(Gid::from_raw(dir.gid())).ok().flatten();
             let alone = g.as_ref().is_some_and(|g| g.mem.is_empty());
-            let name = g.map_or_else(|| dir.gid().to_string(), |g| g.name);
+            let name = g.map(|g| g.name).or_else(|| ask_system("group", dir.gid()));
+            let name = name.unwrap_or_else(|| dir.gid().to_string());
             (name, alone)
         });
         Self {
@@ -172,6 +186,13 @@ mod tests {
         set(dir.path(), 0o555);
         assert_eq!(Writers::of(dir.path()).owner, None);
         set(dir.path(), 0o755);
+    }
+
+    #[test]
+    fn names_come_from_the_system_when_the_library_has_none() {
+        assert_eq!(ask_system("passwd", 0).as_deref(), Some("root"));
+        assert_eq!(ask_system("passwd", 4_000_000_001), None);
+        assert_eq!(user_name(4_000_000_001), "4000000001");
     }
 
     #[test]

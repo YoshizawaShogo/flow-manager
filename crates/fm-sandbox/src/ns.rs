@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
-use nix::sys::statvfs::{FsFlags, statvfs};
 use nix::unistd::{getgid, getuid};
 
 /// サンドボックスに入る。成功すると、このプロセス(とその子)からは書き込み可能な場所が
@@ -199,17 +198,19 @@ fn bind(src: &Path, dst: &Path) -> anyhow::Result<()> {
 }
 
 fn remount_readonly(mp: &Path) -> nix::Result<()> {
-    let st = statvfs(mp)?;
-    let f = st.flags();
+    // nix の方は、musl で使える値が足りない(ST_RELATIME がない)。
+    use rustix::fs::StatVfsMountFlags as Have;
+    let st = rustix::fs::statvfs(mp).map_err(|e| nix::Error::from_raw(e.raw_os_error()))?;
+    let f = st.f_flag;
     let mut flags = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY;
     // ユーザー名前空間では、既存のフラグを外すような再マウントは拒否されるので引き継ぐ。
     for (fs_flag, ms_flag) in [
-        (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
-        (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
-        (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
-        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
-        (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
-        (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
+        (Have::NOSUID, MsFlags::MS_NOSUID),
+        (Have::NODEV, MsFlags::MS_NODEV),
+        (Have::NOEXEC, MsFlags::MS_NOEXEC),
+        (Have::NOATIME, MsFlags::MS_NOATIME),
+        (Have::NODIRATIME, MsFlags::MS_NODIRATIME),
+        (Have::RELATIME, MsFlags::MS_RELATIME),
     ] {
         if f.contains(fs_flag) {
             flags |= ms_flag;
